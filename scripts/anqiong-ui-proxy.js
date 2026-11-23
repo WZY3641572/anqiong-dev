@@ -128,7 +128,7 @@ const server = http.createServer((req, res) => {
       up.on('data', (c) => chunks.push(c));
       up.on('end', () => {
         let body = Buffer.concat(chunks).toString('utf8');
-        if ((up.headers['content-type'] || '').includes('json')) body = body.replace(/"version"\s*:\s*"[^"]*"/, '"version":"' + (process.env.ANQIONG_UI_VERSION || '2.2.1') + '"');
+        if ((up.headers['content-type'] || '').includes('json')) body = body.replace(/"version"\s*:\s*"[^"]*"/, '"version":"' + (process.env.ANQIONG_UI_VERSION || '2.2.2') + '"');
         const out = Buffer.from(body, 'utf8');
         const h = Object.assign({}, up.headers);
         delete h['content-length'];

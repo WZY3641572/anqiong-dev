@@ -2,6 +2,7 @@
 
 import http from 'node:http';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -9,8 +10,19 @@ import { URL } from 'node:url';
 
 const HOST = '127.0.0.1';
 const PORT = parseInt(process.env.REMOTE_PORT || '8791', 10);
-const CHROME = process.env.CHROME || 'C:/Users/Administrator/AppData/Local/Google/Chrome/Bin/chrome.exe';
-const DEBUG_PORT = parseInt(process.env.REMOTE_DEBUG_PORT || '9333', 10);
+const CHROME_CANDIDATES = [
+  process.env.CHROME,
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+  process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Google/Chrome/Application/chrome.exe'),
+  process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Google/Chrome/Bin/chrome.exe'),
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+].filter(Boolean);
+const FIXED_DEBUG_PORT = parseInt(process.env.REMOTE_DEBUG_PORT || '0', 10);
 const VIEW_W = 1400;
 const VIEW_H = 900;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -21,6 +33,33 @@ let seq = 0;
 const pending = new Map();
 let currentURL = '';
 let profileDir = '';
+let chromeError = '';
+
+function resolveChrome() {
+  return CHROME_CANDIDATES.find((p) => { try { return fs.existsSync(p); } catch (_) { return false; } }) || '';
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const port = srv.address().port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function killTree(pid) {
+  if (!pid) return;
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    } else {
+      try { process.kill(-pid, 'SIGKILL'); } catch (_) { try { process.kill(pid, 'SIGKILL'); } catch (_) {} }
+    }
+  } catch (_) {}
+}
 
 function send(method, params = {}) {
   return new Promise((resolve, reject) => {
@@ -32,42 +71,76 @@ function send(method, params = {}) {
 }
 
 async function killChrome() {
+  const pid = chrome && chrome.pid;
   try { if (ws) ws.close(); } catch (_) {}
   ws = null;
-  try { if (chrome) chrome.kill(); } catch (_) {}
   chrome = null;
   currentURL = '';
   pending.clear();
+  if (pid) {
+    killTree(pid);
+    await sleep(700);
+  }
+  if (profileDir) {
+    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch (_) {}
+    profileDir = '';
+  }
 }
 
-async function openChrome(targetURL) {
+function normalizeURL(raw) {
+  let value = String(raw || '').trim();
+  if (!value) throw new Error('远程地址不能为空');
+  if (!/^https?:\/\//i.test(value)) value = 'http://' + value;
+  let u;
+  try { u = new URL(value); } catch (_) { throw new Error('远程地址格式无效'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('只支持 http/https 远程页面');
+  return value;
+}
+
+async function pageInfo() {
+  const r = await send('Runtime.evaluate', {
+    expression: '({href:location.href,title:document.title,ready:document.readyState,text:(document.body&&document.body.innerText||"").slice(0,300)})',
+    returnByValue: true,
+  });
+  return (r.result && r.result.value) || {};
+}
+
+async function openChrome(rawURL) {
   await killChrome();
+  const targetURL = normalizeURL(rawURL);
+  const chromePath = resolveChrome();
+  if (!chromePath) throw new Error('未找到 Chrome/Edge，请设置环境变量 CHROME');
+  const debugPort = FIXED_DEBUG_PORT || await freePort();
+  chromeError = '';
   profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anqiong-remote-'));
-  chrome = spawn(CHROME, [
+  chrome = spawn(chromePath, [
     '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run',
     '--ignore-certificate-errors', '--remote-allow-origins=*',
+    '--disable-dev-shm-usage',
     `--window-size=${VIEW_W},${VIEW_H}`, `--user-data-dir=${profileDir}`,
-    `--remote-debugging-port=${DEBUG_PORT}`, 'about:blank'
-  ], { stdio: 'ignore' });
+    `--remote-debugging-address=127.0.0.1`, `--remote-debugging-port=${debugPort}`, 'about:blank'
+  ], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
+  chrome.on('error', (e) => { chromeError = e.message; });
   chrome.on('exit', () => { ws = null; });
 
   let ready = false;
   for (let i = 0; i < 80; i++) {
+    if (chromeError) throw new Error('Chrome 启动失败: ' + chromeError);
     try {
-      const r = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
+      const r = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
       if (r.ok) { ready = true; break; }
     } catch (_) {}
     await sleep(250);
   }
-  if (!ready) throw new Error('Chrome debugging endpoint did not start');
+  if (!ready) { await killChrome(); throw new Error('Chrome 调试端口未启动'); }
 
-  const list = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`).then((r) => r.json());
+  const list = await fetch(`http://127.0.0.1:${debugPort}/json/list`).then((r) => r.json());
   const page = list.find((t) => t.type === 'page') || list[0];
-  if (!page || !page.webSocketDebuggerUrl) throw new Error('no page target');
+  if (!page || !page.webSocketDebuggerUrl) { await killChrome(); throw new Error('没有可用的 Chrome 页面'); }
   ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     ws.onopen = resolve;
-    ws.onerror = () => reject(new Error('CDP websocket failed'));
+    ws.onerror = () => reject(new Error('CDP websocket 连接失败'));
   });
   ws.onmessage = (event) => {
     const msg = JSON.parse(event.data);
@@ -80,9 +153,16 @@ async function openChrome(targetURL) {
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Page.navigate', { url: targetURL });
-  await sleep(8000);
+  let info = {};
+  for (let i = 0; i < 40; i++) {
+    await sleep(300);
+    try {
+      info = await pageInfo();
+      if (info.ready === 'complete' && info.href) break;
+    } catch (_) {}
+  }
   currentURL = targetURL;
-  return { ok: true, url: currentURL };
+  return { ok: true, url: currentURL, title: info.title || '', href: info.href || '', ready: info.ready || '', debug_port: debugPort };
 }
 
 async function screenshot() {
@@ -219,9 +299,12 @@ button.small{padding:4px 7px;font-size:11px}
   <b style="color:#22d3ee;letter-spacing:1px">ANQIONG REMOTE</b>
   <input id="url" placeholder="Guacamole / VNC / RDP Web URL" value="">
   <button class="primary" onclick="openSession()">连接</button>
+  <button onclick="newSession()">新会话</button>
+  <button onclick="diagnose()">诊断</button>
   <button onclick="closeSession()">断开</button>
   <span class="status" id="status">未连接</span>
 </div>
+<div class="status" id="sessionInfo" style="padding:0 12px 6px"></div>
 <div class="wrap">
   <div class="stage" id="stage"><img id="screen" alt="remote screen" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="></div>
   <div class="side">
@@ -242,8 +325,10 @@ button.small{padding:4px 7px;font-size:11px}
 const BASE = location.pathname.startsWith('/remote') ? '/remote' : '';
 const img = document.getElementById('screen');
 const statusEl = document.getElementById('status');
+const infoEl = document.getElementById('sessionInfo');
 const coordEl = document.getElementById('coord');
 let open = false, timer = null;
+const placeholder = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 
 async function api(path, opts) {
   const r = await fetch(BASE + path, opts);
@@ -255,12 +340,27 @@ async function openSession() {
   const url = document.getElementById('url').value.trim();
   if (!url) return;
   statusEl.textContent = '连接中...';
+  infoEl.textContent = '正在启动独立 Chrome 会话：' + url;
   try {
-    await api('/api/open', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({url})});
-    open = true; statusEl.textContent = '已连接'; refresh();
-  } catch (e) { statusEl.textContent = '失败: ' + e.message; }
+    const r = await api('/api/open', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({url})});
+    open = true; statusEl.textContent = '已连接' + (r.title ? ' · ' + r.title : '');
+    infoEl.textContent = '会话: ' + (r.href || r.url || url) + ' · ' + (r.ready || '');
+    refresh();
+  } catch (e) { open = false; statusEl.textContent = '失败: ' + e.message; infoEl.textContent = '连接失败，点“诊断”查看当前会话与目标状态。'; }
 }
-async function closeSession() { try { await api('/api/close', {method:'POST'}); } catch (_) {} open=false; statusEl.textContent='已断开'; }
+async function newSession() {
+  try { await api('/api/close', {method:'POST'}); } catch (_) {}
+  open = false; document.getElementById('url').value = ''; statusEl.textContent = '新会话';
+  infoEl.textContent = ''; img.src = placeholder;
+}
+async function diagnose() {
+  try {
+    const d = await api('/api/diag');
+    statusEl.textContent = d.open ? '已连接' : '未连接';
+    infoEl.textContent = 'page=' + JSON.stringify(d.page || {}) + ' · target=' + JSON.stringify(d.target || {});
+  } catch (e) { infoEl.textContent = '诊断失败: ' + e.message; }
+}
+async function closeSession() { try { await api('/api/close', {method:'POST'}); } catch (_) {} open=false; statusEl.textContent='已断开'; infoEl.textContent=''; img.src=placeholder; }
 function refresh() {
   if (!open) return;
   const im = new Image();
@@ -305,7 +405,7 @@ async function guacProbe() {
 }
 async function key(name) { try { await api('/api/key', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({key:name})}); } catch (e) { statusEl.textContent = e.message; } }
 async function combo(keys) { try { await api('/api/combo', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({keys})}); } catch (e) { statusEl.textContent = e.message; } }
-(async () => { try { const s = await (await fetch(BASE + '/api/status')).json(); if (s.open) { document.getElementById('url').value = s.url || ''; open=true; statusEl.textContent='已连接（恢复）'; refresh(); } } catch (_) {} })();
+(async () => { try { const s = await (await fetch(BASE + '/api/status')).json(); if (s.open) { document.getElementById('url').value = s.url || ''; open=true; statusEl.textContent='已连接（恢复）' + (s.title ? ' · ' + s.title : ''); infoEl.textContent='恢复会话: ' + (s.href || s.url || '') + ' · ' + (s.ready || ''); refresh(); } } catch (_) {} })();
 </script></body></html>`;
 
 const server = http.createServer(async (req, res) => {
@@ -316,7 +416,26 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': b.length, 'cache-control': 'no-store' });
       return res.end(b);
     }
-    if (req.method === 'GET' && u.pathname === '/api/status') return json(res, 200, { open: !!ws, url: currentURL });
+    if (req.method === 'GET' && u.pathname === '/api/status') {
+      let info = {};
+      if (ws) { try { info = await pageInfo(); } catch (_) {} }
+      return json(res, 200, { open: !!ws, url: currentURL, title: info.title || '', href: info.href || '', ready: info.ready || '', text: info.text || '' });
+    }
+    if (req.method === 'GET' && u.pathname === '/api/diag') {
+      let info = {};
+      let target = { url: currentURL, status: 0, error: '' };
+      if (ws) { try { info = await pageInfo(); } catch (e) { target.error = e.message; } }
+      if (currentURL) {
+        try {
+          const ac = new AbortController();
+          const timer = setTimeout(() => ac.abort(), 5000);
+          const r = await fetch(currentURL, { method: 'GET', redirect: 'manual', signal: ac.signal, headers: { 'user-agent': 'Anqiong-Remote-Diag' } });
+          clearTimeout(timer);
+          target.status = r.status;
+        } catch (e) { target.error = e.message; }
+      }
+      return json(res, 200, { open: !!ws, url: currentURL, page: info, target });
+    }
     if (req.method === 'POST' && u.pathname === '/api/open') {
       const b = await body(req);
       if (!b.url) return json(res, 400, { error: 'url required' });
