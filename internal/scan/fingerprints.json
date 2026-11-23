@@ -1,0 +1,277 @@
+[
+  {
+    "name": "Nginx", "category": "web-server", "vendor": "nginx", "product": "nginx",
+    "cpe": "cpe:2.3:a:nginx:nginx:{version}", "confidence": 92,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)nginx(?:/([0-9.]+))?", "version_group": 1, "weight": 40 }]
+  },
+  {
+    "name": "Apache HTTP Server", "category": "web-server", "vendor": "apache", "product": "http_server",
+    "cpe": "cpe:2.3:a:apache:http_server:{version}", "confidence": 92,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)apache(?:/([0-9.]+))?", "version_group": 1, "weight": 40 }]
+  },
+  {
+    "name": "Microsoft IIS", "category": "web-server", "vendor": "microsoft", "product": "internet_information_services",
+    "cpe": "cpe:2.3:a:microsoft:internet_information_services:{version}", "confidence": 92,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)microsoft-iis(?:/([0-9.]+))?", "version_group": 1, "weight": 40 }]
+  },
+  {
+    "name": "OpenResty", "category": "web-server", "vendor": "openresty", "product": "openresty",
+    "cpe": "cpe:2.3:a:openresty:openresty:{version}", "confidence": 88,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)openresty(?:/([0-9.]+))?", "version_group": 1, "weight": 40 }]
+  },
+  {
+    "name": "Caddy", "category": "web-server", "vendor": "caddyserver", "product": "caddy",
+    "cpe": "cpe:2.3:a:caddyserver:caddy:{version}", "confidence": 86,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)caddy(?:/([0-9.]+))?", "version_group": 1, "weight": 40 }]
+  },
+  {
+    "name": "Apache Tomcat", "category": "app-server", "vendor": "apache", "product": "tomcat",
+    "cpe": "cpe:2.3:a:apache:tomcat:{version}", "confidence": 88,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)tomcat(?:/([0-9.]+))?", "version_group": 1, "weight": 40 }]
+  },
+  {
+    "name": "Jetty", "category": "app-server", "vendor": "eclipse", "product": "jetty",
+    "cpe": "cpe:2.3:a:eclipse:jetty:{version}", "confidence": 84,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)jetty(?:/([0-9.]+))?", "version_group": 1, "weight": 40 }]
+  },
+  {
+    "name": "PHP", "category": "language", "vendor": "php", "product": "php",
+    "cpe": "cpe:2.3:a:php:php:{version}", "confidence": 82,
+    "match": [{ "type": "header", "key": "X-Powered-By", "pattern": "(?i)php(?:/([0-9.]+))?", "version_group": 1, "weight": 35 }]
+  },
+  {
+    "name": "ASP.NET", "category": "framework", "vendor": "microsoft", "product": "asp.net",
+    "cpe": "cpe:2.3:a:microsoft:asp.net:{version}", "confidence": 84,
+    "match": [
+      { "type": "header", "key": "X-Powered-By", "pattern": "(?i)asp\\.net", "weight": 25 },
+      { "type": "header", "key": "X-AspNet-Version", "pattern": "([0-9.]+)", "version_group": 1, "weight": 30 }
+    ]
+  },
+  {
+    "name": "Java", "category": "language", "vendor": "oracle", "product": "jdk",
+    "cpe": "cpe:2.3:a:oracle:jdk:{version}", "confidence": 76,
+    "match": [{ "type": "header", "key": "Set-Cookie", "pattern": "(?i)JSESSIONID", "weight": 30 }]
+  },
+  {
+    "name": "Spring Boot", "category": "framework", "vendor": "vmware", "product": "spring_boot",
+    "cpe": "cpe:2.3:a:vmware:spring_boot:{version}", "confidence": 84,
+    "match": [
+      { "type": "header", "key": "X-Application-Context", "pattern": ".+", "weight": 35 },
+      { "type": "body", "pattern": "(?i)whitelabel error page", "weight": 35 }
+    ]
+  },
+  {
+    "name": "WordPress", "category": "cms", "vendor": "wordpress", "product": "wordpress",
+    "cpe": "cpe:2.3:a:wordpress:wordpress:{version}", "confidence": 90,
+    "match": [
+      { "type": "body", "pattern": "(?i)wp-content/", "weight": 35 },
+      { "type": "body", "pattern": "(?i)wp-includes/", "weight": 35 }
+    ]
+  },
+  {
+    "name": "ThinkPHP", "category": "framework", "vendor": "thinkphp", "product": "thinkphp",
+    "cpe": "cpe:2.3:a:thinkphp:thinkphp:{version}", "confidence": 84,
+    "match": [
+      { "type": "header", "key": "X-Powered-By", "pattern": "(?i)thinkphp", "weight": 35 },
+      { "type": "body", "pattern": "(?i)thinkphp", "weight": 25 }
+    ]
+  },
+  {
+    "name": "Apache Shiro", "category": "framework", "vendor": "apache", "product": "shiro",
+    "cpe": "cpe:2.3:a:apache:shiro:{version}", "confidence": 82,
+    "match": [{ "type": "header", "key": "Set-Cookie", "pattern": "(?i)rememberMe=", "weight": 35 }]
+  },
+  {
+    "name": "Drupal", "category": "cms", "vendor": "drupal", "product": "drupal",
+    "cpe": "cpe:2.3:a:drupal:drupal:{version}", "confidence": 84,
+    "match": [
+      { "type": "header", "key": "X-Generator", "pattern": "(?i)drupal", "weight": 35 },
+      { "type": "body", "pattern": "(?i)drupal-settings-json|/sites/default/files/", "weight": 30 }
+    ]
+  },
+  {
+    "name": "Joomla", "category": "cms", "vendor": "joomla", "product": "joomla",
+    "cpe": "cpe:2.3:a:joomla:joomla:{version}", "confidence": 82,
+    "match": [{ "type": "body", "pattern": "(?i)/media/jui/|joomla", "weight": 30 }]
+  },
+  {
+    "name": "Jenkins", "category": "ci-cd", "vendor": "jenkins", "product": "jenkins",
+    "cpe": "cpe:2.3:a:jenkins:jenkins:{version}", "confidence": 88,
+    "match": [
+      { "type": "header", "key": "X-Jenkins", "pattern": "([0-9.]+)", "version_group": 1, "weight": 40 },
+      { "type": "title", "pattern": "(?i)jenkins", "weight": 25 },
+      { "type": "body", "pattern": "(?i)jenkins", "weight": 20 }
+    ]
+  },
+  {
+    "name": "GitLab", "category": "devops", "vendor": "gitlab", "product": "gitlab",
+    "cpe": "cpe:2.3:a:gitlab:gitlab:{version}", "confidence": 86,
+    "match": [
+      { "type": "header", "key": "Set-Cookie", "pattern": "(?i)_gitlab_session", "weight": 35 },
+      { "type": "body", "pattern": "(?i)gitlab", "weight": 20 }
+    ]
+  },
+  {
+    "name": "Grafana", "category": "monitoring", "vendor": "grafana", "product": "grafana",
+    "cpe": "cpe:2.3:a:grafana:grafana:{version}", "confidence": 86,
+    "match": [
+      { "type": "header", "key": "Set-Cookie", "pattern": "(?i)grafana_sess", "weight": 35 },
+      { "type": "body", "pattern": "(?i)grafana", "weight": 20 }
+    ]
+  },
+  {
+    "name": "Kibana", "category": "monitoring", "vendor": "elastic", "product": "kibana",
+    "cpe": "cpe:2.3:a:elastic:kibana:{version}", "confidence": 82,
+    "match": [{ "type": "body", "pattern": "(?i)kbn-|kibana", "weight": 30 }]
+  },
+  {
+    "name": "Confluence", "category": "collaboration", "vendor": "atlassian", "product": "confluence",
+    "cpe": "cpe:2.3:a:atlassian:confluence:{version}", "confidence": 82,
+    "match": [
+      { "type": "header", "key": "X-Confluence-Request-Time", "pattern": ".+", "weight": 35 },
+      { "type": "body", "pattern": "(?i)confluence", "weight": 20 }
+    ]
+  },
+  {
+    "name": "Jira", "category": "collaboration", "vendor": "atlassian", "product": "jira",
+    "cpe": "cpe:2.3:a:atlassian:jira:{version}", "confidence": 80,
+    "match": [
+      { "type": "body", "pattern": "(?i)jira", "weight": 25 },
+      { "type": "header", "key": "Set-Cookie", "pattern": "(?i)atlassian", "weight": 25 }
+    ]
+  },
+  {
+    "name": "Swagger UI", "category": "api-doc", "vendor": "smartbear", "product": "swagger_ui",
+    "cpe": "cpe:2.3:a:smartbear:swagger_ui:{version}", "confidence": 86,
+    "match": [{ "type": "body", "pattern": "(?i)swagger-ui|swagger-resources|\"openapi\"\\s*:\\s*\"3", "weight": 40 }]
+  },
+  {
+    "name": "Druid", "category": "monitoring", "vendor": "alibaba", "product": "druid",
+    "cpe": "cpe:2.3:a:alibaba:druid:{version}", "confidence": 82,
+    "match": [{ "type": "body", "pattern": "(?i)druid stat|druid monitor|druid/index", "weight": 35 }]
+  },
+  {
+    "name": "Vue.js", "category": "javascript-framework", "vendor": "vuejs", "product": "vue",
+    "cpe": "cpe:2.3:a:vuejs:vue:{version}", "confidence": 76,
+    "match": [{ "type": "body", "pattern": "(?i)vue\\.js|__vue__|data-v-", "weight": 25 }]
+  },
+  {
+    "name": "React", "category": "javascript-framework", "vendor": "meta", "product": "react",
+    "cpe": "cpe:2.3:a:meta:react:{version}", "confidence": 76,
+    "match": [{ "type": "body", "pattern": "(?i)react-dom|__react|id=[\"']root[\"']", "weight": 25 }]
+  },
+  {
+    "name": "Next.js", "category": "javascript-framework", "vendor": "vercel", "product": "next.js",
+    "cpe": "cpe:2.3:a:vercel:next.js:{version}", "confidence": 82,
+    "match": [{ "type": "body", "pattern": "__NEXT_DATA__|/_next/", "weight": 30 }]
+  },
+  {
+    "name": "Nuxt", "category": "javascript-framework", "vendor": "nuxt", "product": "nuxt",
+    "cpe": "cpe:2.3:a:nuxt:nuxt:{version}", "confidence": 78,
+    "match": [{ "type": "body", "pattern": "__NUXT__|/_nuxt/", "weight": 30 }]
+  },
+  {
+    "name": "jQuery", "category": "javascript-library", "vendor": "jquery", "product": "jquery",
+    "cpe": "cpe:2.3:a:jquery:jquery:{version}", "confidence": 68,
+    "match": [{ "type": "body", "pattern": "(?i)jquery(?:[-.]([0-9.]+))?(?:\\.min)?\\.js", "version_group": 1, "weight": 20 }]
+  },
+  {
+    "name": "Bootstrap", "category": "css-framework", "vendor": "getbootstrap", "product": "bootstrap",
+    "cpe": "cpe:2.3:a:getbootstrap:bootstrap:{version}", "confidence": 68,
+    "match": [{ "type": "body", "pattern": "(?i)bootstrap(?:\\.min)?\\.css", "weight": 20 }]
+  },
+  {
+    "name": "Laravel", "category": "framework", "vendor": "laravel", "product": "laravel",
+    "cpe": "cpe:2.3:a:laravel:laravel:{version}", "confidence": 78,
+    "match": [
+      { "type": "header", "key": "Set-Cookie", "pattern": "(?i)laravel_session", "weight": 35 },
+      { "type": "body", "pattern": "(?i)laravel", "weight": 15 }
+    ]
+  },
+  {
+    "name": "Django", "category": "framework", "vendor": "djangoproject", "product": "django",
+    "cpe": "cpe:2.3:a:djangoproject:django:{version}", "confidence": 76,
+    "match": [{ "type": "body", "pattern": "(?i)csrfmiddlewaretoken|__admin_media_prefix__", "weight": 30 }]
+  },
+  {
+    "name": "Flask", "category": "framework", "vendor": "palletsprojects", "product": "flask",
+    "cpe": "cpe:2.3:a:palletsprojects:flask:{version}", "confidence": 72,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)werkzeug", "weight": 35 }]
+  },
+  {
+    "name": "Ruby on Rails", "category": "framework", "vendor": "rubyonrails", "product": "rails",
+    "cpe": "cpe:2.3:a:rubyonrails:rails:{version}", "confidence": 72,
+    "match": [{ "type": "header", "key": "Set-Cookie", "pattern": "(?i)_rails_session|_session_id", "weight": 30 }]
+  },
+  {
+    "name": "Express", "category": "framework", "vendor": "openjsfoundation", "product": "express",
+    "cpe": "cpe:2.3:a:openjsfoundation:express:{version}", "confidence": 68,
+    "match": [{ "type": "header", "key": "X-Powered-By", "pattern": "(?i)express", "weight": 30 }]
+  },
+  {
+    "name": "WebLogic", "category": "app-server", "vendor": "oracle", "product": "weblogic_server",
+    "cpe": "cpe:2.3:a:oracle:weblogic_server:{version}", "confidence": 86,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)weblogic", "weight": 40 }]
+  },
+  {
+    "name": "WebSphere", "category": "app-server", "vendor": "ibm", "product": "websphere_application_server",
+    "cpe": "cpe:2.3:a:ibm:websphere_application_server:{version}", "confidence": 84,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)websphere", "weight": 40 }]
+  },
+  {
+    "name": "Elasticsearch", "category": "search", "vendor": "elastic", "product": "elasticsearch",
+    "cpe": "cpe:2.3:a:elastic:elasticsearch:{version}", "confidence": 86,
+    "match": [
+      { "type": "body", "pattern": "(?i)cluster_name", "weight": 35 },
+      { "type": "body", "pattern": "(?i)you know, for search", "weight": 35 }
+    ]
+  },
+  {
+    "name": "Cloudflare", "category": "cdn", "vendor": "cloudflare", "product": "cloudflare",
+    "cpe": "cpe:2.3:a:cloudflare:cloudflare", "confidence": 80,
+    "match": [
+      { "type": "header", "key": "Server", "pattern": "(?i)cloudflare", "weight": 30 },
+      { "type": "header", "key": "CF-Ray", "pattern": ".+", "weight": 30 }
+    ]
+  },
+  {
+    "name": "Prometheus", "category": "monitoring", "vendor": "prometheus", "product": "prometheus",
+    "cpe": "cpe:2.3:a:prometheus:prometheus:{version}", "confidence": 74,
+    "match": [{ "type": "title", "pattern": "(?i)prometheus", "weight": 30 }]
+  },
+  {
+    "name": "Zabbix", "category": "monitoring", "vendor": "zabbix", "product": "zabbix",
+    "cpe": "cpe:2.3:a:zabbix:zabbix:{version}", "confidence": 74,
+    "match": [{ "type": "body", "pattern": "(?i)zabbix", "weight": 25 }]
+  },
+  {
+    "name": "RabbitMQ Management", "category": "message-queue", "vendor": "vmware", "product": "rabbitmq",
+    "cpe": "cpe:2.3:a:vmware:rabbitmq:{version}", "confidence": 78,
+    "match": [{ "type": "body", "pattern": "(?i)rabbitmq management|RabbitMQ Management", "weight": 30 }]
+  },
+  {
+    "name": "MinIO", "category": "object-storage", "vendor": "minio", "product": "minio",
+    "cpe": "cpe:2.3:a:minio:minio:{version}", "confidence": 82,
+    "match": [{ "type": "header", "key": "Server", "pattern": "(?i)minio", "weight": 40 }]
+  },
+  {
+    "name": "Harbor", "category": "registry", "vendor": "goharbor", "product": "harbor",
+    "cpe": "cpe:2.3:a:goharbor:harbor:{version}", "confidence": 80,
+    "match": [{ "type": "body", "pattern": "(?i)harbor", "weight": 25 }]
+  },
+  {
+    "name": "SonarQube", "category": "code-quality", "vendor": "sonarsource", "product": "sonarqube",
+    "cpe": "cpe:2.3:a:sonarsource:sonarqube:{version}", "confidence": 78,
+    "match": [{ "type": "body", "pattern": "(?i)sonarqube|sonar", "weight": 22 }]
+  },
+  {
+    "name": "Nexus Repository", "category": "registry", "vendor": "sonatype", "product": "nexus_repository_manager",
+    "cpe": "cpe:2.3:a:sonatype:nexus_repository_manager:{version}", "confidence": 80,
+    "match": [{ "type": "body", "pattern": "(?i)nexus repository manager", "weight": 35 }]
+  },
+  {
+    "name": "phpMyAdmin", "category": "database-ui", "vendor": "phpmyadmin", "product": "phpmyadmin",
+    "cpe": "cpe:2.3:a:phpmyadmin:phpmyadmin:{version}", "confidence": 78,
+    "match": [{ "type": "title", "pattern": "(?i)phpmyadmin", "weight": 35 }]
+  }
+]

@@ -11,15 +11,17 @@ import (
 )
 
 type WebTarget struct {
-	URL       string      `json:"url"`
-	FinalURL  string      `json:"final_url"`
-	Status    int         `json:"status"`
-	Title     string      `json:"title"`
-	Server    string      `json:"server"`
-	PoweredBy string      `json:"powered_by"`
-	Tech      []string    `json:"tech"`
-	Length    int         `json:"length"`
-	TLS       *TLSSummary `json:"tls,omitempty"`
+	URL         string           `json:"url"`
+	FinalURL    string           `json:"final_url"`
+	Status      int              `json:"status"`
+	Title       string           `json:"title"`
+	Server      string           `json:"server"`
+	PoweredBy   string           `json:"powered_by"`
+	Tech        []string         `json:"tech"`
+	TechDetails []FingerprintHit `json:"tech_details,omitempty"`
+	FaviconHash string           `json:"favicon_hash,omitempty"`
+	Length      int              `json:"length"`
+	TLS         *TLSSummary      `json:"tls,omitempty"`
 }
 
 type TLSSummary struct {
@@ -53,7 +55,42 @@ func Probe(ctx context.Context, f *Fetcher, rawURL string) (*WebTarget, int, err
 			t.Title = t.Title[:200]
 		}
 	}
-	t.Tech = DetectTech(resp.Headers, body)
+	if t.Status < 400 {
+		if fav, err := f.Get(ctx, BaseURL(t.FinalURL)+"/favicon.ico"); err == nil && fav.Status == 200 && len(fav.Body) > 0 {
+			if isImagePayload(fav.Headers.Get("Content-Type"), fav.Body) {
+				t.FaviconHash = FaviconHash(fav.Body)
+			}
+		}
+	}
+	techSet := map[string]bool{}
+	techBase := map[string]bool{}
+	for _, hit := range DetectFingerprints(resp.Headers, body, t.Title, t.FaviconHash, t.Status) {
+		t.TechDetails = append(t.TechDetails, hit)
+		name := hit.Name
+		if hit.Version != "" {
+			name += " " + hit.Version
+		}
+		if !techSet[strings.ToLower(name)] {
+			techSet[strings.ToLower(name)] = true
+			techBase[strings.ToLower(hit.Name)] = true
+			t.Tech = append(t.Tech, name)
+		}
+	}
+	for _, name := range DetectTech(resp.Headers, body) {
+		key := strings.ToLower(name)
+		skip := techBase[key] || techSet[key]
+		for base := range techBase {
+			if strings.Contains(base, key) || strings.Contains(key, base) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		techSet[key] = true
+		t.Tech = append(t.Tech, name)
+	}
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 		cert := resp.TLS.PeerCertificates[0]
 		sum := &TLSSummary{

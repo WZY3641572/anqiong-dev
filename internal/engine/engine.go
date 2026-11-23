@@ -248,6 +248,11 @@ func (m *Manager) run(taskID string) {
 				break
 			}
 			subs := scan.EnumerateSubdomains(baseCtx, domain, 80)
+			if optBool(task.Options.PassiveSubdomain, false) {
+				passive := scan.EnumerateSubdomainsPassive(baseCtx, domain, 60)
+				logf("subdomain", "被动子域源返回 %d 条（%s）", len(passive), domain)
+				subs = append(subs, passive...)
+			}
 			for _, sub := range subs {
 				key := strings.ToLower(sub)
 				if seenHosts[key] {
@@ -429,7 +434,7 @@ func (m *Manager) run(taskID string) {
 				continue
 			}
 			webTargets[base] = t
-			meta, _ := json.Marshal(map[string]any{"status": t.Status, "server": t.Server, "powered_by": t.PoweredBy, "tls": t.TLS})
+			meta, _ := json.Marshal(map[string]any{"status": t.Status, "server": t.Server, "powered_by": t.PoweredBy, "tls": t.TLS, "favicon_hash": t.FaviconHash, "tech_details": t.TechDetails})
 			asset := addAsset(&model.Asset{Kind: "url", Value: base, Host: hostOf(base), Port: portOf(base), URL: t.FinalURL,
 				Title: t.Title, Tech: t.Tech, Meta: string(meta)})
 			webAssets[base] = asset

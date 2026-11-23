@@ -75,20 +75,21 @@ type Task struct {
 }
 
 type TaskOptions struct {
-	Targets      []string `json:"targets"`
-	Ports        string   `json:"ports"`
-	CustomPorts  string   `json:"custom_ports"`
-	HTTPProbe    bool     `json:"http_probe"`
-	PathScan     bool     `json:"path_scan"`
-	Checks       []string `json:"checks"`
-	Nuclei       bool     `json:"nuclei"`
-	AI           bool     `json:"ai"`
-	Intensity    string   `json:"intensity"`
-	Timeout      int      `json:"timeout"`
-	MaxHosts     int      `json:"max_hosts"`
-	Crawl        *bool    `json:"crawl,omitempty"`
-	Subdomain    *bool    `json:"subdomain,omitempty"`
-	ActiveChecks *bool    `json:"active_checks,omitempty"`
+	Targets          []string `json:"targets"`
+	Ports            string   `json:"ports"`
+	CustomPorts      string   `json:"custom_ports"`
+	HTTPProbe        bool     `json:"http_probe"`
+	PathScan         bool     `json:"path_scan"`
+	Checks           []string `json:"checks"`
+	Nuclei           bool     `json:"nuclei"`
+	AI               bool     `json:"ai"`
+	Intensity        string   `json:"intensity"`
+	Timeout          int      `json:"timeout"`
+	MaxHosts         int      `json:"max_hosts"`
+	Crawl            *bool    `json:"crawl,omitempty"`
+	Subdomain        *bool    `json:"subdomain,omitempty"`
+	PassiveSubdomain *bool    `json:"passive_subdomain,omitempty"`
+	ActiveChecks     *bool    `json:"active_checks,omitempty"`
 }
 
 type TaskLog struct {

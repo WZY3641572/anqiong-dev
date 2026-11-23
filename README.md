@@ -27,7 +27,7 @@
 | 模块 | 能力 |
 | --- | --- |
 | 项目与授权 | 项目级授权依据、目标清单、授权确认；所有任务强制范围校验 |
-| 资产侦察 | TCP connect 端口扫描、Banner、服务识别、HTTP 探测、标题、TLS、技术指纹 |
+| 资产侦察 | TCP connect 端口扫描、Banner、服务识别、HTTP 探测、标题、TLS、技术指纹；数据驱动指纹规则含版本/CPE/置信度、favicon MMH3、可选被动子域多源（crt.sh / HackerTarget / OTX），见 `docs/SCAN.md` |
 | 路径发现 | 90+ 敏感路径（.git、.env、备份包、Actuator、Swagger、Druid、phpinfo 等） |
 | 爬虫与前端分析 | 同源爬虫、JS 端点提取、硬编码密钥/Token 识别 |
 | 子域枚举 | 常见子域字典，自动校验授权范围 |
