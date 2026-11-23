@@ -1,0 +1,130 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"anqiong/internal/model"
+)
+
+func testProvider(kind, base string) *model.ProviderSecret {
+	return &model.ProviderSecret{
+		Provider: model.Provider{Kind: kind, BaseURL: base, Model: "test-model", Temperature: 0.2},
+		APIKey:   "test-key",
+	}
+}
+
+func TestOpenAIEndpointVariants(t *testing.T) {
+	cases := map[string]string{
+		"https://api.openai.com":                            "https://api.openai.com/v1/chat/completions",
+		"https://api.deepseek.com/v1":                       "https://api.deepseek.com/v1/chat/completions",
+		"https://open.bigmodel.cn/api/paas/v4":              "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+		"https://dashscope.aliyuncs.com/compatible-mode/v1": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+		"http://127.0.0.1:11434/v1":                         "http://127.0.0.1:11434/v1/chat/completions",
+	}
+	for in, want := range cases {
+		if got := openAIEndpoint(in); got != want {
+			t.Fatalf("openAIEndpoint(%q)=%q want %q", in, got, want)
+		}
+	}
+}
+
+func TestOpenAINonStream(t *testing.T) {
+	var gotPath, gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"你好"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}`)
+	}))
+	defer server.Close()
+	result, err := (&Runner{}).complete(context.Background(), testProvider("openai", server.URL), ChatOptions{
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/v1/chat/completions" || gotAuth != "Bearer test-key" {
+		t.Fatalf("path=%s auth=%s", gotPath, gotAuth)
+	}
+	if result.Message.Content != "你好" || result.TotalTokens != 5 {
+		t.Fatalf("unexpected result %+v", result)
+	}
+}
+
+func TestOpenAIStream(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	var streamed strings.Builder
+	result, err := (&Runner{}).complete(context.Background(), testProvider("openai", server.URL), ChatOptions{
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32, Stream: true,
+		OnDelta: func(s string) error { streamed.WriteString(s); return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Message.Content != "你好" || streamed.String() != "你好" {
+		t.Fatalf("content=%q streamed=%q", result.Message.Content, streamed.String())
+	}
+}
+
+func TestAnthropic(t *testing.T) {
+	var gotVersion, gotKey string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotVersion = r.Header.Get("anthropic-version")
+		gotKey = r.Header.Get("x-api-key")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["system"] != "system prompt" {
+			t.Errorf("system=%v", body["system"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"toolu_1","name":"get_findings","input":{"limit":1}}],"stop_reason":"tool_use"}`)
+	}))
+	defer server.Close()
+	result, err := (&Runner{}).complete(context.Background(), testProvider("anthropic", server.URL), ChatOptions{
+		Messages: []ChatMessage{{Role: "system", Content: "system prompt"}, {Role: "user", Content: "hi"}}, MaxTokens: 32,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotVersion != "2023-06-01" || gotKey != "test-key" {
+		t.Fatalf("headers version=%s key=%s", gotVersion, gotKey)
+	}
+	if result.Message.Content != "ok" || len(result.Message.ToolCalls) != 1 || result.Message.ToolCalls[0].Function.Name != "get_findings" {
+		t.Fatalf("unexpected result %+v", result.Message)
+	}
+}
+
+func TestGemini(t *testing.T) {
+	var gotKey, gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("x-goog-api-key")
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"candidates":[{"content":{"parts":[{"text":"ok"},{"functionCall":{"name":"get_assets","args":{"limit":2}}}]}}]}`)
+	}))
+	defer server.Close()
+	result, err := (&Runner{}).complete(context.Background(), testProvider("gemini", server.URL), ChatOptions{
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotKey != "test-key" || gotPath != "/v1beta/models/test-model:generateContent" {
+		t.Fatalf("key=%s path=%s", gotKey, gotPath)
+	}
+	if result.Message.Content != "ok" || len(result.Message.ToolCalls) != 1 || result.Message.ToolCalls[0].Function.Name != "get_assets" {
+		t.Fatalf("unexpected result %+v", result.Message)
+	}
+}

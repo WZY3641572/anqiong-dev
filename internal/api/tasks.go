@@ -1,0 +1,341 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"anqiong/internal/engine"
+	"anqiong/internal/model"
+	"anqiong/internal/scan"
+)
+
+func defaultOptions(opts *model.TaskOptions, mode string) {
+	if opts.Ports == "" && opts.CustomPorts == "" {
+		opts.Ports = "top"
+	}
+	if opts.Timeout <= 0 || opts.Timeout > 30 {
+		opts.Timeout = 4
+	}
+	if opts.Intensity == "" {
+		opts.Intensity = "normal"
+	}
+	switch opts.Intensity {
+	case "quiet", "normal", "aggressive":
+	default:
+		opts.Intensity = "normal"
+	}
+	if opts.MaxHosts <= 0 || opts.MaxHosts > 256 {
+		opts.MaxHosts = 64
+	}
+	if mode == "recon" {
+		opts.AI = false
+	}
+	if mode == "ai" {
+		opts.AI = true
+	}
+	if opts.Crawl == nil {
+		v := mode != "recon"
+		opts.Crawl = &v
+	}
+	if opts.Subdomain == nil {
+		v := mode != "recon"
+		opts.Subdomain = &v
+	}
+	if opts.ActiveChecks == nil {
+		v := mode != "recon"
+		opts.ActiveChecks = &v
+	}
+}
+
+func (s *Server) handleProjectTasks(w http.ResponseWriter, r *http.Request) {
+	tasks, err := s.st.ListTasks(r.PathValue("id"), 200)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	tasks, err := s.st.ListTasks(r.URL.Query().Get("project_id"), limit)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	project, err := s.st.GetProject(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "项目不存在")
+		return
+	}
+	if !project.Authorized {
+		fail(w, http.StatusForbidden, "项目未确认授权，禁止创建测试任务")
+		return
+	}
+	var in struct {
+		Name    string            `json:"name"`
+		Mode    string            `json:"mode"`
+		Options model.TaskOptions `json:"options"`
+	}
+	if err := decode(r, &in); err != nil {
+		fail(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	mode := strings.TrimSpace(in.Mode)
+	if mode == "" {
+		mode = "full"
+	}
+	switch mode {
+	case "recon", "full", "ai":
+	default:
+		fail(w, http.StatusBadRequest, "无效任务模式")
+		return
+	}
+	targets := normalizeTargets(in.Options.Targets)
+	if len(targets) == 0 {
+		targets = project.Targets
+	}
+	scope, err := scan.NewScope(project)
+	if err != nil {
+		fail(w, http.StatusForbidden, err.Error())
+		return
+	}
+	for _, t := range targets {
+		if strings.Contains(t, "://") {
+			err = scope.CheckURL(t)
+		} else {
+			err = scope.CheckHost(t)
+		}
+		if err != nil {
+			fail(w, http.StatusBadRequest, "任务目标越界: "+err.Error())
+			return
+		}
+	}
+	if len(targets) == 0 {
+		fail(w, http.StatusBadRequest, "没有可用目标")
+		return
+	}
+	in.Options.Targets = targets
+	defaultOptions(&in.Options, mode)
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = fmt.Sprintf("%s 扫描 %s", modeName(mode), time.Now().Format("01-02 15:04"))
+	}
+	user := currentUser(r)
+	task := &model.Task{
+		ProjectID: project.ID, Name: name, Mode: mode, Options: in.Options, CreatedBy: user.ID,
+	}
+	if err := s.st.CreateTask(task); err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "task.create", task.ID, name)
+	_ = s.engine.Start(task.ID)
+	writeJSON(w, http.StatusCreated, task)
+}
+
+func modeName(mode string) string {
+	switch mode {
+	case "recon":
+		return "侦察"
+	case "ai":
+		return "AI 自主"
+	default:
+		return "全量"
+	}
+}
+
+func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	task, err := s.st.GetTask(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	counts, _ := s.st.Counts(task.ProjectID, task.ID)
+	task.Counts = counts
+	writeJSON(w, http.StatusOK, task)
+}
+
+func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
+	task, err := s.st.GetTask(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	if task.Status == model.TaskRunning {
+		fail(w, http.StatusConflict, "任务正在运行，请先停止")
+		return
+	}
+	if err := s.st.DeleteTask(task.ID); err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "task.delete", task.ID, task.Name)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleStopTask(w http.ResponseWriter, r *http.Request) {
+	task, err := s.st.GetTask(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	s.engine.Stop(task.ID)
+	s.audit(r, "task.stop", task.ID, task.Name)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
+}
+
+func (s *Server) handleRestartTask(w http.ResponseWriter, r *http.Request) {
+	old, err := s.st.GetTask(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	project, err := s.st.GetProject(old.ProjectID)
+	if err != nil {
+		fail(w, http.StatusNotFound, "项目不存在")
+		return
+	}
+	user := currentUser(r)
+	task := &model.Task{
+		ProjectID: project.ID, Name: old.Name + " · 复测", Mode: old.Mode, Options: old.Options, CreatedBy: user.ID,
+	}
+	if err := s.st.CreateTask(task); err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "task.restart", task.ID, task.Name)
+	_ = s.engine.Start(task.ID)
+	writeJSON(w, http.StatusCreated, task)
+}
+
+func (s *Server) handleAnalyzeTask(w http.ResponseWriter, r *http.Request) {
+	task, err := s.st.GetTask(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	project, err := s.st.GetProject(task.ProjectID)
+	if err != nil {
+		fail(w, http.StatusNotFound, "项目不存在")
+		return
+	}
+	if !project.Authorized {
+		fail(w, http.StatusForbidden, "项目未确认授权")
+		return
+	}
+	s.aiMu.Lock()
+	if s.analyzing[task.ID] {
+		s.aiMu.Unlock()
+		fail(w, http.StatusConflict, "该任务已有智能分析在进行")
+		return
+	}
+	s.analyzing[task.ID] = true
+	s.aiMu.Unlock()
+	go func() {
+		defer func() {
+			s.aiMu.Lock()
+			delete(s.analyzing, task.ID)
+			s.aiMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		logf := func(level, format string, args ...any) {
+			msg := fmt.Sprintf(format, args...)
+			entry, err := s.st.AddLog(task.ID, level, "ai", msg)
+			if err == nil && entry != nil {
+				s.hub.Publish(model.Event{Type: "log", TaskID: task.ID, ProjectID: project.ID, Data: entry})
+			}
+		}
+		summary, err := s.ai.Analyze(ctx, project, task, logf)
+		if err != nil {
+			logf("warn", "智能分析失败: %v", err)
+			return
+		}
+		_ = s.st.SetTaskAISummary(task.ID, summary)
+		logf("ai", "智能分析完成")
+		latest, _ := s.st.GetTask(task.ID)
+		if latest == nil {
+			latest = task
+		}
+		assets, _ := s.st.ListAssets(project.ID, task.ID, "", 2000)
+		findings, _ := s.st.ListFindings(project.ID, task.ID, "", "", "", 2000)
+		content := engine.BuildReport(project, latest, assets, findings)
+		updated, err := s.st.UpdateLatestReport(task.ID, content)
+		if err != nil {
+			logf("warn", "报告更新失败: %v", err)
+		} else if !updated {
+			_ = s.st.CreateReport(&model.Report{
+				ProjectID: project.ID, TaskID: task.ID, Title: project.Name + " 渗透测试报告",
+				Format: "markdown", Content: content,
+			})
+		} else {
+			logf("ai", "报告已同步 AI 研判结论")
+		}
+		s.hub.Publish(model.Event{Type: "task", TaskID: task.ID, ProjectID: project.ID, Data: map[string]string{"ai": "done"}})
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "started"})
+}
+
+func (s *Server) handleTaskReport(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	reports, err := s.st.ListReports("", taskID)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(reports) == 0 {
+		fail(w, http.StatusNotFound, "报告尚未生成")
+		return
+	}
+	report, err := s.st.GetReport(reports[0].ID)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleRegenerateReport(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	task, err := s.st.GetTask(taskID)
+	if err != nil {
+		fail(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	project, err := s.st.GetProject(task.ProjectID)
+	if err != nil {
+		fail(w, http.StatusNotFound, "项目不存在")
+		return
+	}
+	assets, _ := s.st.ListAssets(project.ID, task.ID, "", 2000)
+	findings, _ := s.st.ListFindings(project.ID, task.ID, "", "", "", 2000)
+	content := engine.BuildReport(project, task, assets, findings)
+	updated, err := s.st.UpdateLatestReport(task.ID, content)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !updated {
+		report := &model.Report{ProjectID: project.ID, TaskID: task.ID, Title: project.Name + " 渗透测试报告", Format: "markdown", Content: content}
+		if err := s.st.CreateReport(report); err != nil {
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	s.audit(r, "report.regenerate", task.ID, "重新生成报告")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}

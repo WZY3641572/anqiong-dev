@@ -1,0 +1,234 @@
+package model
+
+import "time"
+
+const (
+	TaskQueued   = "queued"
+	TaskRunning  = "running"
+	TaskDone     = "done"
+	TaskFailed   = "failed"
+	TaskStopped  = "stopped"
+	TaskCanceled = "canceled"
+)
+
+const (
+	FindingOpen      = "open"
+	FindingConfirmed = "confirmed"
+	FindingFixed     = "fixed"
+	FindingIgnored   = "ignored"
+)
+
+type User struct {
+	ID           string    `json:"id"`
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"-"`
+	Role         string    `json:"role"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type Project struct {
+	ID                 string    `json:"id"`
+	Name               string    `json:"name"`
+	Client             string    `json:"client"`
+	Description        string    `json:"description"`
+	AuthorizationBasis string    `json:"authorization_basis"`
+	Authorized         bool      `json:"authorized"`
+	Targets            []string  `json:"targets"`
+	CreatedBy          string    `json:"created_by"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+	TaskCount          int       `json:"task_count"`
+	AssetCount         int       `json:"asset_count"`
+	FindingCount       int       `json:"finding_count"`
+	CriticalCount      int       `json:"critical_count"`
+	HighCount          int       `json:"high_count"`
+}
+
+type TaskCounts struct {
+	Assets   int `json:"assets"`
+	Findings int `json:"findings"`
+	Critical int `json:"critical"`
+	High     int `json:"high"`
+	Medium   int `json:"medium"`
+	Low      int `json:"low"`
+	Info     int `json:"info"`
+}
+
+type Task struct {
+	ID          string      `json:"id"`
+	ProjectID   string      `json:"project_id"`
+	ProjectName string      `json:"project_name,omitempty"`
+	Name        string      `json:"name"`
+	Mode        string      `json:"mode"`
+	Status      string      `json:"status"`
+	Stage       string      `json:"stage"`
+	Progress    int         `json:"progress"`
+	Options     TaskOptions `json:"options"`
+	Summary     string      `json:"summary"`
+	AISummary   string      `json:"ai_summary"`
+	Error       string      `json:"error"`
+	Counts      TaskCounts  `json:"counts"`
+	CreatedBy   string      `json:"created_by"`
+	CreatedAt   time.Time   `json:"created_at"`
+	StartedAt   *time.Time  `json:"started_at,omitempty"`
+	FinishedAt  *time.Time  `json:"finished_at,omitempty"`
+}
+
+type TaskOptions struct {
+	Targets      []string `json:"targets"`
+	Ports        string   `json:"ports"`
+	CustomPorts  string   `json:"custom_ports"`
+	HTTPProbe    bool     `json:"http_probe"`
+	PathScan     bool     `json:"path_scan"`
+	Checks       []string `json:"checks"`
+	Nuclei       bool     `json:"nuclei"`
+	AI           bool     `json:"ai"`
+	Intensity    string   `json:"intensity"`
+	Timeout      int      `json:"timeout"`
+	MaxHosts     int      `json:"max_hosts"`
+	Crawl        *bool    `json:"crawl,omitempty"`
+	Subdomain    *bool    `json:"subdomain,omitempty"`
+	ActiveChecks *bool    `json:"active_checks,omitempty"`
+}
+
+type TaskLog struct {
+	ID      int64     `json:"id"`
+	TaskID  string    `json:"task_id"`
+	Level   string    `json:"level"`
+	Source  string    `json:"source"`
+	Message string    `json:"message"`
+	TS      time.Time `json:"ts"`
+}
+
+type Asset struct {
+	ID        string    `json:"id"`
+	ProjectID string    `json:"project_id"`
+	TaskID    string    `json:"task_id"`
+	Kind      string    `json:"kind"`
+	Value     string    `json:"value"`
+	Host      string    `json:"host"`
+	Port      int       `json:"port"`
+	URL       string    `json:"url"`
+	Title     string    `json:"title"`
+	Tech      []string  `json:"tech"`
+	Meta      string    `json:"meta"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+}
+
+type Finding struct {
+	ID          string    `json:"id"`
+	ProjectID   string    `json:"project_id"`
+	TaskID      string    `json:"task_id"`
+	AssetID     string    `json:"asset_id"`
+	CheckID     string    `json:"check_id"`
+	Title       string    `json:"title"`
+	Severity    string    `json:"severity"`
+	Category    string    `json:"category"`
+	URL         string    `json:"url"`
+	Description string    `json:"description"`
+	Evidence    string    `json:"evidence"`
+	Request     string    `json:"request"`
+	Response    string    `json:"response"`
+	Remediation string    `json:"remediation"`
+	NextStep    string    `json:"next_step"`
+	CVSS        float64   `json:"cvss"`
+	Status      string    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type Report struct {
+	ID        string    `json:"id"`
+	ProjectID string    `json:"project_id"`
+	TaskID    string    `json:"task_id"`
+	Title     string    `json:"title"`
+	Format    string    `json:"format"`
+	Content   string    `json:"content,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Provider struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Kind        string    `json:"kind"`
+	BaseURL     string    `json:"base_url"`
+	Model       string    `json:"model"`
+	Temperature float64   `json:"temperature"`
+	HasKey      bool      `json:"has_key"`
+	Enabled     bool      `json:"enabled"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type Conversation struct {
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	ProjectID    string    `json:"project_id"`
+	ProviderID   string    `json:"provider_id"`
+	CreatedBy    string    `json:"created_by"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	MessageCount int       `json:"message_count"`
+}
+
+type ChatMessageRecord struct {
+	ID             int64     `json:"id"`
+	ConversationID string    `json:"conversation_id"`
+	Role           string    `json:"role"`
+	Content        string    `json:"content"`
+	Meta           string    `json:"meta,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+type ProviderSecret struct {
+	Provider
+	APIKey string `json:"-"`
+}
+
+type AuditLog struct {
+	ID     int64     `json:"id"`
+	UserID string    `json:"user_id"`
+	Action string    `json:"action"`
+	Target string    `json:"target"`
+	Detail string    `json:"detail"`
+	IP     string    `json:"ip"`
+	TS     time.Time `json:"ts"`
+}
+
+type Stats struct {
+	Projects    int            `json:"projects"`
+	Tasks       int            `json:"tasks"`
+	Running     int            `json:"running"`
+	Assets      int            `json:"assets"`
+	Findings    int            `json:"findings"`
+	Severity    map[string]int `json:"severity"`
+	RecentTasks []*Task        `json:"recent_tasks"`
+}
+
+type LabScenario struct {
+	ID          string       `json:"id"`
+	Name        string       `json:"name"`
+	Description string       `json:"description"`
+	Level       string       `json:"level"`
+	Networks    []string     `json:"networks"`
+	Services    []LabService `json:"services"`
+	Status      string       `json:"status"`
+	Compose     string       `json:"-"`
+	WorkDir     string       `json:"-"`
+	UpdatedAt   time.Time    `json:"updated_at"`
+}
+
+type LabService struct {
+	Name    string   `json:"name"`
+	Role    string   `json:"role"`
+	Image   string   `json:"image"`
+	Ports   []string `json:"ports"`
+	Targets []string `json:"targets"`
+}
+
+type Event struct {
+	Type      string      `json:"type"`
+	TaskID    string      `json:"task_id,omitempty"`
+	ProjectID string      `json:"project_id,omitempty"`
+	TS        time.Time   `json:"ts"`
+	Data      interface{} `json:"data,omitempty"`
+}

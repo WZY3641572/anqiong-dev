@@ -1,0 +1,418 @@
+'use strict';
+
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { URL } from 'node:url';
+
+const HOST = '127.0.0.1';
+const PORT = parseInt(process.env.REMOTE_PORT || '8791', 10);
+const CHROME = process.env.CHROME || 'C:/Users/Administrator/AppData/Local/Google/Chrome/Bin/chrome.exe';
+const DEBUG_PORT = parseInt(process.env.REMOTE_DEBUG_PORT || '9333', 10);
+const VIEW_W = 1400;
+const VIEW_H = 900;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let chrome = null;
+let ws = null;
+let seq = 0;
+const pending = new Map();
+let currentURL = '';
+let profileDir = '';
+
+function send(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== 1) return reject(new Error('remote session not connected'));
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+async function killChrome() {
+  try { if (ws) ws.close(); } catch (_) {}
+  ws = null;
+  try { if (chrome) chrome.kill(); } catch (_) {}
+  chrome = null;
+  currentURL = '';
+  pending.clear();
+}
+
+async function openChrome(targetURL) {
+  await killChrome();
+  profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anqiong-remote-'));
+  chrome = spawn(CHROME, [
+    '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run',
+    '--ignore-certificate-errors', '--remote-allow-origins=*',
+    `--window-size=${VIEW_W},${VIEW_H}`, `--user-data-dir=${profileDir}`,
+    `--remote-debugging-port=${DEBUG_PORT}`, 'about:blank'
+  ], { stdio: 'ignore' });
+  chrome.on('exit', () => { ws = null; });
+
+  let ready = false;
+  for (let i = 0; i < 80; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
+      if (r.ok) { ready = true; break; }
+    } catch (_) {}
+    await sleep(250);
+  }
+  if (!ready) throw new Error('Chrome debugging endpoint did not start');
+
+  const list = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`).then((r) => r.json());
+  const page = list.find((t) => t.type === 'page') || list[0];
+  if (!page || !page.webSocketDebuggerUrl) throw new Error('no page target');
+  ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = () => reject(new Error('CDP websocket failed'));
+  });
+  ws.onmessage = (event) => {
+    const msg = JSON.parse(event.data);
+    if (!msg.id || !pending.has(msg.id)) return;
+    const p = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) p.reject(new Error(msg.error.message));
+    else p.resolve(msg.result);
+  };
+  await send('Page.enable');
+  await send('Runtime.enable');
+  await send('Page.navigate', { url: targetURL });
+  await sleep(8000);
+  currentURL = targetURL;
+  return { ok: true, url: currentURL };
+}
+
+async function screenshot() {
+  const r = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+  return Buffer.from(r.data, 'base64');
+}
+
+async function clickAt(x, y) {
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+  await sleep(180);
+}
+
+const KEYMAP = {
+  ' ': [' ', 'Space', 32, false], '-': ['-', 'Minus', 189, false], '=': ['=', 'Equal', 187, false],
+  '[': ['[', 'BracketLeft', 219, false], ']': [']', 'BracketRight', 221, false],
+  ';': [';', 'Semicolon', 186, false], "'": ["'", 'Quote', 222, false],
+  ',': [',', 'Comma', 188, false], '.': ['.', 'Period', 190, false],
+  '/': ['/', 'Slash', 191, false], '\\': ['\\', 'Backslash', 220, false],
+  '_': ['-', 'Minus', 189, true], '+': ['=', 'Equal', 187, true],
+  '{': ['[', 'BracketLeft', 219, true], '}': [']', 'BracketRight', 221, true],
+  ':': [';', 'Semicolon', 186, true], '"': ["'", 'Quote', 222, true],
+  '<': [',', 'Comma', 188, true], '>': ['.', 'Period', 190, true],
+  '?': ['/', 'Slash', 191, true], '|': ['\\', 'Backslash', 220, true],
+  '!': ['1', 'Digit1', 49, true], '@': ['2', 'Digit2', 50, true], '#': ['3', 'Digit3', 51, true],
+  '$': ['4', 'Digit4', 52, true], '%': ['5', 'Digit5', 53, true], '^': ['6', 'Digit6', 54, true],
+  '&': ['7', 'Digit7', 55, true], '*': ['8', 'Digit8', 56, true],
+  '(': ['9', 'Digit9', 57, true], ')': ['0', 'Digit0', 48, true]
+};
+
+function charInfo(ch) {
+  if (/[a-z]/.test(ch)) return { key: ch, code: 'Key' + ch.toUpperCase(), vk: ch.toUpperCase().charCodeAt(0), text: ch, modifiers: 0 };
+  if (/[A-Z]/.test(ch)) return { key: ch, code: 'Key' + ch, vk: ch.charCodeAt(0), text: ch, modifiers: 8 };
+  if (/[0-9]/.test(ch)) return { key: ch, code: 'Digit' + ch, vk: ch.charCodeAt(0), text: ch, modifiers: 0 };
+  const m = KEYMAP[ch];
+  if (!m) return null;
+  return { key: m[0], code: m[1], vk: m[2], text: ch, modifiers: m[3] ? 8 : 0 };
+}
+
+async function typeText(text, delay) {
+  const d = Math.max(20, Math.min(1000, parseInt(delay, 10) || 110));
+  for (const ch of String(text)) {
+    const info = charInfo(ch);
+    if (!info) continue;
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: info.key, code: info.code, text: info.text, windowsVirtualKeyCode: info.vk, nativeVirtualKeyCode: info.vk, modifiers: info.modifiers });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: info.key, code: info.code, windowsVirtualKeyCode: info.vk, nativeVirtualKeyCode: info.vk, modifiers: info.modifiers });
+    await sleep(d);
+  }
+}
+
+const NAMED = {
+  Enter: ['Enter', 13], Tab: ['Tab', 9], Escape: ['Escape', 27], Backspace: ['Backspace', 8], Delete: ['Delete', 46],
+  ArrowUp: ['ArrowUp', 38], ArrowDown: ['ArrowDown', 40], ArrowLeft: ['ArrowLeft', 37], ArrowRight: ['ArrowRight', 39],
+  Home: ['Home', 36], End: ['End', 35], PageUp: ['PageUp', 33], PageDown: ['PageDown', 34],
+  F5: ['F5', 116], F12: ['F12', 123], Space: [' ', 32]
+};
+
+async function pressKey(name, modifiers, codeOverride, vkOverride) {
+  const n = NAMED[name] || [name, vkOverride || 0];
+  const code = codeOverride || (name === 'Space' ? 'Space' : name);
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: n[0], code, windowsVirtualKeyCode: n[1], nativeVirtualKeyCode: n[1], modifiers: modifiers || 0 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: n[0], code, windowsVirtualKeyCode: n[1], nativeVirtualKeyCode: n[1], modifiers: modifiers || 0 });
+  await sleep(160);
+}
+
+async function combo(keys) {
+  const mods = { Control: [17, 'ControlLeft', 2], Shift: [16, 'ShiftLeft', 8], Alt: [18, 'AltLeft', 1], Meta: [91, 'MetaLeft', 4] };
+  const down = [];
+  let modMask = 0;
+  for (const k of keys.slice(0, -1)) {
+    const m = mods[k];
+    if (!m) continue;
+    modMask |= m[2];
+    down.push(m);
+  }
+  for (const m of down) await send('Input.dispatchKeyEvent', { type: 'keyDown', key: m[1].replace('Left', ''), code: m[1], windowsVirtualKeyCode: m[0], nativeVirtualKeyCode: m[0], modifiers: modMask });
+  const last = keys[keys.length - 1] || '';
+  if (last.length === 1 && /[a-z]/i.test(last)) {
+    await pressKey(last.toLowerCase(), modMask, 'Key' + last.toUpperCase(), last.toUpperCase().charCodeAt(0));
+  } else {
+    await pressKey(last, modMask);
+  }
+  for (const m of down.reverse()) await send('Input.dispatchKeyEvent', { type: 'keyUp', key: m[1].replace('Left', ''), code: m[1], windowsVirtualKeyCode: m[0], nativeVirtualKeyCode: m[0], modifiers: modMask });
+  await sleep(200);
+}
+
+function json(res, code, obj) {
+  const body = Buffer.from(JSON.stringify(obj));
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, 'cache-control': 'no-store' });
+  res.end(body);
+}
+
+async function body(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 1 << 20) { reject(new Error('body too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw) return resolve({});
+      try { resolve(JSON.parse(raw)); } catch (e) { reject(e); }
+    });
+    req.on('error', reject);
+  });
+}
+
+const HTML = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>黯穹 · 远程控制台</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#05080f;color:#dce9fb;font:13px/1.5 "Microsoft YaHei",system-ui,sans-serif}
+.top{display:flex;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid #1b2a3f;background:#08111d;flex-wrap:wrap}
+.top input{flex:1;min-width:260px;background:#040a13;border:1px solid #24384f;color:#dce9fb;border-radius:7px;padding:7px 9px;font:12px/1.4 Consolas,monospace}
+button{background:#102033;border:1px solid #2b4563;color:#cfe6ff;border-radius:7px;padding:6px 10px;cursor:pointer;font-size:12px}
+button:hover{border-color:#22d3ee;color:#fff}button.primary{background:#0e7490;border-color:#22d3ee;color:#fff}
+.wrap{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:10px;padding:10px;height:calc(100% - 55px)}
+.stage{background:#02060c;border:1px solid #1b2a3f;border-radius:10px;overflow:auto;position:relative}
+.stage img{display:block;width:100%;height:auto;cursor:crosshair}
+.side{display:flex;flex-direction:column;gap:8px;min-width:0}
+.box{background:#08111d;border:1px solid #1b2a3f;border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:7px}
+.box h3{margin:0 0 2px;font-size:12px;color:#22d3ee;letter-spacing:1px}
+.row{display:flex;gap:6px;flex-wrap:wrap}
+.side input,.side textarea{width:100%;background:#040a13;border:1px solid #24384f;color:#dce9fb;border-radius:7px;padding:7px 8px;font:12px Consolas,monospace}
+textarea{resize:vertical;min-height:60px}
+.hint{font-size:11px;color:#6f86a3}.status{font-size:11px;color:#8da4bf;font-family:Consolas,monospace;word-break:break-all}
+button.small{padding:4px 7px;font-size:11px}
+</style></head><body>
+<div class="top">
+  <b style="color:#22d3ee;letter-spacing:1px">ANQIONG REMOTE</b>
+  <input id="url" placeholder="Guacamole / VNC / RDP Web URL" value="">
+  <button class="primary" onclick="openSession()">连接</button>
+  <button onclick="closeSession()">断开</button>
+  <span class="status" id="status">未连接</span>
+</div>
+<div class="wrap">
+  <div class="stage" id="stage"><img id="screen" alt="remote screen" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="></div>
+  <div class="side">
+    <div class="box"><h3>键盘</h3>
+      <textarea id="text" placeholder="输入要发送到远程的文本（ASCII）"></textarea>
+      <div class="row"><button class="primary" onclick="sendText()">逐键发送</button><button onclick="insertText()">整段插入</button><input id="delay" value="110" style="width:64px" title="每字符延迟 ms"></div>
+      <div class="row"><button class="small" onclick="key('Enter')">Enter</button><button class="small" onclick="key('Tab')">Tab</button><button class="small" onclick="key('Escape')">Esc</button><button class="small" onclick="key('F12')">F12</button></div>
+      <div class="row"><button class="primary" onclick="guacText()">远程直写</button><button onclick="guacProbe()">通道自检</button></div>
+      <div class="hint" id="guacStatus"></div>
+      <div class="row"><button class="small" onclick="combo(['Control','Space'])">Ctrl+Space</button><button class="small" onclick="combo(['Control','Shift','J'])">Ctrl+Shift+J</button><button class="small" onclick="combo(['Control','A'])">Ctrl+A</button></div>
+      <div class="hint">点击截图可左键点击远程桌面；截图约 1.2s 刷新。输入法切到英文后再发送。</div>
+    </div>
+    <div class="box"><h3>坐标</h3><div class="status" id="coord">—</div><div class="hint">截图按原始 1400x900 映射回远程坐标。</div></div>
+    <div class="box"><h3>说明</h3><div class="hint">这是“浏览器/VNC 单向通道”适配器：平台通过本地 Chrome 驱动 Guacamole，不再依赖跳板机回连。长 payload 建议分段核对。</div></div>
+  </div>
+</div>
+<script>
+const BASE = location.pathname.startsWith('/remote') ? '/remote' : '';
+const img = document.getElementById('screen');
+const statusEl = document.getElementById('status');
+const coordEl = document.getElementById('coord');
+let open = false, timer = null;
+
+async function api(path, opts) {
+  const r = await fetch(BASE + path, opts);
+  if (!r.ok) throw new Error(await r.text());
+  const ct = r.headers.get('content-type') || '';
+  return ct.includes('json') ? r.json() : r;
+}
+async function openSession() {
+  const url = document.getElementById('url').value.trim();
+  if (!url) return;
+  statusEl.textContent = '连接中...';
+  try {
+    await api('/api/open', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({url})});
+    open = true; statusEl.textContent = '已连接'; refresh();
+  } catch (e) { statusEl.textContent = '失败: ' + e.message; }
+}
+async function closeSession() { try { await api('/api/close', {method:'POST'}); } catch (_) {} open=false; statusEl.textContent='已断开'; }
+function refresh() {
+  if (!open) return;
+  const im = new Image();
+  im.onload = () => { img.src = im.src; setTimeout(refresh, 1200); };
+  im.onerror = () => setTimeout(refresh, 2000);
+  im.src = BASE + '/api/shot?t=' + Date.now();
+}
+img.addEventListener('click', async (e) => {
+  const r = img.getBoundingClientRect();
+  const x = Math.round((e.clientX - r.left) * (img.naturalWidth || 1400) / r.width);
+  const y = Math.round((e.clientY - r.top) * (img.naturalHeight || 900) / r.height);
+  coordEl.textContent = x + ', ' + y;
+  try { await api('/api/click', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({x,y})}); } catch (err) { statusEl.textContent = err.message; }
+});
+async function sendText() {
+  const text = document.getElementById('text').value;
+  if (!text) return;
+  try { await api('/api/type', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({text, delay: document.getElementById('delay').value})}); statusEl.textContent='已发送 '+text.length+' 字符'; } catch (e) { statusEl.textContent = '发送失败: '+e.message; }
+}
+async function insertText() {
+  const text = document.getElementById('text').value;
+  if (!text) return;
+  try { await api('/api/insert', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({text})}); statusEl.textContent='已插入 '+text.length+' 字符'; } catch (e) { statusEl.textContent = '插入失败: '+e.message; }
+}
+async function guacText() {
+  const el = document.getElementById('guacStatus');
+  const text = document.getElementById('text').value;
+  if (!text) return;
+  try {
+    const r = await api('/api/guac', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({op:'text', text})});
+    const sent = r && r.result && r.result.value && r.result.value.sent;
+    if (el) el.textContent = '直写已发送 ' + (sent || 0) + ' 键';
+  } catch (e) { if (el) el.textContent = '直写失败: ' + e.message; }
+}
+async function guacProbe() {
+  const el = document.getElementById('guacStatus');
+  try {
+    const r = await api('/api/guac', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({op:'probe'})});
+    const v = (r && r.result && r.result.value) || {};
+    if (el) el.textContent = '协议 ' + (v.protocol || '?') + ' · 捕获 ' + JSON.stringify(v.captured || []).slice(0, 160);
+  } catch (e) { if (el) el.textContent = '自检失败: ' + e.message; }
+}
+async function key(name) { try { await api('/api/key', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({key:name})}); } catch (e) { statusEl.textContent = e.message; } }
+async function combo(keys) { try { await api('/api/combo', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({keys})}); } catch (e) { statusEl.textContent = e.message; } }
+(async () => { try { const s = await (await fetch(BASE + '/api/status')).json(); if (s.open) { document.getElementById('url').value = s.url || ''; open=true; statusEl.textContent='已连接（恢复）'; refresh(); } } catch (_) {} })();
+</script></body></html>`;
+
+const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://127.0.0.1:' + PORT);
+  try {
+    if (req.method === 'GET' && (u.pathname === '/' || u.pathname === '/index.html')) {
+      const b = Buffer.from(HTML);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': b.length, 'cache-control': 'no-store' });
+      return res.end(b);
+    }
+    if (req.method === 'GET' && u.pathname === '/api/status') return json(res, 200, { open: !!ws, url: currentURL });
+    if (req.method === 'POST' && u.pathname === '/api/open') {
+      const b = await body(req);
+      if (!b.url) return json(res, 400, { error: 'url required' });
+      const out = await openChrome(b.url);
+      return json(res, 200, out);
+    }
+    if (req.method === 'POST' && u.pathname === '/api/close') { await killChrome(); return json(res, 200, { ok: true }); }
+    if (req.method === 'GET' && u.pathname === '/api/shot') {
+      const png = await screenshot();
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': png.length, 'cache-control': 'no-store' });
+      return res.end(png);
+    }
+    if (req.method === 'POST' && u.pathname === '/api/click') {
+      const b = await body(req);
+      await clickAt(Number(b.x) || 0, Number(b.y) || 0);
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/type') {
+      const b = await body(req);
+      await typeText(b.text || '', b.delay);
+      return json(res, 200, { ok: true, sent: String(b.text || '').length });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/guac') {
+      const b = await body(req);
+      const op = String(b.op || '');
+      const guacBase = '(function(){var m=angular.element(document.querySelector("guac-viewport")).isolateScope().$parent.client;return m})()';
+      let expr = '';
+      if (op === 'click') {
+        const x = Number(b.x) || 0, y = Number(b.y) || 0;
+        expr = `(function(){var m=${guacBase};var c=m.client;c.sendMouseState({x:${x},y:${y},left:true,middle:false,right:false,up:false,down:false});c.sendMouseState({x:${x},y:${y},left:false,middle:false,right:false,up:false,down:false});return true})()`;
+      } else if (op === 'move') {
+        const x = Number(b.x) || 0, y = Number(b.y) || 0;
+        expr = `(function(){var m=${guacBase};m.client.sendMouseState({x:${x},y:${y},left:false,middle:false,right:false,up:false,down:false});return true})()`;
+      } else if (op === 'keycode') {
+        const code = Number(b.code) || 0;
+        expr = `(function(){var t=${guacBase}.tunnel;t.sendMessage("key",${code},1);t.sendMessage("key",${code},0);return true})()`;
+      } else if (op === 'text') {
+        const text = String(b.text || '');
+        const codes = [];
+        for (const ch of text) {
+          if (/[a-z]/.test(ch)) codes.push(ch.toUpperCase().charCodeAt(0));
+          else if (/[A-Z]/.test(ch)) codes.push(ch.charCodeAt(0));
+          else if (/[0-9]/.test(ch)) codes.push(ch.charCodeAt(0));
+          else if (ch === ' ') codes.push(32);
+          else if (ch === '\n') codes.push(13);
+          else if (ch === '.') codes.push(190);
+          else if (ch === '-') codes.push(189);
+          else if (ch === '/') codes.push(191);
+          else if (ch === ':') codes.push(186);
+          else if (ch === '?') codes.push(191);
+          else if (ch === '=') codes.push(187);
+          else if (ch === '_') codes.push(189);
+          else if (ch === '&') codes.push(55);
+          else if (ch === '%') codes.push(53);
+          else if (ch === "'") codes.push(222);
+        }
+        expr = `(function(){var t=${guacBase}.tunnel;var codes=${JSON.stringify(codes)};for(var i=0;i<codes.length;i++){t.sendMessage("key",codes[i],1);t.sendMessage("key",codes[i],0)}return {sent:codes.length}})()`;
+      } else if (op === 'probe') {
+        expr = `(function(){var m=${guacBase};var t=m.tunnel;var sent=[];var orig=t.sendMessage.bind(t);t.sendMessage=function(){sent.push([].slice.call(arguments).join("|"));return orig.apply(null,arguments)};var c=m.client;c.sendKeyEvent(true,0xFFE3);c.sendKeyEvent(true,0x76);c.sendKeyEvent(false,0x76);c.sendKeyEvent(false,0xFFE3);return {protocol:m.protocol,state:m.clientState,captured:sent,mouse:typeof c.sendMouseState,key:typeof c.sendKeyEvent}})()`;
+      } else {
+        return json(res, 400, { error: 'unknown op: ' + op });
+      }
+      const out = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+      return json(res, 200, { result: out.result, exception: out.exceptionDetails || null });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/eval') {
+      const b = await body(req);
+      const expr = String(b.expr || '');
+      if (!expr || expr.length > 20000) return json(res, 400, { error: 'expr required (max 20000)' });
+      const out = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+      return json(res, 200, { result: out.result, exception: out.exceptionDetails || null });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/insert') {
+      const b = await body(req);
+      const text = String(b.text || '');
+      if (!text) return json(res, 400, { error: 'text required' });
+      await send('Input.insertText', { text });
+      await sleep(250);
+      return json(res, 200, { ok: true, sent: text.length });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/key') {
+      const b = await body(req);
+      await pressKey(b.key, b.modifiers || 0);
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/combo') {
+      const b = await body(req);
+      await combo(b.keys || []);
+      return json(res, 200, { ok: true });
+    }
+    return json(res, 404, { error: 'not found' });
+  } catch (e) {
+    return json(res, 500, { error: e.message });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log('[anqiong-remote] http://' + HOST + ':' + PORT);
+});

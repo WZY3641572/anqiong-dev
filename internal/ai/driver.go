@@ -1,0 +1,608 @@
+package ai
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"anqiong/internal/model"
+)
+
+type ChatOptions struct {
+	Messages    []ChatMessage
+	Tools       []map[string]any
+	ToolChoice  string
+	Temperature float64
+	MaxTokens   int
+	Stream      bool
+	OnDelta     func(string) error
+}
+
+type ChatResult struct {
+	Message          ChatMessage
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+}
+
+func (r *Runner) complete(ctx context.Context, p *model.ProviderSecret, opts ChatOptions) (*ChatResult, error) {
+	if p == nil {
+		return nil, fmt.Errorf("模型端点未配置")
+	}
+	if opts.MaxTokens <= 0 {
+		opts.MaxTokens = 4096
+	}
+	if opts.Temperature <= 0 {
+		opts.Temperature = p.Temperature
+	}
+	switch normalizeKind(p.Kind) {
+	case "anthropic":
+		return r.anthropic(ctx, p, opts)
+	case "gemini":
+		return r.gemini(ctx, p, opts)
+	default:
+		return r.openAI(ctx, p, opts)
+	}
+}
+
+func normalizeKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "anthropic", "claude":
+		return "anthropic"
+	case "gemini", "google":
+		return "gemini"
+	default:
+		return "openai"
+	}
+}
+
+func openAIEndpoint(base string) string {
+	b := strings.TrimSuffix(strings.TrimSpace(base), "/")
+	if b == "" {
+		return ""
+	}
+	if strings.HasSuffix(b, "/chat/completions") {
+		return b
+	}
+	if strings.HasSuffix(b, "/v1") || strings.HasSuffix(b, "/v3") || strings.HasSuffix(b, "/v4") ||
+		strings.HasSuffix(b, "/compatible-mode/v1") || strings.HasSuffix(b, "/openai/v1") {
+		return b + "/chat/completions"
+	}
+	return b + "/v1/chat/completions"
+}
+
+func (r *Runner) openAI(ctx context.Context, p *model.ProviderSecret, opts ChatOptions) (*ChatResult, error) {
+	req := chatRequest{
+		Model: p.Model, Messages: opts.Messages, Tools: opts.Tools, ToolChoice: opts.ToolChoice,
+		Temperature: opts.Temperature, MaxTokens: opts.MaxTokens, Stream: opts.Stream && opts.OnDelta != nil,
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := openAIEndpoint(p.BaseURL)
+	if endpoint == "" {
+		return nil, fmt.Errorf("模型 Base URL 未配置")
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("User-Agent", "Anqiong/2.1")
+	if p.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+	resp, err := (&http.Client{Timeout: 300 * time.Second}).Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		return nil, fmt.Errorf("模型接口返回 HTTP %d: %s", resp.StatusCode, truncate(string(data), 500))
+	}
+	if req.Stream {
+		return parseOpenAIStream(resp.Body, opts.OnDelta)
+	}
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	var out chatResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("模型响应解析失败: %w", err)
+	}
+	if out.Error != nil && out.Error.Message != "" {
+		return nil, fmt.Errorf("模型错误: %s", out.Error.Message)
+	}
+	if len(out.Choices) == 0 {
+		return nil, fmt.Errorf("模型未返回内容")
+	}
+	return &ChatResult{
+		Message:          out.Choices[0].Message,
+		PromptTokens:     out.Usage.PromptTokens,
+		CompletionTokens: out.Usage.CompletionTokens,
+		TotalTokens:      out.Usage.TotalTokens,
+	}, nil
+}
+
+type openAIStreamChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Type     string `json:"type"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func parseOpenAIStream(body io.Reader, onDelta func(string) error) (*ChatResult, error) {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	var content strings.Builder
+	tools := map[int]*ToolCall{}
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			if data == "[DONE]" {
+				break
+			}
+			continue
+		}
+		var chunk openAIStreamChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			continue
+		}
+		if chunk.Error != nil && chunk.Error.Message != "" {
+			return nil, fmt.Errorf("模型错误: %s", chunk.Error.Message)
+		}
+		for _, choice := range chunk.Choices {
+			if choice.Delta.Content != "" {
+				content.WriteString(choice.Delta.Content)
+				if onDelta != nil {
+					if err := onDelta(choice.Delta.Content); err != nil {
+						return nil, err
+					}
+				}
+			}
+			for _, tc := range choice.Delta.ToolCalls {
+				cur := tools[tc.Index]
+				if cur == nil {
+					cur = &ToolCall{Type: "function"}
+					tools[tc.Index] = cur
+				}
+				if tc.ID != "" {
+					cur.ID = tc.ID
+				}
+				if tc.Type != "" {
+					cur.Type = tc.Type
+				}
+				if tc.Function.Name != "" {
+					cur.Function.Name += tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					cur.Function.Arguments += tc.Function.Arguments
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	result := &ChatResult{Message: ChatMessage{Role: "assistant", Content: content.String()}}
+	indexes := make([]int, 0, len(tools))
+	for idx := range tools {
+		indexes = append(indexes, idx)
+	}
+	sort.Ints(indexes)
+	for _, idx := range indexes {
+		result.Message.ToolCalls = append(result.Message.ToolCalls, *tools[idx])
+	}
+	return result, nil
+}
+
+type anthropicRequest struct {
+	Model       string           `json:"model"`
+	MaxTokens   int              `json:"max_tokens"`
+	System      string           `json:"system,omitempty"`
+	Messages    []map[string]any `json:"messages"`
+	Tools       []map[string]any `json:"tools,omitempty"`
+	Temperature float64          `json:"temperature,omitempty"`
+}
+
+type anthropicResponse struct {
+	Content []struct {
+		Type  string          `json:"type"`
+		Text  string          `json:"text"`
+		ID    string          `json:"id"`
+		Name  string          `json:"name"`
+		Input json.RawMessage `json:"input"`
+	} `json:"content"`
+	StopReason string `json:"stop_reason"`
+	Error      *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func anthropicEndpoint(base string) string {
+	b := strings.TrimSuffix(strings.TrimSpace(base), "/")
+	if b == "" {
+		return ""
+	}
+	if strings.HasSuffix(b, "/messages") {
+		return b
+	}
+	if strings.HasSuffix(b, "/v1") {
+		return b + "/messages"
+	}
+	return b + "/v1/messages"
+}
+
+func (r *Runner) anthropic(ctx context.Context, p *model.ProviderSecret, opts ChatOptions) (*ChatResult, error) {
+	if p.APIKey == "" {
+		return nil, fmt.Errorf("Anthropic 端点需要 API Key")
+	}
+	system, messages := anthropicMessages(opts.Messages)
+	req := anthropicRequest{
+		Model: p.Model, MaxTokens: opts.MaxTokens, System: system, Messages: messages,
+		Tools: anthropicTools(opts.Tools), Temperature: opts.Temperature,
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := anthropicEndpoint(p.BaseURL)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("x-api-key", p.APIKey)
+	httpReq.Header.Set("anthropic-version", "2023-06-01")
+	httpReq.Header.Set("User-Agent", "Anqiong/2.1")
+	resp, err := (&http.Client{Timeout: 300 * time.Second}).Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Anthropic 返回 HTTP %d: %s", resp.StatusCode, truncate(string(data), 500))
+	}
+	var out anthropicResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("Anthropic 响应解析失败: %w", err)
+	}
+	if out.Error != nil && out.Error.Message != "" {
+		return nil, fmt.Errorf("Anthropic 错误: %s", out.Error.Message)
+	}
+	msg := ChatMessage{Role: "assistant"}
+	var text strings.Builder
+	for i, block := range out.Content {
+		switch block.Type {
+		case "text":
+			text.WriteString(block.Text)
+		case "tool_use":
+			id := block.ID
+			if id == "" {
+				id = fmt.Sprintf("toolu_%d", i)
+			}
+			input := "{}"
+			if len(block.Input) > 0 {
+				input = string(block.Input)
+			}
+			var call ToolCall
+			call.ID = id
+			call.Type = "function"
+			call.Function.Name = block.Name
+			call.Function.Arguments = input
+			msg.ToolCalls = append(msg.ToolCalls, call)
+		}
+	}
+	msg.Content = text.String()
+	if opts.OnDelta != nil && msg.Content != "" {
+		if err := opts.OnDelta(msg.Content); err != nil {
+			return nil, err
+		}
+	}
+	return &ChatResult{Message: msg}, nil
+}
+
+func anthropicMessages(messages []ChatMessage) (string, []map[string]any) {
+	var system []string
+	out := []map[string]any{}
+	appendMessage := func(role string, content any) {
+		if len(out) > 0 && out[len(out)-1]["role"] == role {
+			if prev, ok := out[len(out)-1]["content"].(string); ok {
+				if next, ok := content.(string); ok && next != "" {
+					out[len(out)-1]["content"] = prev + "\n\n" + next
+					return
+				}
+			}
+			if prevBlocks, ok := out[len(out)-1]["content"].([]map[string]any); ok {
+				if nextBlocks, ok := content.([]map[string]any); ok {
+					out[len(out)-1]["content"] = append(prevBlocks, nextBlocks...)
+					return
+				}
+			}
+		}
+		out = append(out, map[string]any{"role": role, "content": content})
+	}
+	for _, msg := range messages {
+		switch msg.Role {
+		case "system":
+			if strings.TrimSpace(msg.Content) != "" {
+				system = append(system, msg.Content)
+			}
+		case "assistant":
+			blocks := []map[string]any{}
+			if strings.TrimSpace(msg.Content) != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": msg.Content})
+			}
+			for _, call := range msg.ToolCalls {
+				var input any = map[string]any{}
+				if strings.TrimSpace(call.Function.Arguments) != "" {
+					if err := json.Unmarshal([]byte(call.Function.Arguments), &input); err != nil {
+						input = map[string]any{"raw": call.Function.Arguments}
+					}
+				}
+				blocks = append(blocks, map[string]any{"type": "tool_use", "id": call.ID, "name": call.Function.Name, "input": input})
+			}
+			if len(blocks) > 0 {
+				appendMessage("assistant", blocks)
+			}
+		case "tool":
+			block := []map[string]any{{"type": "tool_result", "tool_use_id": msg.ToolCallID, "content": msg.Content}}
+			appendMessage("user", block)
+		default:
+			if msg.Content != "" {
+				appendMessage("user", msg.Content)
+			}
+		}
+	}
+	return strings.Join(system, "\n\n"), out
+}
+
+func anthropicTools(tools []map[string]any) []map[string]any {
+	out := []map[string]any{}
+	for _, tool := range tools {
+		fn, ok := tool["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		def := map[string]any{"name": fn["name"], "description": fn["description"]}
+		if params, ok := fn["parameters"]; ok {
+			def["input_schema"] = params
+		} else {
+			def["input_schema"] = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		out = append(out, def)
+	}
+	return out
+}
+
+type geminiRequest struct {
+	SystemInstruction *geminiContent   `json:"systemInstruction,omitempty"`
+	Contents          []geminiContent  `json:"contents"`
+	Tools             []map[string]any `json:"tools,omitempty"`
+	GenerationConfig  map[string]any   `json:"generationConfig,omitempty"`
+}
+
+type geminiContent struct {
+	Role  string           `json:"role,omitempty"`
+	Parts []map[string]any `json:"parts"`
+}
+
+type geminiResponse struct {
+	Candidates []struct {
+		Content struct {
+			Parts []struct {
+				Text         string `json:"text"`
+				FunctionCall *struct {
+					Name string          `json:"name"`
+					Args json.RawMessage `json:"args"`
+				} `json:"functionCall"`
+			} `json:"parts"`
+		} `json:"content"`
+	} `json:"candidates"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func geminiEndpoint(base, modelName string) string {
+	b := strings.TrimSuffix(strings.TrimSpace(base), "/")
+	modelName = strings.TrimPrefix(strings.TrimSpace(modelName), "models/")
+	if strings.HasSuffix(b, ":generateContent") {
+		return b
+	}
+	if strings.HasSuffix(b, "/v1beta") || strings.HasSuffix(b, "/v1") {
+		return b + "/models/" + url.PathEscape(modelName) + ":generateContent"
+	}
+	return b + "/v1beta/models/" + url.PathEscape(modelName) + ":generateContent"
+}
+
+func (r *Runner) gemini(ctx context.Context, p *model.ProviderSecret, opts ChatOptions) (*ChatResult, error) {
+	if p.APIKey == "" {
+		return nil, fmt.Errorf("Gemini 端点需要 API Key")
+	}
+	system, contents := geminiMessages(opts.Messages)
+	req := geminiRequest{
+		Contents: contents,
+		Tools:    geminiTools(opts.Tools),
+		GenerationConfig: map[string]any{
+			"temperature":     opts.Temperature,
+			"maxOutputTokens": opts.MaxTokens,
+		},
+	}
+	if system != "" {
+		req.SystemInstruction = &geminiContent{Role: "system", Parts: []map[string]any{{"text": system}}}
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := geminiEndpoint(p.BaseURL, p.Model)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("x-goog-api-key", p.APIKey)
+	httpReq.Header.Set("User-Agent", "Anqiong/2.1")
+	resp, err := (&http.Client{Timeout: 300 * time.Second}).Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Gemini 返回 HTTP %d: %s", resp.StatusCode, truncate(string(data), 500))
+	}
+	var out geminiResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("Gemini 响应解析失败: %w", err)
+	}
+	if out.Error != nil && out.Error.Message != "" {
+		return nil, fmt.Errorf("Gemini 错误: %s", out.Error.Message)
+	}
+	if len(out.Candidates) == 0 {
+		return nil, fmt.Errorf("Gemini 未返回内容")
+	}
+	msg := ChatMessage{Role: "assistant"}
+	var text strings.Builder
+	var index int
+	for _, part := range out.Candidates[0].Content.Parts {
+		if part.Text != "" {
+			text.WriteString(part.Text)
+		}
+		if part.FunctionCall != nil {
+			index++
+			args := "{}"
+			if len(part.FunctionCall.Args) > 0 {
+				args = string(part.FunctionCall.Args)
+			}
+			var call ToolCall
+			call.ID = fmt.Sprintf("call_%d", index)
+			call.Type = "function"
+			call.Function.Name = part.FunctionCall.Name
+			call.Function.Arguments = args
+			msg.ToolCalls = append(msg.ToolCalls, call)
+		}
+	}
+	msg.Content = text.String()
+	if opts.OnDelta != nil && msg.Content != "" {
+		if err := opts.OnDelta(msg.Content); err != nil {
+			return nil, err
+		}
+	}
+	return &ChatResult{Message: msg}, nil
+}
+
+func geminiMessages(messages []ChatMessage) (string, []geminiContent) {
+	var system []string
+	out := []geminiContent{}
+	appendContent := func(role string, parts ...map[string]any) {
+		if len(out) > 0 && out[len(out)-1].Role == role {
+			out[len(out)-1].Parts = append(out[len(out)-1].Parts, parts...)
+			return
+		}
+		out = append(out, geminiContent{Role: role, Parts: parts})
+	}
+	for _, msg := range messages {
+		switch msg.Role {
+		case "system":
+			if strings.TrimSpace(msg.Content) != "" {
+				system = append(system, msg.Content)
+			}
+		case "assistant":
+			if strings.TrimSpace(msg.Content) != "" {
+				appendContent("model", map[string]any{"text": msg.Content})
+			}
+			for _, call := range msg.ToolCalls {
+				var args any = map[string]any{}
+				if strings.TrimSpace(call.Function.Arguments) != "" {
+					if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
+						args = map[string]any{"raw": call.Function.Arguments}
+					}
+				}
+				appendContent("model", map[string]any{"functionCall": map[string]any{"name": call.Function.Name, "args": args}})
+			}
+		case "tool":
+			name := msg.Name
+			if name == "" {
+				name = "tool"
+			}
+			appendContent("user", map[string]any{"functionResponse": map[string]any{
+				"name": name, "response": map[string]any{"content": msg.Content},
+			}})
+		default:
+			if msg.Content != "" {
+				appendContent("user", map[string]any{"text": msg.Content})
+			}
+		}
+	}
+	return strings.Join(system, "\n\n"), out
+}
+
+func geminiTools(tools []map[string]any) []map[string]any {
+	if len(tools) == 0 {
+		return nil
+	}
+	decls := []map[string]any{}
+	for _, tool := range tools {
+		fn, ok := tool["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		decl := map[string]any{"name": fn["name"], "description": fn["description"]}
+		if params, ok := fn["parameters"]; ok {
+			decl["parameters"] = cleanGeminiSchema(params)
+		}
+		decls = append(decls, decl)
+	}
+	return []map[string]any{{"functionDeclarations": decls}}
+}
+
+func cleanGeminiSchema(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := map[string]any{}
+		for k, val := range x {
+			if k == "additionalProperties" {
+				continue
+			}
+			out[k] = cleanGeminiSchema(val)
+		}
+		return out
+	case []any:
+		out := make([]any, 0, len(x))
+		for _, val := range x {
+			out = append(out, cleanGeminiSchema(val))
+		}
+		return out
+	default:
+		return v
+	}
+}

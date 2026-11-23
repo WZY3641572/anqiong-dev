@@ -1,0 +1,30 @@
+[Unit]
+Description=Anqiong ANQIONG Offensive Security Platform
+Documentation=https://example.invalid/anqiong
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anqiong
+Group=anqiong
+WorkingDirectory=/opt/anqiong
+ExecStart=/opt/anqiong/anqiong -addr 0.0.0.0:8787 -data /opt/anqiong/data
+Environment=ANQIONG_MAX_CONCURRENT_TASKS=3
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/anqiong/data
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

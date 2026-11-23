@@ -1,0 +1,181 @@
+package scan
+
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+
+	"anqiong/internal/model"
+)
+
+type ruleKind int
+
+const (
+	ruleHost ruleKind = iota
+	ruleDomain
+	ruleCIDR
+)
+
+type rule struct {
+	kind  ruleKind
+	value string
+	ipnet *net.IPNet
+}
+
+type Scope struct {
+	Authorized bool
+	Rules      []rule
+	Raw        []string
+}
+
+func NewScope(project *model.Project) (*Scope, error) {
+	s := &Scope{Authorized: project.Authorized, Raw: project.Targets}
+	for _, raw := range project.Targets {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || strings.HasPrefix(raw, "#") {
+			continue
+		}
+		r, err := parseRule(raw)
+		if err != nil {
+			return nil, err
+		}
+		s.Rules = append(s.Rules, r)
+	}
+	if len(s.Rules) == 0 {
+		return nil, fmt.Errorf("项目没有有效目标范围")
+	}
+	if !s.Authorized {
+		return nil, fmt.Errorf("项目未确认书面授权，禁止启动测试")
+	}
+	return s, nil
+}
+
+func parseRule(raw string) (rule, error) {
+	value := strings.TrimSpace(raw)
+	if strings.Contains(value, "://") {
+		u, err := url.Parse(value)
+		if err != nil || u.Hostname() == "" {
+			return rule{}, fmt.Errorf("无效目标: %s", raw)
+		}
+		value = u.Hostname()
+	}
+	value = strings.Trim(value, "[]")
+	value = strings.TrimPrefix(value, "*.")
+	if ip := net.ParseIP(value); ip != nil {
+		return rule{kind: ruleHost, value: ip.String()}, nil
+	}
+	if _, ipnet, err := net.ParseCIDR(value); err == nil {
+		return rule{kind: ruleCIDR, value: ipnet.String(), ipnet: ipnet}, nil
+	}
+	if strings.Contains(value, ":") && !strings.Contains(value, "::") {
+		host, _, err := net.SplitHostPort(value)
+		if err == nil {
+			value = host
+		}
+	}
+	if strings.ContainsAny(value, " /\\") {
+		return rule{}, fmt.Errorf("无效目标: %s", raw)
+	}
+	value = strings.ToLower(strings.TrimSuffix(value, "."))
+	if value == "" {
+		return rule{}, fmt.Errorf("无效目标: %s", raw)
+	}
+	return rule{kind: ruleDomain, value: value}, nil
+}
+
+func blockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 169 && ip4[1] == 254 {
+			return true
+		}
+		if ip4[0] == 0 {
+			return true
+		}
+		if ip4[0] == 255 && ip4[1] == 255 && ip4[2] == 255 && ip4[3] == 255 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scope) CheckHost(host string) error {
+	host = strings.Trim(host, "[]")
+	host = strings.TrimSuffix(host, ".")
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if blockedIP(ip) {
+			return fmt.Errorf("目标 %s 属于禁止访问的地址", host)
+		}
+		for _, r := range s.Rules {
+			switch r.kind {
+			case ruleHost:
+				if r.value == ip.String() {
+					return nil
+				}
+			case ruleCIDR:
+				if r.ipnet.Contains(ip) {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("目标 %s 不在授权范围内", host)
+	}
+	lower := strings.ToLower(host)
+	for _, r := range s.Rules {
+		switch r.kind {
+		case ruleDomain:
+			if lower == r.value || strings.HasSuffix(lower, "."+r.value) {
+				return nil
+			}
+		case ruleHost:
+			if lower == r.value {
+				return nil
+			}
+		}
+	}
+	ips, err := net.LookupIP(host)
+	if err == nil {
+		for _, ip := range ips {
+			if blockedIP(ip) {
+				return fmt.Errorf("目标 %s 解析到禁止访问的地址", host)
+			}
+			for _, r := range s.Rules {
+				if r.kind == ruleCIDR && r.ipnet.Contains(ip) {
+					return nil
+				}
+				if r.kind == ruleHost && r.value == ip.String() {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("目标 %s 不在授权范围内", host)
+}
+
+func (s *Scope) CheckURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("无效 URL: %s", raw)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("仅允许 http/https: %s", raw)
+	}
+	return s.CheckHost(u.Hostname())
+}
+
+func (s *Scope) RuleList() []string {
+	out := make([]string, 0, len(s.Rules))
+	for _, r := range s.Rules {
+		out = append(out, r.value)
+	}
+	return out
+}

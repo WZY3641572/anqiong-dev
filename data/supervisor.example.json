@@ -1,0 +1,9 @@
+{
+  "base_url": "http://127.0.0.1:8787",
+  "username": "admin",
+  "password": "change-me",
+  "poll_ms": 5000,
+  "stall_ms": 600000,
+  "max_restarts": 3,
+  "restart_interrupted": true
+}

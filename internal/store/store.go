@@ -1,0 +1,980 @@
+package store
+
+import (
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"anqiong/internal/id"
+	"anqiong/internal/model"
+	"anqiong/internal/secret"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schemaFS embed.FS
+
+var ErrNotFound = errors.New("not found")
+
+type Store struct {
+	db  *sql.DB
+	box *secret.Box
+}
+
+func Open(dataDir, dbPath string) (*Store, error) {
+	box, err := secret.Open(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	dsn := "file:" + filepath.ToSlash(dbPath) + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
+	if err := db.Ping(); err != nil {
+		return nil, err
+	}
+	schema, err := schemaFS.ReadFile("schema.sql")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(string(schema)); err != nil {
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	s := &Store{db: db, box: box}
+	if err := s.ensureColumn("providers", "kind", "TEXT NOT NULL DEFAULT 'openai'"); err != nil {
+		return nil, fmt.Errorf("migrate providers.kind: %w", err)
+	}
+	_ = s.cleanupSessions()
+	return s, nil
+}
+
+func (s *Store) ensureColumn(table, column, ddl string) error {
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	_, err = s.db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + ddl)
+	return err
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+
+func ts(v any) time.Time {
+	switch x := v.(type) {
+	case string:
+		t, _ := time.Parse(time.RFC3339Nano, x)
+		return t
+	case []byte:
+		t, _ := time.Parse(time.RFC3339Nano, string(x))
+		return t
+	case time.Time:
+		return x
+	}
+	return time.Time{}
+}
+
+func nullTime(v sql.NullString) *time.Time {
+	if !v.Valid || v.String == "" {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, v.String)
+	if err != nil {
+		return nil
+	}
+	return &t
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func jsonStrings(raw string) []string {
+	var out []string
+	if raw == "" {
+		return []string{}
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return []string{}
+	}
+	return out
+}
+
+func (s *Store) exec(query string, args ...any) error {
+	_, err := s.db.Exec(query, args...)
+	return err
+}
+
+func (s *Store) queryRow(query string, args ...any) *sql.Row {
+	return s.db.QueryRow(query, args...)
+}
+
+func (s *Store) cleanupSessions() error {
+	return s.exec("DELETE FROM sessions WHERE expires_at < ?", now())
+}
+
+func (s *Store) CreateUser(username, passwordHash, role string) (*model.User, error) {
+	u := &model.User{ID: id.New(), Username: username, PasswordHash: passwordHash, Role: role, CreatedAt: time.Now().UTC()}
+	err := s.exec("INSERT INTO users(id,username,password_hash,role,created_at) VALUES(?,?,?,?,?)",
+		u.ID, u.Username, u.PasswordHash, u.Role, u.CreatedAt.Format(time.RFC3339Nano))
+	return u, err
+}
+
+func (s *Store) CountUsers() int {
+	var n int
+	_ = s.queryRow("SELECT COUNT(*) FROM users").Scan(&n)
+	return n
+}
+
+func (s *Store) GetUserByUsername(username string) (*model.User, error) {
+	row := s.queryRow("SELECT id,username,password_hash,role,created_at FROM users WHERE username=?", username)
+	var u model.User
+	var created string
+	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &created); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	u.CreatedAt = ts(created)
+	return &u, nil
+}
+
+func (s *Store) GetUser(id string) (*model.User, error) {
+	row := s.queryRow("SELECT id,username,password_hash,role,created_at FROM users WHERE id=?", id)
+	var u model.User
+	var created string
+	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &created); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	u.CreatedAt = ts(created)
+	return &u, nil
+}
+
+func (s *Store) CreateSession(tokenHash, userID string, expires time.Time) error {
+	return s.exec("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+		tokenHash, userID, expires.UTC().Format(time.RFC3339Nano), now())
+}
+
+func (s *Store) GetSession(tokenHash string) (*model.User, time.Time, error) {
+	row := s.queryRow(`SELECT u.id,u.username,u.password_hash,u.role,u.created_at,s.expires_at
+		FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?`, tokenHash)
+	var u model.User
+	var created, expires string
+	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &created, &expires); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, time.Time{}, ErrNotFound
+		}
+		return nil, time.Time{}, err
+	}
+	u.CreatedAt = ts(created)
+	exp := ts(expires)
+	if time.Now().After(exp) {
+		_ = s.DeleteSession(tokenHash)
+		return nil, time.Time{}, ErrNotFound
+	}
+	return &u, exp, nil
+}
+
+func (s *Store) DeleteSession(tokenHash string) error {
+	return s.exec("DELETE FROM sessions WHERE token_hash=?", tokenHash)
+}
+
+func (s *Store) UpdateUserPassword(userID, passwordHash string) error {
+	return s.exec("UPDATE users SET password_hash=? WHERE id=?", passwordHash, userID)
+}
+
+func (s *Store) DeleteOtherSessions(userID, keepTokenHash string) error {
+	return s.exec("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", userID, keepTokenHash)
+}
+
+func (s *Store) CreateProject(p *model.Project) error {
+	targets, _ := json.Marshal(p.Targets)
+	if targetCount := len(p.Targets); targetCount == 0 {
+		targets = []byte("[]")
+	}
+	p.ID = id.New()
+	p.CreatedAt = time.Now().UTC()
+	p.UpdatedAt = p.CreatedAt
+	return s.exec(`INSERT INTO projects(id,name,client,description,authorization_basis,authorized,targets_json,created_by,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Name, p.Client, p.Description, p.AuthorizationBasis, boolInt(p.Authorized), string(targets), p.CreatedBy,
+		p.CreatedAt.Format(time.RFC3339Nano), p.UpdatedAt.Format(time.RFC3339Nano))
+}
+
+func (s *Store) UpdateProject(p *model.Project) error {
+	targets, _ := json.Marshal(p.Targets)
+	p.UpdatedAt = time.Now().UTC()
+	return s.exec(`UPDATE projects SET name=?,client=?,description=?,authorization_basis=?,authorized=?,targets_json=?,updated_at=? WHERE id=?`,
+		p.Name, p.Client, p.Description, p.AuthorizationBasis, boolInt(p.Authorized), string(targets),
+		p.UpdatedAt.Format(time.RFC3339Nano), p.ID)
+}
+
+func (s *Store) ListProjects() ([]*model.Project, error) {
+	rows, err := s.db.Query(`SELECT p.id,p.name,p.client,p.description,p.authorization_basis,p.authorized,p.targets_json,p.created_by,p.created_at,p.updated_at,
+		(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id),
+		(SELECT COUNT(*) FROM assets a WHERE a.project_id=p.id),
+		(SELECT COUNT(*) FROM findings f WHERE f.project_id=p.id),
+		(SELECT COUNT(*) FROM findings f WHERE f.project_id=p.id AND f.severity='critical'),
+		(SELECT COUNT(*) FROM findings f WHERE f.project_id=p.id AND f.severity='high')
+		FROM projects p ORDER BY p.updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.Project{}
+	for rows.Next() {
+		p, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func scanProject(rows *sql.Rows) (*model.Project, error) {
+	var p model.Project
+	var authorized int
+	var targets, created, updated string
+	if err := rows.Scan(&p.ID, &p.Name, &p.Client, &p.Description, &p.AuthorizationBasis, &authorized, &targets, &p.CreatedBy, &created, &updated,
+		&p.TaskCount, &p.AssetCount, &p.FindingCount, &p.CriticalCount, &p.HighCount); err != nil {
+		return nil, err
+	}
+	p.Authorized = authorized == 1
+	p.Targets = jsonStrings(targets)
+	p.CreatedAt = ts(created)
+	p.UpdatedAt = ts(updated)
+	return &p, nil
+}
+
+func (s *Store) GetProject(projectID string) (*model.Project, error) {
+	rows, err := s.db.Query(`SELECT p.id,p.name,p.client,p.description,p.authorization_basis,p.authorized,p.targets_json,p.created_by,p.created_at,p.updated_at,
+		(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id),
+		(SELECT COUNT(*) FROM assets a WHERE a.project_id=p.id),
+		(SELECT COUNT(*) FROM findings f WHERE f.project_id=p.id),
+		(SELECT COUNT(*) FROM findings f WHERE f.project_id=p.id AND f.severity='critical'),
+		(SELECT COUNT(*) FROM findings f WHERE f.project_id=p.id AND f.severity='high')
+		FROM projects p WHERE p.id=?`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return scanProject(rows)
+	}
+	return nil, ErrNotFound
+}
+
+func (s *Store) DeleteProject(projectID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	queries := []string{
+		"DELETE FROM reports WHERE project_id=?",
+		"DELETE FROM findings WHERE project_id=?",
+		"DELETE FROM assets WHERE project_id=?",
+		"DELETE FROM task_logs WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)",
+		"DELETE FROM tasks WHERE project_id=?",
+		"DELETE FROM projects WHERE id=?",
+	}
+	for _, q := range queries {
+		if _, err := tx.Exec(q, projectID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) CreateTask(t *model.Task) error {
+	opts, _ := json.Marshal(t.Options)
+	counts, _ := json.Marshal(model.TaskCounts{})
+	t.ID = id.New()
+	t.CreatedAt = time.Now().UTC()
+	t.Status = model.TaskQueued
+	t.Progress = 0
+	t.Stage = "queued"
+	t.Counts = model.TaskCounts{}
+	return s.exec(`INSERT INTO tasks(id,project_id,name,mode,status,stage,progress,options_json,summary,ai_summary,error,counts_json,created_by,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		t.ID, t.ProjectID, t.Name, t.Mode, t.Status, t.Stage, t.Progress, string(opts), "", "", "", string(counts), t.CreatedBy,
+		t.CreatedAt.Format(time.RFC3339Nano))
+}
+
+func scanTask(rows *sql.Rows) (*model.Task, error) {
+	var t model.Task
+	var opts, counts, created string
+	var started, finished sql.NullString
+	if err := rows.Scan(&t.ID, &t.ProjectID, &t.ProjectName, &t.Name, &t.Mode, &t.Status, &t.Stage, &t.Progress,
+		&opts, &t.Summary, &t.AISummary, &t.Error, &counts, &t.CreatedBy, &created, &started, &finished); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(opts), &t.Options)
+	_ = json.Unmarshal([]byte(counts), &t.Counts)
+	t.CreatedAt = ts(created)
+	t.StartedAt = nullTime(started)
+	t.FinishedAt = nullTime(finished)
+	return &t, nil
+}
+
+const taskSelect = `SELECT t.id,t.project_id,COALESCE(p.name,''),t.name,t.mode,t.status,t.stage,t.progress,
+	t.options_json,t.summary,t.ai_summary,t.error,t.counts_json,t.created_by,t.created_at,t.started_at,t.finished_at
+	FROM tasks t LEFT JOIN projects p ON p.id=t.project_id`
+
+func (s *Store) ListTasks(projectID string, limit int) ([]*model.Task, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var rows *sql.Rows
+	var err error
+	if projectID == "" {
+		rows, err = s.db.Query(taskSelect+" ORDER BY t.created_at DESC LIMIT ?", limit)
+	} else {
+		rows, err = s.db.Query(taskSelect+" WHERE t.project_id=? ORDER BY t.created_at DESC LIMIT ?", projectID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.Task{}
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RecentTasks(limit int) ([]*model.Task, error) {
+	return s.ListTasks("", limit)
+}
+
+func (s *Store) GetTask(taskID string) (*model.Task, error) {
+	rows, err := s.db.Query(taskSelect+" WHERE t.id=?", taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return scanTask(rows)
+	}
+	return nil, ErrNotFound
+}
+
+func (s *Store) StartTask(taskID string) error {
+	stamp := now()
+	return s.exec("UPDATE tasks SET status=?,stage=?,progress=?,started_at=?,finished_at=NULL,error='' WHERE id=?",
+		model.TaskRunning, "init", 1, stamp, taskID)
+}
+
+func (s *Store) SetTaskProgress(taskID, stage string, progress int) error {
+	return s.exec("UPDATE tasks SET stage=?,progress=? WHERE id=?", stage, progress, taskID)
+}
+
+func (s *Store) FinishTask(taskID, status, summary, errMsg string) error {
+	return s.exec("UPDATE tasks SET status=?,stage=?,progress=?,summary=?,error=?,finished_at=? WHERE id=?",
+		status, status, 100, summary, errMsg, now(), taskID)
+}
+
+func (s *Store) StopTask(taskID string) error {
+	return s.exec("UPDATE tasks SET status=?,stage=?,finished_at=? WHERE id=? AND status IN (?,?)",
+		model.TaskStopped, "stopped", now(), taskID, model.TaskQueued, model.TaskRunning)
+}
+
+func (s *Store) SetTaskAISummary(taskID, summary string) error {
+	return s.exec("UPDATE tasks SET ai_summary=? WHERE id=?", summary, taskID)
+}
+
+func (s *Store) SetTaskCounts(taskID string, counts model.TaskCounts) error {
+	b, _ := json.Marshal(counts)
+	return s.exec("UPDATE tasks SET counts_json=? WHERE id=?", string(b), taskID)
+}
+
+func (s *Store) DeleteTask(taskID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		"DELETE FROM task_logs WHERE task_id=?",
+		"DELETE FROM findings WHERE task_id=?",
+		"DELETE FROM reports WHERE task_id=?",
+		"DELETE FROM tasks WHERE id=?",
+	} {
+		if _, err := tx.Exec(q, taskID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) AddLog(taskID, level, source, message string) (*model.TaskLog, error) {
+	entry := &model.TaskLog{TaskID: taskID, Level: level, Source: source, Message: message, TS: time.Now().UTC()}
+	res, err := s.db.Exec("INSERT INTO task_logs(task_id,level,source,message,ts) VALUES(?,?,?,?,?)",
+		taskID, level, source, message, entry.TS.Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	entry.ID, _ = res.LastInsertId()
+	return entry, nil
+}
+
+func (s *Store) ListLogs(taskID string, afterID int64, limit int) ([]*model.TaskLog, error) {
+	if limit <= 0 || limit > 2000 {
+		limit = 500
+	}
+	rows, err := s.db.Query("SELECT id,task_id,level,source,message,ts FROM task_logs WHERE task_id=? AND id>? ORDER BY id ASC LIMIT ?",
+		taskID, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.TaskLog{}
+	for rows.Next() {
+		var l model.TaskLog
+		var stamp string
+		if err := rows.Scan(&l.ID, &l.TaskID, &l.Level, &l.Source, &l.Message, &stamp); err != nil {
+			return nil, err
+		}
+		l.TS = ts(stamp)
+		out = append(out, &l)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertAsset(a *model.Asset) (string, error) {
+	tech, _ := json.Marshal(a.Tech)
+	if a.Tech == nil {
+		tech = []byte("[]")
+	}
+	stamp := now()
+	if a.ID == "" {
+		a.ID = id.New()
+	}
+	_, err := s.db.Exec(`INSERT INTO assets(id,project_id,task_id,kind,value,host,port,url,title,tech_json,meta_json,first_seen,last_seen)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(project_id,kind,value) DO UPDATE SET
+			task_id=excluded.task_id,host=excluded.host,port=excluded.port,url=excluded.url,
+			title=excluded.title,tech_json=excluded.tech_json,meta_json=excluded.meta_json,last_seen=excluded.last_seen`,
+		a.ID, a.ProjectID, a.TaskID, a.Kind, a.Value, a.Host, a.Port, a.URL, a.Title, string(tech), a.Meta, stamp, stamp)
+	if err != nil {
+		return "", err
+	}
+	var realID string
+	_ = s.queryRow("SELECT id FROM assets WHERE project_id=? AND kind=? AND value=?", a.ProjectID, a.Kind, a.Value).Scan(&realID)
+	return realID, nil
+}
+
+func (s *Store) ListAssets(projectID, taskID, query string, limit int) ([]*model.Asset, error) {
+	if limit <= 0 || limit > 2000 {
+		limit = 1000
+	}
+	clauses := []string{"1=1"}
+	args := []any{}
+	if projectID != "" {
+		clauses = append(clauses, "project_id=?")
+		args = append(args, projectID)
+	}
+	if taskID != "" {
+		clauses = append(clauses, "task_id=?")
+		args = append(args, taskID)
+	}
+	if query != "" {
+		clauses = append(clauses, "(value LIKE ? OR url LIKE ? OR title LIKE ? OR host LIKE ?)")
+		q := "%" + query + "%"
+		args = append(args, q, q, q, q)
+	}
+	args = append(args, limit)
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,kind,value,host,port,url,title,tech_json,meta_json,first_seen,last_seen
+		FROM assets WHERE `+strings.Join(clauses, " AND ")+` ORDER BY last_seen DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.Asset{}
+	for rows.Next() {
+		var a model.Asset
+		var tech, first, last string
+		if err := rows.Scan(&a.ID, &a.ProjectID, &a.TaskID, &a.Kind, &a.Value, &a.Host, &a.Port, &a.URL, &a.Title, &tech, &a.Meta, &first, &last); err != nil {
+			return nil, err
+		}
+		a.Tech = jsonStrings(tech)
+		a.FirstSeen = ts(first)
+		a.LastSeen = ts(last)
+		out = append(out, &a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetAsset(assetID string) (*model.Asset, error) {
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,kind,value,host,port,url,title,tech_json,meta_json,first_seen,last_seen
+		FROM assets WHERE id=?`, assetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var a model.Asset
+		var tech, first, last string
+		if err := rows.Scan(&a.ID, &a.ProjectID, &a.TaskID, &a.Kind, &a.Value, &a.Host, &a.Port, &a.URL, &a.Title, &tech, &a.Meta, &first, &last); err != nil {
+			return nil, err
+		}
+		a.Tech = jsonStrings(tech)
+		a.FirstSeen = ts(first)
+		a.LastSeen = ts(last)
+		return &a, nil
+	}
+	return nil, ErrNotFound
+}
+
+func (s *Store) InsertFinding(f *model.Finding) (bool, error) {
+	if f.ID == "" {
+		f.ID = id.New()
+	}
+	if f.Status == "" {
+		f.Status = model.FindingOpen
+	}
+	if f.CreatedAt.IsZero() {
+		f.CreatedAt = time.Now().UTC()
+	}
+	res, err := s.db.Exec(`INSERT INTO findings(id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,remediation,next_step,cvss,status,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(project_id,check_id,url,title) DO UPDATE SET
+			task_id=excluded.task_id,asset_id=excluded.asset_id,severity=excluded.severity,
+			category=excluded.category,description=excluded.description,evidence=excluded.evidence,
+			request=excluded.request,response=excluded.response,remediation=excluded.remediation,
+			next_step=excluded.next_step,cvss=excluded.cvss`,
+		f.ID, f.ProjectID, f.TaskID, f.AssetID, f.CheckID, f.Title, f.Severity, f.Category, f.URL,
+		f.Description, f.Evidence, f.Request, f.Response, f.Remediation, f.NextStep, f.CVSS, f.Status,
+		f.CreatedAt.Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) ListFindings(projectID, taskID, severity, status, query string, limit int) ([]*model.Finding, error) {
+	if limit <= 0 || limit > 2000 {
+		limit = 1000
+	}
+	clauses := []string{"1=1"}
+	args := []any{}
+	if projectID != "" {
+		clauses = append(clauses, "project_id=?")
+		args = append(args, projectID)
+	}
+	if taskID != "" {
+		clauses = append(clauses, "task_id=?")
+		args = append(args, taskID)
+	}
+	if severity != "" {
+		clauses = append(clauses, "severity=?")
+		args = append(args, severity)
+	}
+	if status != "" {
+		clauses = append(clauses, "status=?")
+		args = append(args, status)
+	}
+	if query != "" {
+		clauses = append(clauses, "(title LIKE ? OR url LIKE ? OR check_id LIKE ?)")
+		q := "%" + query + "%"
+		args = append(args, q, q, q)
+	}
+	args = append(args, limit)
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,remediation,next_step,cvss,status,created_at
+		FROM findings WHERE `+strings.Join(clauses, " AND ")+` ORDER BY CASE severity
+		WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, created_at DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.Finding{}
+	for rows.Next() {
+		var f model.Finding
+		var created string
+		if err := rows.Scan(&f.ID, &f.ProjectID, &f.TaskID, &f.AssetID, &f.CheckID, &f.Title, &f.Severity, &f.Category,
+			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status, &created); err != nil {
+			return nil, err
+		}
+		f.CreatedAt = ts(created)
+		out = append(out, &f)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetFinding(findingID string) (*model.Finding, error) {
+	findings, err := s.ListFindingsByID(findingID)
+	if err != nil {
+		return nil, err
+	}
+	if len(findings) == 0 {
+		return nil, ErrNotFound
+	}
+	return findings[0], nil
+}
+
+func (s *Store) ListFindingsByID(findingID string) ([]*model.Finding, error) {
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,remediation,next_step,cvss,status,created_at
+		FROM findings WHERE id=?`, findingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.Finding{}
+	for rows.Next() {
+		var f model.Finding
+		var created string
+		if err := rows.Scan(&f.ID, &f.ProjectID, &f.TaskID, &f.AssetID, &f.CheckID, &f.Title, &f.Severity, &f.Category,
+			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status, &created); err != nil {
+			return nil, err
+		}
+		f.CreatedAt = ts(created)
+		out = append(out, &f)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateFindingStatus(findingID, status string) error {
+	return s.exec("UPDATE findings SET status=? WHERE id=?", status, findingID)
+}
+
+func (s *Store) Counts(projectID, taskID string) (model.TaskCounts, error) {
+	var c model.TaskCounts
+	clauses := []string{"1=1"}
+	args := []any{}
+	if projectID != "" {
+		clauses = append(clauses, "project_id=?")
+		args = append(args, projectID)
+	}
+	if taskID != "" {
+		clauses = append(clauses, "task_id=?")
+		args = append(args, taskID)
+	}
+	where := strings.Join(clauses, " AND ")
+	_ = s.queryRow("SELECT COUNT(*) FROM assets WHERE "+where, args...).Scan(&c.Assets)
+	_ = s.queryRow("SELECT COUNT(*) FROM findings WHERE "+where, args...).Scan(&c.Findings)
+	for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
+		var n int
+		_ = s.queryRow("SELECT COUNT(*) FROM findings WHERE "+where+" AND severity=?", append(args, sev)...).Scan(&n)
+		switch sev {
+		case "critical":
+			c.Critical = n
+		case "high":
+			c.High = n
+		case "medium":
+			c.Medium = n
+		case "low":
+			c.Low = n
+		case "info":
+			c.Info = n
+		}
+	}
+	return c, nil
+}
+
+func (s *Store) CreateReport(r *model.Report) error {
+	r.ID = id.New()
+	r.CreatedAt = time.Now().UTC()
+	return s.exec("INSERT INTO reports(id,project_id,task_id,title,format,content,created_at) VALUES(?,?,?,?,?,?,?)",
+		r.ID, r.ProjectID, r.TaskID, r.Title, r.Format, r.Content, r.CreatedAt.Format(time.RFC3339Nano))
+}
+
+func (s *Store) UpdateLatestReport(taskID, content string) (bool, error) {
+	res, err := s.db.Exec("UPDATE reports SET content=? WHERE id=(SELECT id FROM reports WHERE task_id=? ORDER BY created_at DESC LIMIT 1)", content, taskID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) GetReport(reportID string) (*model.Report, error) {
+	row := s.queryRow("SELECT id,project_id,task_id,title,format,content,created_at FROM reports WHERE id=?", reportID)
+	var r model.Report
+	var created string
+	if err := row.Scan(&r.ID, &r.ProjectID, &r.TaskID, &r.Title, &r.Format, &r.Content, &created); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	r.CreatedAt = ts(created)
+	return &r, nil
+}
+
+func (s *Store) ListReports(projectID, taskID string) ([]*model.Report, error) {
+	clauses := []string{"1=1"}
+	args := []any{}
+	if projectID != "" {
+		clauses = append(clauses, "project_id=?")
+		args = append(args, projectID)
+	}
+	if taskID != "" {
+		clauses = append(clauses, "task_id=?")
+		args = append(args, taskID)
+	}
+	rows, err := s.db.Query("SELECT id,project_id,task_id,title,format,created_at FROM reports WHERE "+strings.Join(clauses, " AND ")+" ORDER BY created_at DESC", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.Report{}
+	for rows.Next() {
+		var r model.Report
+		var created string
+		if err := rows.Scan(&r.ID, &r.ProjectID, &r.TaskID, &r.Title, &r.Format, &created); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = ts(created)
+		out = append(out, &r)
+	}
+	return out, rows.Err()
+}
+
+func scanProvider(rows *sql.Rows) (*model.Provider, error) {
+	var p model.Provider
+	var enabled int
+	var created, keyEnc string
+	if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.Model, &keyEnc, &p.Temperature, &enabled, &created); err != nil {
+		return nil, err
+	}
+	p.HasKey = keyEnc != ""
+	p.Enabled = enabled == 1
+	p.CreatedAt = ts(created)
+	return &p, nil
+}
+
+func (s *Store) CreateProvider(p *model.Provider, apiKey string) error {
+	p.ID = id.New()
+	p.CreatedAt = time.Now().UTC()
+	enc := s.box.Encrypt(apiKey)
+	return s.exec("INSERT INTO providers(id,name,kind,base_url,model,api_key_enc,temperature,enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+		p.ID, p.Name, p.Kind, p.BaseURL, p.Model, enc, p.Temperature, boolInt(p.Enabled), p.CreatedAt.Format(time.RFC3339Nano))
+}
+
+func (s *Store) UpdateProvider(p *model.Provider, apiKey string) error {
+	if apiKey != "" {
+		enc := s.box.Encrypt(apiKey)
+		return s.exec("UPDATE providers SET name=?,kind=?,base_url=?,model=?,api_key_enc=?,temperature=?,enabled=? WHERE id=?",
+			p.Name, p.Kind, p.BaseURL, p.Model, enc, p.Temperature, boolInt(p.Enabled), p.ID)
+	}
+	return s.exec("UPDATE providers SET name=?,kind=?,base_url=?,model=?,temperature=?,enabled=? WHERE id=?",
+		p.Name, p.Kind, p.BaseURL, p.Model, p.Temperature, boolInt(p.Enabled), p.ID)
+}
+
+func (s *Store) ListProviders() ([]*model.Provider, error) {
+	rows, err := s.db.Query("SELECT id,name,kind,base_url,model,api_key_enc,temperature,enabled,created_at FROM providers ORDER BY created_at ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.Provider{}
+	for rows.Next() {
+		p, err := scanProvider(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetProvider(id string) (*model.ProviderSecret, error) {
+	row := s.queryRow("SELECT id,name,kind,base_url,model,api_key_enc,temperature,enabled,created_at FROM providers WHERE id=?", id)
+	var p model.ProviderSecret
+	var enabled int
+	var created, keyEnc string
+	if err := row.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.Model, &keyEnc, &p.Temperature, &enabled, &created); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	p.HasKey = keyEnc != ""
+	p.Enabled = enabled == 1
+	p.CreatedAt = ts(created)
+	p.APIKey = s.box.Decrypt(keyEnc)
+	return &p, nil
+}
+
+func (s *Store) FirstEnabledProvider() (*model.ProviderSecret, error) {
+	row := s.queryRow("SELECT id FROM providers WHERE enabled=1 ORDER BY created_at ASC LIMIT 1")
+	var pid string
+	if err := row.Scan(&pid); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return s.GetProvider(pid)
+}
+
+func (s *Store) DeleteProvider(id string) error {
+	return s.exec("DELETE FROM providers WHERE id=?", id)
+}
+
+func (s *Store) GetSetting(key string) string {
+	var v string
+	_ = s.queryRow("SELECT value FROM settings WHERE key=?", key).Scan(&v)
+	return v
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value)
+	return err
+}
+
+func (s *Store) AddAudit(userID, action, target, detail, ip string) {
+	_ = s.exec("INSERT INTO audit_logs(user_id,action,target,detail,ip,ts) VALUES(?,?,?,?,?,?)",
+		userID, action, target, detail, ip, now())
+}
+
+func (s *Store) ListAudit(limit int) ([]*model.AuditLog, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	rows, err := s.db.Query("SELECT id,user_id,action,target,detail,ip,ts FROM audit_logs ORDER BY id DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.AuditLog{}
+	for rows.Next() {
+		var a model.AuditLog
+		var stamp string
+		if err := rows.Scan(&a.ID, &a.UserID, &a.Action, &a.Target, &a.Detail, &a.IP, &stamp); err != nil {
+			return nil, err
+		}
+		a.TS = ts(stamp)
+		out = append(out, &a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertLabScenario(item *model.LabScenario) error {
+	networks, _ := json.Marshal(item.Networks)
+	services, _ := json.Marshal(item.Services)
+	item.UpdatedAt = time.Now().UTC()
+	_, err := s.db.Exec(`INSERT INTO lab_scenarios(id,name,description,level,networks_json,services_json,compose,work_dir,status,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,level=excluded.level,
+			networks_json=excluded.networks_json,services_json=excluded.services_json,compose=excluded.compose,
+			work_dir=excluded.work_dir,status=excluded.status,updated_at=excluded.updated_at`,
+		item.ID, item.Name, item.Description, item.Level, string(networks), string(services), item.Compose, item.WorkDir, item.Status, item.UpdatedAt.Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) ListLabScenarios() ([]*model.LabScenario, error) {
+	rows, err := s.db.Query("SELECT id,name,description,level,networks_json,services_json,compose,work_dir,status,updated_at FROM lab_scenarios ORDER BY level,name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.LabScenario{}
+	for rows.Next() {
+		var l model.LabScenario
+		var networks, services, updated string
+		if err := rows.Scan(&l.ID, &l.Name, &l.Description, &l.Level, &networks, &services, &l.Compose, &l.WorkDir, &l.Status, &updated); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(networks), &l.Networks)
+		_ = json.Unmarshal([]byte(services), &l.Services)
+		l.UpdatedAt = ts(updated)
+		out = append(out, &l)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetLabScenario(id string) (*model.LabScenario, error) {
+	list, err := s.ListLabScenarios()
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range list {
+		if l.ID == id {
+			return l, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (s *Store) SetLabStatus(id, status string) error {
+	return s.exec("UPDATE lab_scenarios SET status=?,updated_at=? WHERE id=?", status, now(), id)
+}
+
+func (s *Store) Stats(projectID string) (*model.Stats, error) {
+	st := &model.Stats{Severity: map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}}
+	clauses := ""
+	args := []any{}
+	if projectID != "" {
+		clauses = " WHERE project_id=?"
+		args = append(args, projectID)
+	}
+	if projectID == "" {
+		_ = s.queryRow("SELECT COUNT(*) FROM projects").Scan(&st.Projects)
+	} else {
+		st.Projects = 1
+	}
+	_ = s.queryRow("SELECT COUNT(*) FROM tasks"+clauses, args...).Scan(&st.Tasks)
+	_ = s.queryRow("SELECT COUNT(*) FROM tasks WHERE status=?", model.TaskRunning).Scan(&st.Running)
+	_ = s.queryRow("SELECT COUNT(*) FROM assets"+clauses, args...).Scan(&st.Assets)
+	_ = s.queryRow("SELECT COUNT(*) FROM findings"+clauses, args...).Scan(&st.Findings)
+	rows, err := s.db.Query("SELECT severity,COUNT(*) FROM findings"+clauses+" GROUP BY severity", args...)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var sev string
+			var n int
+			if rows.Scan(&sev, &n) == nil {
+				st.Severity[sev] = n
+			}
+		}
+	}
+	recent, err := s.RecentTasks(6)
+	if err == nil {
+		st.RecentTasks = recent
+	}
+	return st, nil
+}

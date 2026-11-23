@@ -1,0 +1,375 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"anqiong/internal/model"
+	"anqiong/internal/scan"
+)
+
+type toolHandler func(ctx context.Context, args json.RawMessage) (string, bool, string)
+
+type Registry struct {
+	defs     []map[string]any
+	handlers map[string]toolHandler
+}
+
+func (r *Registry) Definitions() []map[string]any { return r.defs }
+
+func (r *Registry) Execute(ctx context.Context, name, args string) (result string, done bool, summary string) {
+	handler, ok := r.handlers[name]
+	if !ok {
+		return "ERROR: 未知工具 " + name, false, ""
+	}
+	if strings.TrimSpace(args) == "" {
+		args = "{}"
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			result = fmt.Sprintf("ERROR: 工具执行异常: %v", rec)
+			done = false
+			summary = ""
+		}
+	}()
+	return handler(ctx, json.RawMessage(args))
+}
+
+func toolDef(name, desc string, props map[string]any, required []string) map[string]any {
+	params := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
+	if len(required) > 0 {
+		params["required"] = required
+	}
+	return map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name": name, "description": desc, "parameters": params,
+		},
+	}
+}
+
+func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Task, logf func(level, format string, args ...any)) *Registry {
+	reg := &Registry{handlers: map[string]toolHandler{}}
+	fetcher := scan.NewFetcher(scope, 8*time.Second, "quiet")
+
+	getAssets := func(kind string, limit int) ([]*model.Asset, error) {
+		if limit <= 0 || limit > 100 {
+			limit = 60
+		}
+		assets, err := r.st.ListAssets(project.ID, "", "", 300)
+		if err != nil {
+			return nil, err
+		}
+		out := []*model.Asset{}
+		for _, a := range assets {
+			if kind != "" && a.Kind != kind {
+				continue
+			}
+			out = append(out, a)
+			if len(out) >= limit {
+				break
+			}
+		}
+		return out, nil
+	}
+	reg.defs = append(reg.defs, toolDef("get_assets", "查询项目资产。kind 可选 host/port/url/path。",
+		map[string]any{
+			"kind":  map[string]any{"type": "string", "description": "资产类型，可留空"},
+			"limit": map[string]any{"type": "integer", "description": "返回数量上限"},
+		}, nil))
+	reg.handlers["get_assets"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Kind  string `json:"kind"`
+			Limit int    `json:"limit"`
+		}
+		_ = json.Unmarshal(args, &in)
+		assets, err := getAssets(in.Kind, in.Limit)
+		if err != nil {
+			return "ERROR: " + err.Error(), false, ""
+		}
+		return toJSON(assets), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("get_findings", "查询项目漏洞，可按严重级别过滤。",
+		map[string]any{
+			"severity": map[string]any{"type": "string", "description": "critical/high/medium/low/info，可留空"},
+			"limit":    map[string]any{"type": "integer"},
+		}, nil))
+	reg.handlers["get_findings"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Severity string `json:"severity"`
+			Limit    int    `json:"limit"`
+		}
+		_ = json.Unmarshal(args, &in)
+		limit := in.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 60
+		}
+		findings, err := r.st.ListFindings(project.ID, "", in.Severity, "", "", limit)
+		if err != nil {
+			return "ERROR: " + err.Error(), false, ""
+		}
+		return toJSON(findings), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("http_request", "对授权范围内 URL 发起低风险 HTTP 请求（仅 GET/HEAD/OPTIONS/POST），用于验证指纹、未授权访问与信息泄露。",
+		map[string]any{
+			"method":  map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST"}},
+			"url":     map[string]any{"type": "string"},
+			"headers": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+			"body":    map[string]any{"type": "string", "description": "POST body，最大 8KB"},
+		}, []string{"method", "url"}))
+	reg.handlers["http_request"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Method  string            `json:"method"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+			Body    string            `json:"body"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "ERROR: 参数错误", false, ""
+		}
+		method := strings.ToUpper(in.Method)
+		switch method {
+		case "GET", "HEAD", "OPTIONS", "POST":
+		default:
+			return "ERROR: 不允许的 HTTP 方法", false, ""
+		}
+		if len(in.Body) > 8192 {
+			in.Body = in.Body[:8192]
+		}
+		if err := scope.CheckURL(in.URL); err != nil {
+			return "ERROR: 越界拒绝: " + err.Error(), false, ""
+		}
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		resp, err := fetcher.Do(ctx, method, in.URL, in.Headers, []byte(in.Body), 256*1024)
+		if err != nil {
+			return "ERROR: " + err.Error(), false, ""
+		}
+		header := scan.HeaderBlock(resp.Headers)
+		return fmt.Sprintf("HTTP %d\n%s\n\n%s", resp.Status, header, truncate(string(resp.Body), 6000)), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("port_scan", "对授权范围内主机做 TCP 连接扫描，最多 200 个端口。",
+		map[string]any{
+			"host":  map[string]any{"type": "string"},
+			"ports": map[string]any{"type": "string", "description": "如 80,443,8000-8100 或 top"},
+		}, []string{"host"}))
+	reg.handlers["port_scan"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Host  string `json:"host"`
+			Ports string `json:"ports"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "ERROR: 参数错误", false, ""
+		}
+		if err := scope.CheckHost(in.Host); err != nil {
+			return "ERROR: 越界拒绝: " + err.Error(), false, ""
+		}
+		ports, err := scan.ParsePorts(in.Ports)
+		if err != nil {
+			return "ERROR: " + err.Error(), false, ""
+		}
+		if len(ports) > 200 {
+			ports = ports[:200]
+		}
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+		results := scan.ScanHost(ctx, in.Host, ports, 2*time.Second, 128, nil)
+		return toJSON(results), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("path_scan", "对授权范围内 Web 根地址做内置敏感路径探测（约 90 条路径）。",
+		map[string]any{"url": map[string]any{"type": "string"}}, []string{"url"}))
+	reg.handlers["path_scan"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "ERROR: 参数错误", false, ""
+		}
+		if err := scope.CheckURL(in.URL); err != nil {
+			return "ERROR: 越界拒绝: " + err.Error(), false, ""
+		}
+		ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		defer cancel()
+		hits := scan.DiscoverPaths(ctx, fetcher, scan.BaseURL(in.URL), 6, nil)
+		sort.Slice(hits, func(i, j int) bool { return hits[i].Status < hits[j].Status })
+		if len(hits) > 50 {
+			hits = hits[:50]
+		}
+		return toJSON(hits), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("run_checks", "对授权范围内 URL 执行平台内置漏洞检查。checks 可留空表示全部安全检查。",
+		map[string]any{
+			"url":     map[string]any{"type": "string"},
+			"checks":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"timeout": map[string]any{"type": "integer", "description": "请求超时秒数"},
+		}, []string{"url"}))
+	reg.handlers["run_checks"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			URL     string   `json:"url"`
+			Checks  []string `json:"checks"`
+			Timeout int      `json:"timeout"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "ERROR: 参数错误", false, ""
+		}
+		if err := scope.CheckURL(in.URL); err != nil {
+			return "ERROR: 越界拒绝: " + err.Error(), false, ""
+		}
+		ids := in.Checks
+		if len(ids) == 0 {
+			ids = scan.DefaultCheckIDs()
+		}
+		if len(ids) > 12 {
+			ids = ids[:12]
+		}
+		timeout := time.Duration(in.Timeout) * time.Second
+		if timeout <= 0 {
+			timeout = 8 * time.Second
+		}
+		summaries := []map[string]any{}
+		for _, cid := range ids {
+			if _, ok := scan.CheckByID(cid); !ok {
+				continue
+			}
+			cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			findings, err := scan.RunCheck(cctx, project, task, nil, in.URL, cid, timeout, "quiet", nil, logf)
+			cancel()
+			if err != nil {
+				continue
+			}
+			for _, f := range findings {
+				created, err := r.st.InsertFinding(f)
+				if err == nil && created {
+					r.hub.Publish(model.Event{Type: "finding", TaskID: task.ID, ProjectID: project.ID, Data: f})
+					summaries = append(summaries, map[string]any{"severity": f.Severity, "title": f.Title, "url": f.URL, "evidence": truncate(f.Evidence, 400)})
+				}
+			}
+		}
+		return toJSON(summaries), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("record_finding", "记录一条经你验证的漏洞。必须提供标题、级别、URL 与证据。",
+		map[string]any{
+			"title":       map[string]any{"type": "string"},
+			"severity":    map[string]any{"type": "string", "enum": []string{"critical", "high", "medium", "low", "info"}},
+			"url":         map[string]any{"type": "string"},
+			"description": map[string]any{"type": "string"},
+			"evidence":    map[string]any{"type": "string"},
+			"remediation": map[string]any{"type": "string"},
+			"next_step":   map[string]any{"type": "string"},
+			"cvss":        map[string]any{"type": "number"},
+		}, []string{"title", "severity", "url", "evidence"}))
+	reg.handlers["record_finding"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Title       string  `json:"title"`
+			Severity    string  `json:"severity"`
+			URL         string  `json:"url"`
+			Description string  `json:"description"`
+			Evidence    string  `json:"evidence"`
+			Remediation string  `json:"remediation"`
+			NextStep    string  `json:"next_step"`
+			CVSS        float64 `json:"cvss"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "ERROR: 参数错误", false, ""
+		}
+		if in.Title == "" {
+			return "ERROR: 标题不能为空", false, ""
+		}
+		if in.URL == "" && len(project.Targets) > 0 {
+			in.URL = project.Targets[0]
+		}
+		if in.URL != "" {
+			if err := scope.CheckURL(in.URL); err != nil {
+				return "ERROR: 越界拒绝: " + err.Error(), false, ""
+			}
+		}
+		f := &model.Finding{
+			ProjectID: project.ID, TaskID: task.ID, CheckID: "ai:analyst", Title: in.Title,
+			Severity: normalizeSev(in.Severity), Category: "智能研判", URL: in.URL,
+			Description: in.Description, Evidence: in.Evidence, Remediation: in.Remediation,
+			NextStep: in.NextStep, CVSS: in.CVSS, Status: model.FindingOpen,
+		}
+		created, err := r.st.InsertFinding(f)
+		if err != nil {
+			return "ERROR: 入库失败: " + err.Error(), false, ""
+		}
+		if created {
+			r.hub.Publish(model.Event{Type: "finding", TaskID: task.ID, ProjectID: project.ID, Data: f})
+			logf("finding", "[%s] %s @ %s (AI)", sevName(f.Severity), f.Title, f.URL)
+		}
+		return "已记录: " + f.Title, false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("save_note", "保存一条分析笔记到任务日志，供后续参考。",
+		map[string]any{"content": map[string]any{"type": "string"}}, []string{"content"}))
+	reg.handlers["save_note"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Content string `json:"content"`
+		}
+		_ = json.Unmarshal(args, &in)
+		logf("ai", "研判笔记: %s", in.Content)
+		return "已保存", false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("finish", "完成研判并提交最终中文结论。",
+		map[string]any{"summary": map[string]any{"type": "string"}}, []string{"summary"}))
+	reg.handlers["finish"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Summary string `json:"summary"`
+		}
+		_ = json.Unmarshal(args, &in)
+		if strings.TrimSpace(in.Summary) == "" {
+			return "ERROR: summary 不能为空", false, ""
+		}
+		return "已提交", true, in.Summary
+	}
+
+	return reg
+}
+
+func toJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "ERROR: 序列化失败"
+	}
+	return string(b)
+}
+
+func normalizeSev(s string) string {
+	switch strings.ToLower(s) {
+	case "critical":
+		return "critical"
+	case "high":
+		return "high"
+	case "medium":
+		return "medium"
+	case "low":
+		return "low"
+	default:
+		return "info"
+	}
+}
+
+func sevName(s string) string {
+	switch s {
+	case "critical":
+		return "严重"
+	case "high":
+		return "高危"
+	case "medium":
+		return "中危"
+	case "low":
+		return "低危"
+	}
+	return "信息"
+}
