@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS findings (
 	evidence TEXT NOT NULL DEFAULT '',
 	request TEXT NOT NULL DEFAULT '',
 	response TEXT NOT NULL DEFAULT '',
+	evidence_hash TEXT NOT NULL DEFAULT '',
 	remediation TEXT NOT NULL DEFAULT '',
 	next_step TEXT NOT NULL DEFAULT '',
 	cvss REAL NOT NULL DEFAULT 0,
@@ -162,6 +163,49 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(id DESC);
+
+CREATE TABLE IF NOT EXISTS awareness_campaigns (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	subject TEXT NOT NULL DEFAULT '',
+	sender_name TEXT NOT NULL DEFAULT '',
+	template TEXT NOT NULL DEFAULT 'notice',
+	base_url TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'ready',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_awareness_campaigns_project ON awareness_campaigns(project_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS awareness_targets (
+	id TEXT PRIMARY KEY,
+	campaign_id TEXT NOT NULL,
+	email TEXT NOT NULL,
+	name TEXT NOT NULL DEFAULT '',
+	department TEXT NOT NULL DEFAULT '',
+	token TEXT NOT NULL UNIQUE,
+	clicked_at TEXT,
+	reported_at TEXT,
+	created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_awareness_targets_unique ON awareness_targets(campaign_id, email);
+CREATE INDEX IF NOT EXISTS idx_awareness_targets_campaign ON awareness_targets(campaign_id);
+
+CREATE TABLE IF NOT EXISTS awareness_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	campaign_id TEXT NOT NULL,
+	target_id TEXT NOT NULL,
+	type TEXT NOT NULL,
+	ip_hash TEXT NOT NULL DEFAULT '',
+	ua_hash TEXT NOT NULL DEFAULT '',
+	ts TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_awareness_events_unique ON awareness_events(target_id, type);
+CREATE INDEX IF NOT EXISTS idx_awareness_events_campaign ON awareness_events(campaign_id, id);
 
 CREATE TABLE IF NOT EXISTS lab_scenarios (
 	id TEXT PRIMARY KEY,

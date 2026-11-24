@@ -107,6 +107,20 @@ func (s *Server) handleGetFinding(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, finding)
 }
 
+func (s *Server) handleVerifyFindingEvidence(w http.ResponseWriter, r *http.Request) {
+	finding, err := s.st.GetFinding(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "漏洞不存在")
+		return
+	}
+	computed := model.EvidenceDigest(finding)
+	valid := finding.EvidenceHash == "" || strings.EqualFold(finding.EvidenceHash, computed)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": finding.ID, "stored": finding.EvidenceHash, "computed": computed,
+		"legacy": finding.EvidenceHash == "", "valid": valid,
+	})
+}
+
 func (s *Server) handleUpdateFinding(w http.ResponseWriter, r *http.Request) {
 	finding, err := s.st.GetFinding(r.PathValue("id"))
 	if err != nil {
@@ -185,12 +199,22 @@ type graphNode struct {
 	Type     string `json:"type"`
 	Severity string `json:"severity,omitempty"`
 	Meta     string `json:"meta,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Findings int    `json:"findings,omitempty"`
 }
 
 type graphEdge struct {
 	Source string `json:"source"`
 	Target string `json:"target"`
 	Label  string `json:"label,omitempty"`
+}
+
+type graphCoverage struct {
+	Assets    int            `json:"assets"`
+	Covered   int            `json:"covered"`
+	Uncovered int            `json:"uncovered"`
+	Findings  int            `json:"findings"`
+	ByType    map[string]int `json:"by_type"`
 }
 
 func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
@@ -205,6 +229,13 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	findings, _ := s.st.ListFindings(projectID, taskID, "", "", "", 600)
 	nodes := []graphNode{}
 	edges := []graphEdge{}
+	findingsByAsset := map[string]int{}
+	for _, f := range findings {
+		if f.AssetID != "" {
+			findingsByAsset[f.AssetID]++
+		}
+	}
+	coverage := graphCoverage{Findings: len(findings), ByType: map[string]int{}}
 	root := graphNode{ID: "project", Label: project.Name, Type: "project"}
 	nodes = append(nodes, root)
 	seen := map[string]bool{"project": true}
@@ -234,7 +265,11 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 			if len(a.Tech) > 0 {
 				label += " " + a.Tech[0]
 			}
-			if addNode(graphNode{ID: id, Label: label, Type: "port"}) {
+			status := "uncovered"
+			if findingsByAsset[a.ID] > 0 {
+				status = "covered"
+			}
+			if addNode(graphNode{ID: id, Label: label, Type: "port", Status: status, Findings: findingsByAsset[a.ID]}) {
 				if h, ok := hostNodes[a.Host]; ok {
 					edges = append(edges, graphEdge{Source: h, Target: id, Label: "端口"})
 				} else {
@@ -248,7 +283,11 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 			if a.Title != "" {
 				label = a.Title + " · " + a.Value
 			}
-			if addNode(graphNode{ID: id, Label: label, Type: "url", Meta: strings.Join(a.Tech, ",")}) {
+			status := "uncovered"
+			if findingsByAsset[a.ID] > 0 {
+				status = "covered"
+			}
+			if addNode(graphNode{ID: id, Label: label, Type: "url", Meta: strings.Join(a.Tech, ","), Status: status, Findings: findingsByAsset[a.ID]}) {
 				if h, ok := hostNodes[a.Host]; ok {
 					edges = append(edges, graphEdge{Source: h, Target: id, Label: "Web"})
 				}
@@ -265,7 +304,11 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 				nodeType = "endpoint"
 				edgeLabel = "接口"
 			}
-			if addNode(graphNode{ID: id, Label: a.Value, Type: nodeType}) {
+			status := "uncovered"
+			if findingsByAsset[a.ID] > 0 {
+				status = "covered"
+			}
+			if addNode(graphNode{ID: id, Label: a.Value, Type: nodeType, Status: status, Findings: findingsByAsset[a.ID]}) {
 				parent := ""
 				for base, pid := range urlNodes {
 					if strings.HasPrefix(a.URL, base) {
@@ -282,6 +325,15 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 					edges = append(edges, graphEdge{Source: parent, Target: id, Label: edgeLabel})
 				}
 			}
+		}
+	}
+	for _, a := range assets {
+		coverage.Assets++
+		coverage.ByType[a.Kind]++
+		if findingsByAsset[a.ID] > 0 {
+			coverage.Covered++
+		} else {
+			coverage.Uncovered++
 		}
 	}
 	for _, f := range findings {
@@ -310,7 +362,7 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes, "edges": edges})
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes, "edges": edges, "coverage": coverage})
 }
 
 func severityLabel(s string) string {

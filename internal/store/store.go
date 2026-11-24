@@ -53,6 +53,9 @@ func Open(dataDir, dbPath string) (*Store, error) {
 	if err := s.ensureColumn("providers", "kind", "TEXT NOT NULL DEFAULT 'openai'"); err != nil {
 		return nil, fmt.Errorf("migrate providers.kind: %w", err)
 	}
+	if err := s.ensureColumn("findings", "evidence_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return nil, fmt.Errorf("migrate findings.evidence_hash: %w", err)
+	}
 	_ = s.cleanupSessions()
 	return s, nil
 }
@@ -578,15 +581,17 @@ func (s *Store) InsertFinding(f *model.Finding) (bool, error) {
 	if f.CreatedAt.IsZero() {
 		f.CreatedAt = time.Now().UTC()
 	}
-	res, err := s.db.Exec(`INSERT INTO findings(id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,remediation,next_step,cvss,status,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	f.EvidenceHash = model.EvidenceDigest(f)
+	res, err := s.db.Exec(`INSERT INTO findings(id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(project_id,check_id,url,title) DO UPDATE SET
 			task_id=excluded.task_id,asset_id=excluded.asset_id,severity=excluded.severity,
 			category=excluded.category,description=excluded.description,evidence=excluded.evidence,
-			request=excluded.request,response=excluded.response,remediation=excluded.remediation,
+			request=excluded.request,response=excluded.response,evidence_hash=excluded.evidence_hash,
+			remediation=excluded.remediation,
 			next_step=excluded.next_step,cvss=excluded.cvss`,
 		f.ID, f.ProjectID, f.TaskID, f.AssetID, f.CheckID, f.Title, f.Severity, f.Category, f.URL,
-		f.Description, f.Evidence, f.Request, f.Response, f.Remediation, f.NextStep, f.CVSS, f.Status,
+		f.Description, f.Evidence, f.Request, f.Response, f.EvidenceHash, f.Remediation, f.NextStep, f.CVSS, f.Status,
 		f.CreatedAt.Format(time.RFC3339Nano))
 	if err != nil {
 		return false, err
@@ -623,7 +628,7 @@ func (s *Store) ListFindings(projectID, taskID, severity, status, query string, 
 		args = append(args, q, q, q)
 	}
 	args = append(args, limit)
-	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,remediation,next_step,cvss,status,created_at
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,created_at
 		FROM findings WHERE `+strings.Join(clauses, " AND ")+` ORDER BY CASE severity
 		WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, created_at DESC LIMIT ?`, args...)
 	if err != nil {
@@ -635,10 +640,13 @@ func (s *Store) ListFindings(projectID, taskID, severity, status, query string, 
 		var f model.Finding
 		var created string
 		if err := rows.Scan(&f.ID, &f.ProjectID, &f.TaskID, &f.AssetID, &f.CheckID, &f.Title, &f.Severity, &f.Category,
-			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status, &created); err != nil {
+			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.EvidenceHash, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status, &created); err != nil {
 			return nil, err
 		}
 		f.CreatedAt = ts(created)
+		if f.EvidenceHash == "" {
+			f.EvidenceHash = model.EvidenceDigest(&f)
+		}
 		out = append(out, &f)
 	}
 	return out, rows.Err()
@@ -656,7 +664,7 @@ func (s *Store) GetFinding(findingID string) (*model.Finding, error) {
 }
 
 func (s *Store) ListFindingsByID(findingID string) ([]*model.Finding, error) {
-	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,remediation,next_step,cvss,status,created_at
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,created_at
 		FROM findings WHERE id=?`, findingID)
 	if err != nil {
 		return nil, err
@@ -667,10 +675,13 @@ func (s *Store) ListFindingsByID(findingID string) ([]*model.Finding, error) {
 		var f model.Finding
 		var created string
 		if err := rows.Scan(&f.ID, &f.ProjectID, &f.TaskID, &f.AssetID, &f.CheckID, &f.Title, &f.Severity, &f.Category,
-			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status, &created); err != nil {
+			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.EvidenceHash, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status, &created); err != nil {
 			return nil, err
 		}
 		f.CreatedAt = ts(created)
+		if f.EvidenceHash == "" {
+			f.EvidenceHash = model.EvidenceDigest(&f)
+		}
 		out = append(out, &f)
 	}
 	return out, rows.Err()

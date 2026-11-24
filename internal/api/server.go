@@ -96,8 +96,18 @@ func (s *Server) routes() {
 
 	m.HandleFunc("GET /api/findings/{id}", s.auth(s.handleGetFinding))
 	m.HandleFunc("PATCH /api/findings/{id}", s.auth(s.handleUpdateFinding))
+	m.HandleFunc("GET /api/findings/{id}/verify", s.auth(s.handleVerifyFindingEvidence))
 	m.HandleFunc("GET /api/findings", s.auth(s.handleAllFindings))
 	m.HandleFunc("GET /api/assets", s.auth(s.handleAllAssets))
+
+	m.HandleFunc("GET /api/awareness/campaigns", s.auth(s.handleListAwarenessCampaigns))
+	m.HandleFunc("POST /api/awareness/campaigns", s.auth(s.handleCreateAwarenessCampaign))
+	m.HandleFunc("GET /api/awareness/campaigns/{id}", s.auth(s.handleGetAwarenessCampaign))
+	m.HandleFunc("DELETE /api/awareness/campaigns/{id}", s.auth(s.handleDeleteAwarenessCampaign))
+	m.HandleFunc("GET /api/awareness/campaigns/{id}/export", s.auth(s.handleAwarenessExport))
+	m.HandleFunc("GET /api/awareness/campaigns/{id}/report", s.auth(s.handleAwarenessReport))
+	m.HandleFunc("GET /a/{token}", s.handleAwarenessLanding)
+	m.HandleFunc("POST /a/{token}/report", s.handleAwarenessReported)
 
 	m.HandleFunc("GET /api/reports", s.auth(s.handleListReports))
 	m.HandleFunc("GET /api/reports/{id}", s.auth(s.handleGetReport))

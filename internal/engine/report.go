@@ -11,7 +11,7 @@ import (
 
 var severityOrder = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
-var Version = "2.2.2"
+var Version = "2.3.0"
 
 func severityName(s string) string {
 	switch s {
@@ -114,7 +114,12 @@ func BuildReport(project *model.Project, task *model.Task, assets []*model.Asset
 		if f.CVSS > 0 {
 			fmt.Fprintf(&b, "- **CVSS**：%.1f\n", f.CVSS)
 		}
-		fmt.Fprintf(&b, "- **状态**：%s\n\n", statusName(f.Status))
+		fmt.Fprintf(&b, "- **状态**：%s\n", statusName(f.Status))
+		hash := f.EvidenceHash
+		if hash == "" {
+			hash = model.EvidenceDigest(f)
+		}
+		fmt.Fprintf(&b, "- **证据哈希（SHA-256）**：`%s`\n\n", hash)
 		if f.Description != "" {
 			fmt.Fprintf(&b, "**漏洞描述**\n\n%s\n\n", f.Description)
 		}

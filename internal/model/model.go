@@ -118,24 +118,25 @@ type Asset struct {
 }
 
 type Finding struct {
-	ID          string    `json:"id"`
-	ProjectID   string    `json:"project_id"`
-	TaskID      string    `json:"task_id"`
-	AssetID     string    `json:"asset_id"`
-	CheckID     string    `json:"check_id"`
-	Title       string    `json:"title"`
-	Severity    string    `json:"severity"`
-	Category    string    `json:"category"`
-	URL         string    `json:"url"`
-	Description string    `json:"description"`
-	Evidence    string    `json:"evidence"`
-	Request     string    `json:"request"`
-	Response    string    `json:"response"`
-	Remediation string    `json:"remediation"`
-	NextStep    string    `json:"next_step"`
-	CVSS        float64   `json:"cvss"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID           string    `json:"id"`
+	ProjectID    string    `json:"project_id"`
+	TaskID       string    `json:"task_id"`
+	AssetID      string    `json:"asset_id"`
+	CheckID      string    `json:"check_id"`
+	Title        string    `json:"title"`
+	Severity     string    `json:"severity"`
+	Category     string    `json:"category"`
+	URL          string    `json:"url"`
+	Description  string    `json:"description"`
+	Evidence     string    `json:"evidence"`
+	Request      string    `json:"request"`
+	Response     string    `json:"response"`
+	EvidenceHash string    `json:"evidence_hash,omitempty"`
+	Remediation  string    `json:"remediation"`
+	NextStep     string    `json:"next_step"`
+	CVSS         float64   `json:"cvss"`
+	Status       string    `json:"status"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 type Report struct {

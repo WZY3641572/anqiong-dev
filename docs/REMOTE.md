@@ -19,7 +19,7 @@
 | 特殊键 | Enter / Tab / Esc / F12 / Ctrl+Space / Ctrl+Shift+J |
 | 断开 | 关闭 Chrome 与调试连接 |
 
-## 新会话与诊断（2.2.2）
+## 新会话与诊断（2.3.0）
 
 - 每次连接使用**独立 Chrome 调试端口**，不再固定 9333
 - 打开新地址前会结束旧 Chrome **进程树**，等待退出并清理临时 profile
