@@ -264,6 +264,10 @@ func (s *Server) handleAnalyzeTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden, "项目未确认授权")
 		return
 	}
+	if _, err := s.st.FirstEnabledProvider(); err != nil {
+		fail(w, http.StatusBadRequest, "尚未启用可用模型，请先在「设置 → 模型」添加并启用一个 OpenAI 兼容端点")
+		return
+	}
 	s.aiMu.Lock()
 	if s.analyzing[task.ID] {
 		s.aiMu.Unlock()

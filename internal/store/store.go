@@ -534,7 +534,9 @@ func (s *Store) ListAssets(projectID, taskID, query string, limit int) ([]*model
 	}
 	args = append(args, limit)
 	rows, err := s.db.Query(`SELECT id,project_id,task_id,kind,value,host,port,url,title,tech_json,meta_json,first_seen,last_seen
-		FROM assets WHERE `+strings.Join(clauses, " AND ")+` ORDER BY last_seen DESC LIMIT ?`, args...)
+		FROM assets WHERE `+strings.Join(clauses, " AND ")+` ORDER BY CASE kind
+			WHEN 'host' THEN 0 WHEN 'port' THEN 1 WHEN 'service' THEN 2 WHEN 'web' THEN 3 WHEN 'endpoint' THEN 4
+			ELSE 5 END, value, last_seen DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
