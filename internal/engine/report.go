@@ -12,7 +12,7 @@ import (
 
 var severityOrder = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
-var Version = "2.4.1"
+var Version = "2.4.2"
 
 func severityName(s string) string {
 	switch s {

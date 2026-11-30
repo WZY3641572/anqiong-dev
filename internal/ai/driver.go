@@ -43,14 +43,29 @@ func (r *Runner) complete(ctx context.Context, p *model.ProviderSecret, opts Cha
 	if opts.Temperature <= 0 {
 		opts.Temperature = p.Temperature
 	}
+	var res *ChatResult
+	var err error
 	switch normalizeKind(p.Kind) {
 	case "anthropic":
-		return r.anthropic(ctx, p, opts)
+		res, err = r.anthropic(ctx, p, opts)
 	case "gemini":
-		return r.gemini(ctx, p, opts)
+		res, err = r.gemini(ctx, p, opts)
 	default:
-		return r.openAI(ctx, p, opts)
+		res, err = r.openAI(ctx, p, opts)
 	}
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, fmt.Errorf("模型未返回结果")
+	}
+	// A reasoning model can burn the whole budget on hidden reasoning and
+	// return an empty content with no tool calls. Surface it instead of
+	// silently persisting an empty analysis.
+	if strings.TrimSpace(res.Message.Content) == "" && len(res.Message.ToolCalls) == 0 && res.CompletionTokens > 0 {
+		return nil, fmt.Errorf("模型返回空内容（已消耗 %d 输出 tokens，可能被 max_tokens 截断；推理模型请提高输出上限）", res.CompletionTokens)
+	}
+	return res, nil
 }
 
 func normalizeKind(kind string) string {

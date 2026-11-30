@@ -481,6 +481,7 @@ func (m *Manager) run(taskID string) {
 			logf("info", "%s 爬取 %d 页、%d 个 JS、%d 个端点、%d 个敏感项",
 				base, len(result.Pages), len(result.JSFiles), len(result.Endpoints), len(result.Secrets))
 			for _, secret := range result.Secrets {
+				reqDump, respDump := fetcher.Exchange(secret.Source)
 				f := &model.Finding{
 					ProjectID: project.ID, TaskID: taskID, AssetID: assetID(webAssets[base]),
 					CheckID: "js_secret", Title: "前端代码硬编码敏感信息: " + secret.Kind,
@@ -489,7 +490,8 @@ func (m *Manager) run(taskID string) {
 					Evidence:    fmt.Sprintf("来源: %s\n类型: %s\n值: %s", secret.Source, secret.Kind, secret.Redacted),
 					Remediation: "立即轮换该密钥，移除前端硬编码，改用后端短期令牌或受限的公开配置。",
 					NextStep:    "确认密钥所属平台与权限范围，检查调用日志与滥用情况；在授权范围内验证最小权限。",
-					CVSS:        7.5, Status: model.FindingOpen,
+					Request:     reqDump, Response: respDump,
+					CVSS: 7.5, Status: model.FindingOpen,
 				}
 				created, err := m.st.InsertFinding(f)
 				if err != nil {

@@ -293,11 +293,13 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 				return "ERROR: 越界拒绝: " + err.Error(), false, ""
 			}
 		}
+		reqDump, respDump := fetcher.Exchange(in.URL)
 		f := &model.Finding{
 			ProjectID: project.ID, TaskID: task.ID, CheckID: "ai:analyst", Title: in.Title,
 			Severity: normalizeSev(in.Severity), Category: "智能研判", URL: in.URL,
 			Description: in.Description, Evidence: in.Evidence, Remediation: in.Remediation,
 			NextStep: in.NextStep, CVSS: in.CVSS, Status: model.FindingOpen,
+			Request: reqDump, Response: respDump,
 		}
 		created, err := r.st.InsertFinding(f)
 		if err != nil {

@@ -68,7 +68,7 @@ type chatResponse struct {
 func (r *Runner) TestProvider(ctx context.Context, p *model.ProviderSecret) error {
 	result, err := r.complete(ctx, p, ChatOptions{
 		Messages:  []ChatMessage{{Role: "user", Content: "只回复 OK"}},
-		MaxTokens: 16,
+		MaxTokens: 512,
 	})
 	if err != nil {
 		return err
