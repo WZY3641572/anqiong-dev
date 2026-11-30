@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"anqiong/internal/model"
@@ -21,6 +22,11 @@ type rule struct {
 	kind  ruleKind
 	value string
 	ipnet *net.IPNet
+	// port is non-zero when the project target names an explicit port
+	// (e.g. https://host:8443). Such a rule constrains every URL/port scan
+	// to that port, so an authorised 443-only engagement cannot drift into
+	// 9000/8443 because the AI agent felt curious.
+	port int
 }
 
 type Scope struct {
@@ -53,25 +59,34 @@ func NewScope(project *model.Project) (*Scope, error) {
 
 func parseRule(raw string) (rule, error) {
 	value := strings.TrimSpace(raw)
+	port := 0
 	if strings.Contains(value, "://") {
 		u, err := url.Parse(value)
 		if err != nil || u.Hostname() == "" {
 			return rule{}, fmt.Errorf("无效目标: %s", raw)
+		}
+		if p := u.Port(); p != "" {
+			if n, err := strconv.Atoi(p); err == nil {
+				port = n
+			}
 		}
 		value = u.Hostname()
 	}
 	value = strings.Trim(value, "[]")
 	value = strings.TrimPrefix(value, "*.")
 	if ip := net.ParseIP(value); ip != nil {
-		return rule{kind: ruleHost, value: ip.String()}, nil
+		return rule{kind: ruleHost, value: ip.String(), port: port}, nil
 	}
 	if _, ipnet, err := net.ParseCIDR(value); err == nil {
 		return rule{kind: ruleCIDR, value: ipnet.String(), ipnet: ipnet}, nil
 	}
 	if strings.Contains(value, ":") && !strings.Contains(value, "::") {
-		host, _, err := net.SplitHostPort(value)
+		host, p, err := net.SplitHostPort(value)
 		if err == nil {
 			value = host
+			if n, err := strconv.Atoi(p); err == nil {
+				port = n
+			}
 		}
 	}
 	if strings.ContainsAny(value, " /\\") {
@@ -81,7 +96,7 @@ func parseRule(raw string) (rule, error) {
 	if value == "" {
 		return rule{}, fmt.Errorf("无效目标: %s", raw)
 	}
-	return rule{kind: ruleDomain, value: value}, nil
+	return rule{kind: ruleDomain, value: value, port: port}, nil
 }
 
 func blockedIP(ip net.IP) bool {
@@ -222,6 +237,55 @@ func (s *Scope) CheckHost(host string) error {
 	return fmt.Errorf("目标 %s 不在授权范围内", host)
 }
 
+// portPolicy returns whether this host is bound to explicit port(s) by the
+// project targets, and which ports are allowed. Unconstrained targets (host
+// without a port) keep the historic "any port on an authorised host" model.
+func (s *Scope) portPolicy(host string) (bool, []int) {
+	lower := strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+	var ports []int
+	for _, r := range s.Rules {
+		if r.port == 0 {
+			continue
+		}
+		switch r.kind {
+		case ruleHost:
+			if lower == r.value {
+				ports = append(ports, r.port)
+			}
+		case ruleDomain:
+			if lower == r.value || strings.HasSuffix(lower, "."+r.value) {
+				ports = append(ports, r.port)
+			}
+		}
+	}
+	return len(ports) > 0, ports
+}
+
+func portListText(ports []int) string {
+	parts := make([]string, 0, len(ports))
+	for _, p := range ports {
+		parts = append(parts, strconv.Itoa(p))
+	}
+	return strings.Join(parts, "/")
+}
+
+// CheckHostPort enforces both host scope and the explicit-port constraint that
+// comes from project targets.
+func (s *Scope) CheckHostPort(host string, port int) error {
+	if err := s.CheckHost(host); err != nil {
+		return err
+	}
+	if constrained, ports := s.portPolicy(host); constrained {
+		for _, p := range ports {
+			if p == port {
+				return nil
+			}
+		}
+		return fmt.Errorf("端口 %d 不在授权范围（项目目标限定 %s）", port, portListText(ports))
+	}
+	return nil
+}
+
 func (s *Scope) CheckURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" {
@@ -230,7 +294,32 @@ func (s *Scope) CheckURL(raw string) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("仅允许 http/https: %s", raw)
 	}
-	return s.CheckHost(u.Hostname())
+	if err := s.CheckHost(u.Hostname()); err != nil {
+		return err
+	}
+	port := 0
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			port = n
+		}
+	} else if u.Scheme == "https" {
+		port = 443
+	} else {
+		port = 80
+	}
+	if constrained, ports := s.portPolicy(u.Hostname()); constrained {
+		allowed := false
+		for _, p := range ports {
+			if p == port {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Errorf("端口 %d 不在授权范围（项目目标限定 %s）", port, portListText(ports))
+		}
+	}
+	return nil
 }
 
 func (s *Scope) RuleList() []string {

@@ -1,5 +1,5 @@
 APP := anqiong
-VERSION ?= 2.4.3
+VERSION ?= 2.4.4
 BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME)
 

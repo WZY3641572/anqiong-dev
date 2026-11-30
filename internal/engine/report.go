@@ -12,7 +12,7 @@ import (
 
 var severityOrder = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
-var Version = "2.4.3"
+var Version = "2.4.4"
 
 func severityName(s string) string {
 	switch s {
@@ -112,8 +112,55 @@ func BuildReportDocument(project *model.Project, task *model.Task, reportID stri
 			fmt.Fprintf(&b, "| %d | %s | %s | %s | %s |\n", i+1, severityName(f.Severity), escapeCell(f.Title), escapeCell(f.URL), f.CheckID)
 		}
 		b.WriteString("\n")
-	}
 
+		// Same check hitting several URLs (e.g. .git/config + .git/HEAD,
+		// /actuator + /actuator/env) is one issue with many locations, not many
+		// issues. Keep per-URL evidence in section five, but surface the merge
+		// here so reviewers stop re-triaging the same root cause.
+		if len(findings) > 1 {
+			type findingGroup struct {
+				check string
+				title string
+				urls  []string
+			}
+			groups := []*findingGroup{}
+			byKey := map[string]*findingGroup{}
+			for _, f := range findings {
+				key := f.CheckID + "\x00" + f.Title
+				g := byKey[key]
+				if g == nil {
+					g = &findingGroup{check: f.CheckID, title: f.Title}
+					byKey[key] = g
+					groups = append(groups, g)
+				}
+				g.urls = append(g.urls, f.URL)
+			}
+			merged := 0
+			for _, g := range groups {
+				if len(g.urls) > 1 {
+					merged += len(g.urls) - 1
+				}
+			}
+			if merged > 0 {
+				fmt.Fprintf(&b, "**同源归并**：%d 条记录按「检查项 + 标题」归并后减少 %d 条重复条目；逐条证据仍保留在第五节。\n\n", len(findings), merged)
+				b.WriteString("| 检查项 | 问题 | 影响地址数 | 地址 |\n| --- | --- | --- | --- |\n")
+				for _, g := range groups {
+					if len(g.urls) < 2 {
+						continue
+					}
+					list := g.urls
+					suffix := ""
+					if len(list) > 3 {
+						list = list[:3]
+						suffix = fmt.Sprintf(" 等 %d 处", len(g.urls))
+					}
+					fmt.Fprintf(&b, "| %s | %s | %d | %s%s |\n", g.check, escapeCell(g.title), len(g.urls), escapeCell(strings.Join(list, "；")), suffix)
+				}
+				b.WriteString("\n")
+			}
+		}
+
+	}
 	b.WriteString("## 五、漏洞详情\n\n")
 	if len(findings) == 0 {
 		b.WriteString("无。\n\n")

@@ -35,6 +35,32 @@ func TestScopeMatching(t *testing.T) {
 	}
 }
 
+func TestScopePortConstraint(t *testing.T) {
+	project := &model.Project{Authorized: true, Targets: []string{"https://49.233.245.105:443/auth/login"}}
+	scope, err := NewScope(project)
+	if err != nil {
+		t.Fatalf("new scope: %v", err)
+	}
+	if err := scope.CheckURL("https://49.233.245.105/auth/login"); err != nil {
+		t.Errorf("default 443 must be allowed: %v", err)
+	}
+	for _, raw := range []string{
+		"https://49.233.245.105:8443/",
+		"http://49.233.245.105:9000/login",
+		"http://49.233.245.105/",
+	} {
+		if err := scope.CheckURL(raw); err == nil {
+			t.Errorf("url %s must be rejected by the 443-only scope", raw)
+		}
+	}
+	if err := scope.CheckHostPort("49.233.245.105", 9000); err == nil {
+		t.Error("port scan on 9000 must be rejected")
+	}
+	if err := scope.CheckHostPort("49.233.245.105", 443); err != nil {
+		t.Errorf("port 443 must be allowed: %v", err)
+	}
+}
+
 func TestScopeBlocksMetadata(t *testing.T) {
 	project := &model.Project{Authorized: true, Targets: []string{"169.254.169.254"}}
 	scope, err := NewScope(project)

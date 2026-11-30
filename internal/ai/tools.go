@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +57,17 @@ func toolDef(name, desc string, props map[string]any, required []string) map[str
 func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Task, logf func(level, format string, args ...any)) *Registry {
 	reg := &Registry{handlers: map[string]toolHandler{}}
 	fetcher := scan.NewFetcher(scope, 8*time.Second, "quiet")
+	taskPorts, taskPortLimited := taskPortSet(task)
+	portAllowed := func(rawURL string) error {
+		if !taskPortLimited {
+			return nil
+		}
+		p := urlPort(rawURL)
+		if p == 0 || !taskPorts[p] {
+			return fmt.Errorf("端口 %d 不在本任务授权端口范围（任务仅允许 %s）", p, portsText(taskPorts))
+		}
+		return nil
+	}
 
 	getAssets := func(kind string, limit int) ([]*model.Asset, error) {
 		if limit <= 0 || limit > 100 {
@@ -145,6 +158,9 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if err := scope.CheckURL(in.URL); err != nil {
 			return "ERROR: 越界拒绝: " + err.Error(), false, ""
 		}
+		if err := portAllowed(in.URL); err != nil {
+			return "ERROR: 越界拒绝: " + err.Error(), false, ""
+		}
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		resp, err := fetcher.Do(ctx, method, in.URL, in.Headers, []byte(in.Body), 256*1024)
@@ -178,6 +194,26 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if len(ports) > 200 {
 			ports = ports[:200]
 		}
+		allowed := make([]int, 0, len(ports))
+		rejected := make([]string, 0, len(ports))
+		for _, p := range ports {
+			if taskPortLimited && !taskPorts[p] {
+				rejected = append(rejected, strconv.Itoa(p))
+				continue
+			}
+			if err := scope.CheckHostPort(in.Host, p); err != nil {
+				rejected = append(rejected, strconv.Itoa(p))
+				continue
+			}
+			allowed = append(allowed, p)
+		}
+		if len(allowed) == 0 {
+			return "ERROR: 端口不在授权范围: " + strings.Join(rejected, ","), false, ""
+		}
+		ports = allowed
+		if len(rejected) > 0 {
+			logf("warn", "端口扫描跳过未授权端口: %s", strings.Join(rejected, ","))
+		}
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancel()
 		results := scan.ScanHost(ctx, in.Host, ports, 2*time.Second, 128, nil)
@@ -194,6 +230,9 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			return "ERROR: 参数错误", false, ""
 		}
 		if err := scope.CheckURL(in.URL); err != nil {
+			return "ERROR: 越界拒绝: " + err.Error(), false, ""
+		}
+		if err := portAllowed(in.URL); err != nil {
 			return "ERROR: 越界拒绝: " + err.Error(), false, ""
 		}
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
@@ -222,6 +261,9 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			return "ERROR: 参数错误", false, ""
 		}
 		if err := scope.CheckURL(in.URL); err != nil {
+			return "ERROR: 越界拒绝: " + err.Error(), false, ""
+		}
+		if err := portAllowed(in.URL); err != nil {
 			return "ERROR: 越界拒绝: " + err.Error(), false, ""
 		}
 		ids := in.Checks
@@ -290,6 +332,9 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		}
 		if in.URL != "" {
 			if err := scope.CheckURL(in.URL); err != nil {
+				return "ERROR: 越界拒绝: " + err.Error(), false, ""
+			}
+			if err := portAllowed(in.URL); err != nil {
 				return "ERROR: 越界拒绝: " + err.Error(), false, ""
 			}
 		}
@@ -374,4 +419,56 @@ func sevName(s string) string {
 		return "低危"
 	}
 	return "信息"
+}
+
+func taskPortSet(task *model.Task) (map[int]bool, bool) {
+	if task == nil {
+		return nil, false
+	}
+	spec := strings.TrimSpace(task.Options.CustomPorts)
+	if spec == "" {
+		spec = strings.TrimSpace(task.Options.Ports)
+	}
+	low := strings.ToLower(spec)
+	if spec == "" || low == "top" || low == "all" || low == "full" {
+		return nil, false
+	}
+	ports, err := scan.ParsePorts(spec)
+	if err != nil || len(ports) == 0 {
+		return nil, false
+	}
+	set := make(map[int]bool, len(ports))
+	for _, p := range ports {
+		set[p] = true
+	}
+	return set, true
+}
+
+func portsText(set map[int]bool) string {
+	vals := make([]int, 0, len(set))
+	for p := range set {
+		vals = append(vals, p)
+	}
+	sort.Ints(vals)
+	parts := make([]string, 0, len(vals))
+	for _, p := range vals {
+		parts = append(parts, strconv.Itoa(p))
+	}
+	return strings.Join(parts, "/")
+}
+
+func urlPort(raw string) int {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0
+	}
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			return n
+		}
+	}
+	if u.Scheme == "https" {
+		return 443
+	}
+	return 80
 }
