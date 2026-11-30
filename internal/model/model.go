@@ -26,22 +26,43 @@ type User struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
+type ScopeDenial struct {
+	ID        int64     `json:"id"`
+	TaskID    string    `json:"task_id"`
+	Method    string    `json:"method"`
+	URL       string    `json:"url"`
+	Reason    string    `json:"reason"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type ScopeAudit struct {
+	Total  int           `json:"total"`
+	Recent []ScopeDenial `json:"recent"`
+}
+
 type Project struct {
-	ID                 string    `json:"id"`
-	Name               string    `json:"name"`
-	Client             string    `json:"client"`
-	Description        string    `json:"description"`
-	AuthorizationBasis string    `json:"authorization_basis"`
-	Authorized         bool      `json:"authorized"`
-	Targets            []string  `json:"targets"`
-	CreatedBy          string    `json:"created_by"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
-	TaskCount          int       `json:"task_count"`
-	AssetCount         int       `json:"asset_count"`
-	FindingCount       int       `json:"finding_count"`
-	CriticalCount      int       `json:"critical_count"`
-	HighCount          int       `json:"high_count"`
+	ID                 string   `json:"id"`
+	Name               string   `json:"name"`
+	Client             string   `json:"client"`
+	Description        string   `json:"description"`
+	AuthorizationBasis string   `json:"authorization_basis"`
+	Authorized         bool     `json:"authorized"`
+	Targets            []string `json:"targets"`
+	// Mandate is the machine-checkable authorisation contract for the project.
+	// Strength limits HTTP methods (read = GET/HEAD only, active = no DELETE,
+	// exploit = unrestricted). ExpiresAt stops scans once the engagement ends.
+	// PathScoped restricts requests to the path prefixes named by Targets.
+	MandateStrength  string     `json:"mandate_strength"`
+	MandateExpiresAt *time.Time `json:"mandate_expires_at,omitempty"`
+	PathScoped       bool       `json:"path_scoped"`
+	CreatedBy        string     `json:"created_by"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	TaskCount        int        `json:"task_count"`
+	AssetCount       int        `json:"asset_count"`
+	FindingCount     int        `json:"finding_count"`
+	CriticalCount    int        `json:"critical_count"`
+	HighCount        int        `json:"high_count"`
 }
 
 type TaskCounts struct {

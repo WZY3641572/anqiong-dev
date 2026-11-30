@@ -1,7 +1,9 @@
 package scan
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"anqiong/internal/model"
 )
@@ -102,5 +104,78 @@ func TestParsePorts(t *testing.T) {
 	top, err := ParsePorts("top")
 	if err != nil || len(top) < 100 {
 		t.Fatalf("top ports invalid: %d %v", len(top), err)
+	}
+}
+
+func TestScopeMethodStrength(t *testing.T) {
+	project := &model.Project{Authorized: true, Targets: []string{"127.0.0.1"}, MandateStrength: "read"}
+	scope, err := NewScope(project)
+	if err != nil {
+		t.Fatalf("new scope: %v", err)
+	}
+	if err := scope.CheckRequest("GET", "http://127.0.0.1/"); err != nil {
+		t.Errorf("GET must pass read strength: %v", err)
+	}
+	if err := scope.CheckRequest("POST", "http://127.0.0.1/login"); err == nil {
+		t.Error("POST must be refused at read strength")
+	}
+
+	project.MandateStrength = "active"
+	scope, err = NewScope(project)
+	if err != nil {
+		t.Fatalf("new scope: %v", err)
+	}
+	if err := scope.CheckRequest("POST", "http://127.0.0.1/login"); err != nil {
+		t.Errorf("POST must pass active strength: %v", err)
+	}
+	if err := scope.CheckRequest("DELETE", "http://127.0.0.1/user/1"); err == nil {
+		t.Error("DELETE must be refused at active strength")
+	}
+
+	project.MandateStrength = "exploit"
+	scope, err = NewScope(project)
+	if err != nil {
+		t.Fatalf("new scope: %v", err)
+	}
+	if err := scope.CheckRequest("DELETE", "http://127.0.0.1/user/1"); err != nil {
+		t.Errorf("DELETE must pass at exploit strength: %v", err)
+	}
+}
+
+func TestScopeExpiry(t *testing.T) {
+	past := time.Now().Add(-time.Minute)
+	if _, err := NewScope(&model.Project{Authorized: true, Targets: []string{"127.0.0.1"}, MandateExpiresAt: &past}); err == nil {
+		t.Fatal("expired mandate must be rejected")
+	}
+	future := time.Now().Add(time.Hour)
+	scope, err := NewScope(&model.Project{Authorized: true, Targets: []string{"127.0.0.1"}, MandateExpiresAt: &future})
+	if err != nil {
+		t.Fatalf("future mandate must be accepted: %v", err)
+	}
+	if err := scope.CheckURL("http://127.0.0.1/"); err != nil {
+		t.Errorf("valid mandate must allow request: %v", err)
+	}
+}
+
+func TestScopePathConstraint(t *testing.T) {
+	project := &model.Project{Authorized: true, PathScoped: true, Targets: []string{"https://49.233.245.105/auth/login"}}
+	scope, err := NewScope(project)
+	if err != nil {
+		t.Fatalf("new scope: %v", err)
+	}
+	if err := scope.CheckRequest("GET", "https://49.233.245.105/auth/login"); err != nil {
+		t.Errorf("declared path must be allowed: %v", err)
+	}
+	if err := scope.CheckRequest("GET", "https://49.233.245.105/auth/login/sms"); err != nil {
+		t.Errorf("sub path must be allowed: %v", err)
+	}
+	for _, raw := range []string{"https://49.233.245.105/", "https://49.233.245.105/admin/", "https://49.233.245.105/web-console/"} {
+		if err := scope.CheckRequest("GET", raw); err == nil {
+			t.Errorf("path %s must be rejected when path scope is on", raw)
+		}
+	}
+	// A scope without any explicit path cannot enable path scoping.
+	if _, err := NewScope(&model.Project{Authorized: true, PathScoped: true, Targets: []string{"example.com"}}); err == nil || !strings.Contains(err.Error(), "路径") {
+		t.Errorf("path scope without a path must fail, got %v", err)
 	}
 }

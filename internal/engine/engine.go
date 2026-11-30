@@ -183,6 +183,14 @@ func (m *Manager) run(taskID string) {
 		finish(model.TaskFailed, "", err.Error())
 		return
 	}
+	scope.Deny = func(method, raw, reason string) {
+		m.st.AddScopeDenial(task.ID, method, raw, reason)
+		logf("warn", "越界拦截: %s %s（%s）", method, raw, reason)
+	}
+	if scope.PathScoped {
+		logf("info", "路径约束已启用：仅允许 %s", strings.Join(scope.Paths, " , "))
+	}
+	logf("info", "授权强度：%s；到期时间：%s", scope.Strength, mandateExpiryText(project))
 	stage("scope", 4, "目标范围与授权校验")
 	targets := task.Options.Targets
 	if len(targets) == 0 {
@@ -190,7 +198,7 @@ func (m *Manager) run(taskID string) {
 	}
 	for _, raw := range targets {
 		if strings.Contains(raw, "://") {
-			if err := scope.CheckURL(raw); err != nil {
+			if err := scope.CheckRequest("GET", raw); err != nil {
 				logf("error", "目标越界: %v", err)
 				finish(model.TaskFailed, "", err.Error())
 				return
@@ -678,9 +686,11 @@ func (m *Manager) run(taskID string) {
 		latest = task
 	}
 	chains, gate := SnapshotChains(m.st, project.ID, taskID)
+	denials, deniedTotal, _ := m.st.ScopeDenials(taskID, 12)
+	audit := &model.ScopeAudit{Total: deniedTotal, Recent: denials}
 	report := &model.Report{ID: store.NewReportID(), ProjectID: project.ID, TaskID: taskID, Title: project.Name + " 渗透测试报告",
 		Format: "markdown"}
-	report.Content = BuildReportDocument(project, latest, report.ID, allAssets, allFindings, chains, gate)
+	report.Content = BuildReportDocument(project, latest, report.ID, allAssets, allFindings, chains, gate, audit)
 	if err := m.st.CreateReport(report); err != nil {
 		logf("warn", "报告入库失败: %v", err)
 	} else {

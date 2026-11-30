@@ -30,3 +30,23 @@ func TestBuildReport(t *testing.T) {
 		}
 	}
 }
+
+func TestReportMandateAndDenials(t *testing.T) {
+	exp := time.Now().Add(24 * time.Hour)
+	project := &model.Project{
+		Name: "授权边界", Client: "实验室", AuthorizationBasis: "MANDATE-2026",
+		Authorized: true, Targets: []string{"https://example.com:443/auth/login"},
+		MandateStrength: "read", MandateExpiresAt: &exp, PathScoped: true,
+	}
+	task := &model.Task{ID: "task-2", Name: "只读侦察", Mode: "recon", Options: model.TaskOptions{Ports: "web"}}
+	audit := &model.ScopeAudit{Total: 2, Recent: []model.ScopeDenial{
+		{Method: "POST", URL: "https://example.com/auth/login", Reason: "授权强度为 read，只允许只读请求"},
+		{Method: "GET", URL: "https://example.com/admin/", Reason: "路径 /admin/ 不在授权范围"},
+	}}
+	report := BuildReportDocument(project, task, "rep-1", nil, nil, nil, model.DeliveryGate{Deliverable: true}, audit)
+	for _, needle := range []string{"授权强度：read", "授权有效期", "路径约束：已启用", "边界拦截：本次任务共拒绝 **2** 次", "越界拦截记录", "POST"} {
+		if !strings.Contains(report, needle) {
+			t.Errorf("report missing %q", needle)
+		}
+	}
+}

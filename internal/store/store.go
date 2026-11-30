@@ -56,6 +56,15 @@ func Open(dataDir, dbPath string) (*Store, error) {
 	if err := s.ensureColumn("findings", "evidence_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return nil, fmt.Errorf("migrate findings.evidence_hash: %w", err)
 	}
+	for _, c := range []struct{ name, ddl string }{
+		{"mandate_strength", "TEXT NOT NULL DEFAULT 'active'"},
+		{"mandate_expires_at", "TEXT NOT NULL DEFAULT ''"},
+		{"path_scoped", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := s.ensureColumn("projects", c.name, c.ddl); err != nil {
+			return nil, fmt.Errorf("migrate projects.%s: %w", c.name, err)
+		}
+	}
 	_ = s.cleanupSessions()
 	return s, nil
 }
@@ -235,22 +244,38 @@ func (s *Store) CreateProject(p *model.Project) error {
 	p.ID = id.New()
 	p.CreatedAt = time.Now().UTC()
 	p.UpdatedAt = p.CreatedAt
-	return s.exec(`INSERT INTO projects(id,name,client,description,authorization_basis,authorized,targets_json,created_by,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		p.ID, p.Name, p.Client, p.Description, p.AuthorizationBasis, boolInt(p.Authorized), string(targets), p.CreatedBy,
+	return s.exec(`INSERT INTO projects(id,name,client,description,authorization_basis,authorized,targets_json,mandate_strength,mandate_expires_at,path_scoped,created_by,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Name, p.Client, p.Description, p.AuthorizationBasis, boolInt(p.Authorized), string(targets),
+		mandateStrength(p), expiresText(p), boolInt(p.PathScoped), p.CreatedBy,
 		p.CreatedAt.Format(time.RFC3339Nano), p.UpdatedAt.Format(time.RFC3339Nano))
+}
+
+func mandateStrength(p *model.Project) string {
+	if strings.TrimSpace(p.MandateStrength) == "" {
+		return "active"
+	}
+	return p.MandateStrength
+}
+
+func expiresText(p *model.Project) string {
+	if p.MandateExpiresAt == nil || p.MandateExpiresAt.IsZero() {
+		return ""
+	}
+	return p.MandateExpiresAt.UTC().Format(time.RFC3339Nano)
 }
 
 func (s *Store) UpdateProject(p *model.Project) error {
 	targets, _ := json.Marshal(p.Targets)
 	p.UpdatedAt = time.Now().UTC()
-	return s.exec(`UPDATE projects SET name=?,client=?,description=?,authorization_basis=?,authorized=?,targets_json=?,updated_at=? WHERE id=?`,
+	return s.exec(`UPDATE projects SET name=?,client=?,description=?,authorization_basis=?,authorized=?,targets_json=?,mandate_strength=?,mandate_expires_at=?,path_scoped=?,updated_at=? WHERE id=?`,
 		p.Name, p.Client, p.Description, p.AuthorizationBasis, boolInt(p.Authorized), string(targets),
+		mandateStrength(p), expiresText(p), boolInt(p.PathScoped),
 		p.UpdatedAt.Format(time.RFC3339Nano), p.ID)
 }
 
 func (s *Store) ListProjects() ([]*model.Project, error) {
-	rows, err := s.db.Query(`SELECT p.id,p.name,p.client,p.description,p.authorization_basis,p.authorized,p.targets_json,p.created_by,p.created_at,p.updated_at,
+	rows, err := s.db.Query(`SELECT p.id,p.name,p.client,p.description,p.authorization_basis,p.authorized,p.targets_json,p.mandate_strength,p.mandate_expires_at,p.path_scoped,p.created_by,p.created_at,p.updated_at,
 		(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id),
 		(SELECT COUNT(*) FROM assets a WHERE a.project_id=p.id),
 		(SELECT COUNT(*) FROM findings f WHERE f.project_id=p.id),
@@ -274,21 +299,32 @@ func (s *Store) ListProjects() ([]*model.Project, error) {
 
 func scanProject(rows *sql.Rows) (*model.Project, error) {
 	var p model.Project
-	var authorized int
-	var targets, created, updated string
-	if err := rows.Scan(&p.ID, &p.Name, &p.Client, &p.Description, &p.AuthorizationBasis, &authorized, &targets, &p.CreatedBy, &created, &updated,
+	var authorized, pathScoped int
+	var targets, created, updated, strength, expires string
+	if err := rows.Scan(&p.ID, &p.Name, &p.Client, &p.Description, &p.AuthorizationBasis, &authorized, &targets,
+		&strength, &expires, &pathScoped, &p.CreatedBy, &created, &updated,
 		&p.TaskCount, &p.AssetCount, &p.FindingCount, &p.CriticalCount, &p.HighCount); err != nil {
 		return nil, err
 	}
 	p.Authorized = authorized == 1
 	p.Targets = jsonStrings(targets)
+	p.MandateStrength = strength
+	if p.MandateStrength == "" {
+		p.MandateStrength = "active"
+	}
+	if expires != "" {
+		if t, err := time.Parse(time.RFC3339Nano, expires); err == nil {
+			p.MandateExpiresAt = &t
+		}
+	}
+	p.PathScoped = pathScoped == 1
 	p.CreatedAt = ts(created)
 	p.UpdatedAt = ts(updated)
 	return &p, nil
 }
 
 func (s *Store) GetProject(projectID string) (*model.Project, error) {
-	rows, err := s.db.Query(`SELECT p.id,p.name,p.client,p.description,p.authorization_basis,p.authorized,p.targets_json,p.created_by,p.created_at,p.updated_at,
+	rows, err := s.db.Query(`SELECT p.id,p.name,p.client,p.description,p.authorization_basis,p.authorized,p.targets_json,p.mandate_strength,p.mandate_expires_at,p.path_scoped,p.created_by,p.created_at,p.updated_at,
 		(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id),
 		(SELECT COUNT(*) FROM assets a WHERE a.project_id=p.id),
 		(SELECT COUNT(*) FROM findings f WHERE f.project_id=p.id),
@@ -318,6 +354,7 @@ func (s *Store) DeleteProject(projectID string) error {
 		"DELETE FROM findings WHERE project_id=?",
 		"DELETE FROM assets WHERE project_id=?",
 		"DELETE FROM task_logs WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)",
+		"DELETE FROM scope_denials WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)",
 		"DELETE FROM tasks WHERE project_id=?",
 		"DELETE FROM projects WHERE id=?",
 	}
@@ -1000,4 +1037,49 @@ func (s *Store) Stats(projectID string) (*model.Stats, error) {
 		st.RecentTasks = recent
 	}
 	return st, nil
+}
+
+// AddScopeDenial persists a request that was refused by the authorisation
+// contract, so the boundary is auditable after the task ends.
+func (s *Store) AddScopeDenial(taskID, method, url, reason string) {
+	if taskID == "" {
+		return
+	}
+	if len(url) > 500 {
+		url = url[:500]
+	}
+	if len(reason) > 300 {
+		reason = reason[:300]
+	}
+	_ = s.exec(`INSERT INTO scope_denials(task_id,method,url,reason,ts) VALUES(?,?,?,?,?)`,
+		taskID, method, url, reason, time.Now().UTC().Format(time.RFC3339Nano))
+}
+
+// ScopeDenials returns the most recent denials for a task plus the total count.
+func (s *Store) ScopeDenials(taskID string, limit int) ([]model.ScopeDenial, int, error) {
+	rows, err := s.db.Query(`SELECT id,task_id,method,url,reason,ts FROM scope_denials WHERE task_id=? ORDER BY id DESC LIMIT ?`, taskID, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []model.ScopeDenial{}
+	for rows.Next() {
+		var d model.ScopeDenial
+		var tsText string
+		if err := rows.Scan(&d.ID, &d.TaskID, &d.Method, &d.URL, &d.Reason, &tsText); err != nil {
+			return nil, 0, err
+		}
+		d.CreatedAt = tsOf(tsText)
+		out = append(out, d)
+	}
+	var total int
+	_ = s.queryRow(`SELECT COUNT(*) FROM scope_denials WHERE task_id=?`, taskID).Scan(&total)
+	return out, total, rows.Err()
+}
+
+func tsOf(v string) time.Time {
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return t
+	}
+	return time.Time{}
 }

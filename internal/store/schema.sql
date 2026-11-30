@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS projects (
 	authorization_basis TEXT NOT NULL DEFAULT '',
 	authorized INTEGER NOT NULL DEFAULT 0,
 	targets_json TEXT NOT NULL DEFAULT '[]',
+	mandate_strength TEXT NOT NULL DEFAULT 'active',
+	mandate_expires_at TEXT NOT NULL DEFAULT '',
+	path_scoped INTEGER NOT NULL DEFAULT 0,
 	created_by TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
@@ -163,6 +166,17 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(id DESC);
+
+CREATE TABLE IF NOT EXISTS scope_denials (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL DEFAULT '',
+	method TEXT NOT NULL DEFAULT '',
+	url TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	ts TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scope_denials_task ON scope_denials(task_id, id);
 
 CREATE TABLE IF NOT EXISTS awareness_campaigns (
 	id TEXT PRIMARY KEY,

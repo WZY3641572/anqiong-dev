@@ -88,6 +88,10 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 	if err != nil {
 		return "", err
 	}
+	scope.Deny = func(method, raw, reason string) {
+		r.st.AddScopeDenial(task.ID, method, raw, reason)
+		logf("warn", "越界拦截: %s %s（%s）", method, raw, reason)
+	}
 	assets, _ := r.st.ListAssets(project.ID, task.ID, "", 120)
 	findings, _ := r.st.ListFindings(project.ID, task.ID, "", "", "", 120)
 	situation := buildSituation(project, task, assets, findings)

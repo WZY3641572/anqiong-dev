@@ -12,7 +12,7 @@ import (
 
 var severityOrder = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
-var Version = "2.4.4"
+var Version = "2.5.0"
 
 func severityName(s string) string {
 	switch s {
@@ -30,17 +30,17 @@ func severityName(s string) string {
 }
 
 func BuildReport(project *model.Project, task *model.Task, assets []*model.Asset, findings []*model.Finding) string {
-	return BuildReportDocument(project, task, "", assets, findings, nil, model.DeliveryGate{Deliverable: true})
+	return BuildReportDocument(project, task, "", assets, findings, nil, model.DeliveryGate{Deliverable: true}, nil)
 }
 
 func BuildReportWithChains(project *model.Project, task *model.Task, assets []*model.Asset, findings []*model.Finding, chains []*model.Chain, gate model.DeliveryGate) string {
-	return BuildReportDocument(project, task, "", assets, findings, chains, gate)
+	return BuildReportDocument(project, task, "", assets, findings, chains, gate, nil)
 }
 
 // BuildReportDocument renders the deliverable report. reportID is the archived
 // report's own ID; it is used as the report number so regenerating the same
 // report never changes its identity (task IDs are not report IDs).
-func BuildReportDocument(project *model.Project, task *model.Task, reportID string, assets []*model.Asset, findings []*model.Finding, chains []*model.Chain, gate model.DeliveryGate) string {
+func BuildReportDocument(project *model.Project, task *model.Task, reportID string, assets []*model.Asset, findings []*model.Finding, chains []*model.Chain, gate model.DeliveryGate, audit *model.ScopeAudit) string {
 	sort.SliceStable(findings, func(i, j int) bool {
 		oi, oj := severityOrder[findings[i].Severity], severityOrder[findings[j].Severity]
 		if oi != oj {
@@ -65,7 +65,27 @@ func BuildReportDocument(project *model.Project, task *model.Task, reportID stri
 		fmt.Fprintf(&b, "  - `%s`\n", t)
 	}
 	fmt.Fprintf(&b, "- 扫描端口：%s\n", portDisplay(task.Options))
-	fmt.Fprintf(&b, "- 测试模式：%s\n\n", modeDisplay(task.Mode))
+	fmt.Fprintf(&b, "- 授权强度：%s（%s）\n", mandateStrengthText(project), strengthExplain(project))
+	fmt.Fprintf(&b, "- 授权有效期：%s\n", mandateExpiryText(project))
+	if project.PathScoped {
+		fmt.Fprintf(&b, "- 路径约束：已启用，仅允许目标中声明的路径前缀\n")
+	}
+	fmt.Fprintf(&b, "- 测试模式：%s\n", modeDisplay(task.Mode))
+	if audit != nil && audit.Total > 0 {
+		fmt.Fprintf(&b, "- 边界拦截：本次任务共拒绝 **%d** 次越界请求（明细见本节末与审计日志）\n", audit.Total)
+	}
+	b.WriteString("\n")
+	if audit != nil && audit.Total > 0 {
+		b.WriteString("### 越界拦截记录\n\n")
+		b.WriteString("| 时间 | 方法 | 目标 | 拒绝原因 |\n| --- | --- | --- | --- |\n")
+		for _, d := range audit.Recent {
+			fmt.Fprintf(&b, "| %s | %s | `%s` | %s |\n", d.CreatedAt.Local().Format("01-02 15:04:05"), d.Method, escapeCell(truncateText(d.URL, 90)), escapeCell(d.Reason))
+		}
+		if audit.Total > len(audit.Recent) {
+			fmt.Fprintf(&b, "\n> 另有 %d 条记录未展开，可在平台审计日志中查询。\n", audit.Total-len(audit.Recent))
+		}
+		b.WriteString("\n")
+	}
 
 	b.WriteString("## 二、执行摘要\n\n")
 	fmt.Fprintf(&b, "本次任务共发现 **%d** 个资产、**%d** 个安全问题，其中严重 %d 个、高危 %d 个、中危 %d 个、低危 %d 个、信息 %d 个。\n\n",
@@ -250,6 +270,42 @@ func fallback(v, def string) string {
 		return def
 	}
 	return v
+}
+
+func mandateStrengthText(p *model.Project) string {
+	switch strings.ToLower(strings.TrimSpace(p.MandateStrength)) {
+	case "read":
+		return "read（只读侦察）"
+	case "exploit":
+		return "exploit（允许利用/写入）"
+	default:
+		return "active（主动探测）"
+	}
+}
+
+func strengthExplain(p *model.Project) string {
+	switch strings.ToLower(strings.TrimSpace(p.MandateStrength)) {
+	case "read":
+		return "仅 GET/HEAD/OPTIONS，不做提交类请求"
+	case "exploit":
+		return "允许 POST/PUT/PATCH/DELETE，仍需逐条比对范围"
+	default:
+		return "允许 GET/POST/PUT/PATCH，禁止 DELETE/TRACE/CONNECT"
+	}
+}
+
+func mandateExpiryText(p *model.Project) string {
+	if p.MandateExpiresAt == nil || p.MandateExpiresAt.IsZero() {
+		return "未设置（按项目存续期）"
+	}
+	return p.MandateExpiresAt.Local().Format("2006-01-02 15:04")
+}
+
+func truncateText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
 
 // reportNumber derives a stable, human-readable report number from the archived

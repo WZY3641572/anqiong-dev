@@ -99,7 +99,7 @@ func (f *Fetcher) GetNoRedirect(ctx context.Context, rawURL string) (*Response, 
 
 func (f *Fetcher) do(ctx context.Context, method, rawURL string, headers map[string]string, body []byte, limit int64, follow bool) (*Response, error) {
 	if f.scope != nil {
-		if err := f.scope.CheckURL(rawURL); err != nil {
+		if err := f.scope.CheckRequest(method, rawURL); err != nil {
 			return nil, err
 		}
 	}

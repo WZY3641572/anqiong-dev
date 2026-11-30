@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"anqiong/internal/model"
 )
@@ -22,21 +25,55 @@ type rule struct {
 	kind  ruleKind
 	value string
 	ipnet *net.IPNet
-	// port is non-zero when the project target names an explicit port
-	// (e.g. https://host:8443). Such a rule constrains every URL/port scan
-	// to that port, so an authorised 443-only engagement cannot drift into
-	// 9000/8443 because the AI agent felt curious.
-	port int
+	port  int
+	// path is the non-root path prefix named by the project target, e.g.
+	// https://host/auth/login -> /auth/login.
+	path string
 }
 
 type Scope struct {
 	Authorized bool
 	Rules      []rule
 	Raw        []string
+	Strength   string
+	ExpiresAt  *time.Time
+	PathScoped bool
+	Paths      []string
+	// Deny is called for every request refused by the contract. It is
+	// optional so tests and CLI helpers can run without a store.
+	Deny   func(method, url, reason string)
+	denyMu sync.Mutex
+	denied map[string]bool
+}
+
+const (
+	StrengthRead    = "read"
+	StrengthActive  = "active"
+	StrengthExploit = "exploit"
+)
+
+func normalizeStrength(v string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", StrengthActive:
+		return StrengthActive, nil
+	case StrengthRead:
+		return StrengthRead, nil
+	case StrengthExploit:
+		return StrengthExploit, nil
+	default:
+		return "", fmt.Errorf("无效授权强度: %s（可选 read / active / exploit）", v)
+	}
 }
 
 func NewScope(project *model.Project) (*Scope, error) {
-	s := &Scope{Authorized: project.Authorized, Raw: project.Targets}
+	strength, err := normalizeStrength(project.MandateStrength)
+	if err != nil {
+		return nil, err
+	}
+	if project.MandateExpiresAt != nil && !project.MandateExpiresAt.IsZero() && time.Now().After(*project.MandateExpiresAt) {
+		return nil, fmt.Errorf("授权已于 %s 到期，禁止继续测试", project.MandateExpiresAt.Local().Format("2006-01-02 15:04"))
+	}
+	s := &Scope{Authorized: project.Authorized, Raw: project.Targets, Strength: strength, ExpiresAt: project.MandateExpiresAt}
 	for _, raw := range project.Targets {
 		raw = strings.TrimSpace(raw)
 		if raw == "" || strings.HasPrefix(raw, "#") {
@@ -47,6 +84,17 @@ func NewScope(project *model.Project) (*Scope, error) {
 			return nil, err
 		}
 		s.Rules = append(s.Rules, r)
+		if r.path != "" {
+			dup := false
+			for _, p := range s.Paths {
+				if p == r.path {
+					dup = true
+				}
+			}
+			if !dup {
+				s.Paths = append(s.Paths, r.path)
+			}
+		}
 	}
 	if len(s.Rules) == 0 {
 		return nil, fmt.Errorf("项目没有有效目标范围")
@@ -54,12 +102,19 @@ func NewScope(project *model.Project) (*Scope, error) {
 	if !s.Authorized {
 		return nil, fmt.Errorf("项目未确认书面授权，禁止启动测试")
 	}
+	if project.PathScoped {
+		if len(s.Paths) == 0 {
+			return nil, fmt.Errorf("已启用路径约束，但目标中没有可用的路径前缀（示例：https://host/auth/login）")
+		}
+		s.PathScoped = true
+	}
 	return s, nil
 }
 
 func parseRule(raw string) (rule, error) {
 	value := strings.TrimSpace(raw)
 	port := 0
+	pathValue := ""
 	if strings.Contains(value, "://") {
 		u, err := url.Parse(value)
 		if err != nil || u.Hostname() == "" {
@@ -70,15 +125,18 @@ func parseRule(raw string) (rule, error) {
 				port = n
 			}
 		}
+		if p := strings.TrimSpace(u.Path); p != "" && p != "/" {
+			pathValue = p
+		}
 		value = u.Hostname()
 	}
 	value = strings.Trim(value, "[]")
 	value = strings.TrimPrefix(value, "*.")
 	if ip := net.ParseIP(value); ip != nil {
-		return rule{kind: ruleHost, value: ip.String(), port: port}, nil
+		return rule{kind: ruleHost, value: ip.String(), port: port, path: pathValue}, nil
 	}
 	if _, ipnet, err := net.ParseCIDR(value); err == nil {
-		return rule{kind: ruleCIDR, value: ipnet.String(), ipnet: ipnet}, nil
+		return rule{kind: ruleCIDR, value: ipnet.String(), ipnet: ipnet, path: pathValue}, nil
 	}
 	if strings.Contains(value, ":") && !strings.Contains(value, "::") {
 		host, p, err := net.SplitHostPort(value)
@@ -96,7 +154,7 @@ func parseRule(raw string) (rule, error) {
 	if value == "" {
 		return rule{}, fmt.Errorf("无效目标: %s", raw)
 	}
-	return rule{kind: ruleDomain, value: value, port: port}, nil
+	return rule{kind: ruleDomain, value: value, port: port, path: pathValue}, nil
 }
 
 func blockedIP(ip net.IP) bool {
@@ -287,6 +345,9 @@ func (s *Scope) CheckHostPort(host string, port int) error {
 }
 
 func (s *Scope) CheckURL(raw string) error {
+	if s.ExpiresAt != nil && !s.ExpiresAt.IsZero() && time.Now().After(*s.ExpiresAt) {
+		return fmt.Errorf("授权已于 %s 到期，禁止继续测试", s.ExpiresAt.Local().Format("2006-01-02 15:04"))
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" {
 		return fmt.Errorf("无效 URL: %s", raw)
@@ -320,6 +381,82 @@ func (s *Scope) CheckURL(raw string) error {
 		}
 	}
 	return nil
+}
+
+// CheckRequest is the single gate every outbound HTTP request must pass:
+// host/port scope, optional path prefix scope, and the authorisation strength
+// (which HTTP methods are permitted). Refusals are reported through Deny.
+func (s *Scope) CheckRequest(method, raw string) error {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == "" {
+		m = "GET"
+	}
+	err := s.CheckURL(raw)
+	if err == nil && s.PathScoped {
+		err = s.pathAllowed(raw)
+	}
+	if err == nil {
+		err = s.methodAllowed(m)
+	}
+	if err != nil {
+		s.deny(m, raw, err.Error())
+	}
+	return err
+}
+
+func (s *Scope) methodAllowed(method string) error {
+	switch s.Strength {
+	case StrengthRead:
+		switch method {
+		case "GET", "HEAD", "OPTIONS":
+			return nil
+		}
+		return fmt.Errorf("授权强度为 read，只允许只读请求（GET/HEAD/OPTIONS），已拒绝 %s", method)
+	case StrengthActive:
+		switch method {
+		case "DELETE", "TRACE", "CONNECT":
+			return fmt.Errorf("授权强度为 active，禁止 %s（删除/隧道类请求需 exploit 强度）", method)
+		}
+		return nil
+	default: // exploit
+		if method == "TRACE" || method == "CONNECT" {
+			return fmt.Errorf("禁止 %s 请求", method)
+		}
+		return nil
+	}
+}
+
+func (s *Scope) pathAllowed(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("无效 URL: %s", raw)
+	}
+	p := path.Clean("/" + u.Path)
+	for _, pre := range s.Paths {
+		cp := path.Clean("/" + strings.TrimPrefix(pre, "/"))
+		if p == cp || strings.HasPrefix(p, strings.TrimSuffix(cp, "/")+"/") {
+			return nil
+		}
+	}
+	return fmt.Errorf("路径 %s 不在授权范围（仅允许 %s）", u.Path, strings.Join(s.Paths, " , "))
+}
+
+func (s *Scope) deny(method, raw, reason string) {
+	if s.Deny == nil {
+		return
+	}
+	key := method + " " + raw + " " + reason
+	s.denyMu.Lock()
+	if s.denied == nil {
+		s.denied = map[string]bool{}
+	}
+	if s.denied[key] || len(s.denied) >= 300 {
+		s.denyMu.Unlock()
+		return
+	}
+	s.denied[key] = true
+	s.denyMu.Unlock()
+	s.Deny(method, raw, reason)
 }
 
 func (s *Scope) RuleList() []string {

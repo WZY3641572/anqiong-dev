@@ -1,5 +1,22 @@
 # 更新日志
 
+## 2.5.0（2026-11-30）
+
+参考「指挥官只决策、工兵只执行 + 硬授权」的思路（DSH Prism），把授权从「界面上打个勾」变成**机器可执行的契约**，并留下可审计的越界记录。
+
+### 新增
+
+- **授权强度（Mandate Strength）**：项目可设 `read` / `active` / `exploit`。`read` 只允许 GET/HEAD/OPTIONS；`active`（默认，兼容旧行为）允许 POST/PUT/PATCH，禁止 DELETE/TRACE/CONNECT；`exploit` 才放开删除类请求。所有出站请求在 `Fetcher.do` 统一过闸，AI 工具无法绕过。
+- **授权有效期**：项目可设到期时间（`YYYY-MM-DD` 或 RFC3339）。过期后任务无法启动，长任务执行中也会被逐请求拒绝。
+- **路径级范围约束（可选）**：目标写成 `https://host/auth/login` 时，可开启 `path_scoped`，只允许该路径及其子路径；根路径与其它目录一律拒绝。解决「授权只给了某个入口，却被全站扫描」的问题。
+- **越界拦截审计**：每次拒绝写入 `scope_denials` 表（方法、URL、原因、时间），任务详情可查（`GET /api/tasks/{id}/denials`），报告「一、测试授权与范围」新增「越界拦截记录」表与拦截总数。
+- 报告新增授权强度、有效期、路径约束、拦截次数等字段，客户能直接看到测试是否守住了边界。
+
+### 验证
+
+- `go vet ./...`、`go test ./...` 全绿；新增 `TestScopeMethodStrength`、`TestScopeExpiry`、`TestScopePathConstraint`、`TestReportMandateAndDenials`。
+- 实测：`read + path_scoped` 项目，用根路径建任务直接失败（`路径 / 不在授权范围（仅允许 /admin/）`），`scope_denials` 记录 1 条；同项目在 `/admin/` 内建只读侦察任务正常完成（2 资产），报告正确输出「授权强度：read」「授权有效期：2026-12-31 23:59」「路径约束已启用」。
+
 ## 2.4.4（2026-11-30）
 
 ### 修复

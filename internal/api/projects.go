@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"anqiong/internal/model"
 	"anqiong/internal/scan"
@@ -15,6 +16,49 @@ type projectInput struct {
 	AuthorizationBasis string   `json:"authorization_basis"`
 	Authorized         bool     `json:"authorized"`
 	Targets            []string `json:"targets"`
+	MandateStrength    string   `json:"mandate_strength"`
+	MandateExpiresAt   string   `json:"mandate_expires_at"`
+	PathScoped         bool     `json:"path_scoped"`
+}
+
+// applyMandate validates and copies the authorisation contract fields. An
+// empty strength keeps the historic behaviour (active); an explicit expiry in
+// the past is rejected before it can reach the scanner.
+func applyMandate(in projectInput, p *model.Project) error {
+	strength := strings.ToLower(strings.TrimSpace(in.MandateStrength))
+	switch strength {
+	case "":
+		strength = "active"
+	case "read", "active", "exploit":
+	default:
+		return errText("授权强度只能是 read / active / exploit")
+	}
+	p.MandateStrength = strength
+	p.PathScoped = in.PathScoped
+	p.MandateExpiresAt = nil
+	if v := strings.TrimSpace(in.MandateExpiresAt); v != "" {
+		var t time.Time
+		var err error
+		if len(v) == 10 {
+			t, err = time.ParseInLocation("2006-01-02", v, time.Local)
+			if err == nil {
+				t = t.Add(24*time.Hour - time.Second)
+			}
+		} else {
+			t, err = time.Parse(time.RFC3339, v)
+			if err != nil {
+				t, err = time.ParseInLocation("2006-01-02 15:04", v, time.Local)
+			}
+		}
+		if err != nil {
+			return errText("授权有效期格式错误，请用 2026-12-31 或 RFC3339")
+		}
+		if !t.After(time.Now()) {
+			return errText("授权有效期必须晚于当前时间")
+		}
+		p.MandateExpiresAt = &t
+	}
+	return nil
 }
 
 func normalizeTargets(list []string) []string {
@@ -93,6 +137,16 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		AuthorizationBasis: in.AuthorizationBasis, Authorized: true,
 		Targets: in.Targets, CreatedBy: user.ID,
 	}
+	if err := applyMandate(in, project); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if project.PathScoped {
+		if _, err := scan.NewScope(project); err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if err := s.st.CreateProject(project); err != nil {
 		fail(w, http.StatusInternalServerError, err.Error())
 		return
@@ -145,6 +199,18 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	project.AuthorizationBasis = in.AuthorizationBasis
 	project.Authorized = true
 	project.Targets = in.Targets
+	if in.MandateStrength != "" || in.MandateExpiresAt != "" || in.PathScoped {
+		if err := applyMandate(in, project); err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if project.PathScoped {
+			if _, err := scan.NewScope(project); err != nil {
+				fail(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+	}
 	if err := s.st.UpdateProject(project); err != nil {
 		fail(w, http.StatusInternalServerError, err.Error())
 		return

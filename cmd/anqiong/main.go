@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	version   = "2.4.4"
+	version   = "2.5.0"
 	buildTime = "dev"
 )
 

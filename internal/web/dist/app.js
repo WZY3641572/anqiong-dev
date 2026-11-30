@@ -981,6 +981,13 @@ function openProjectModal(project) {
         '<div class="field"><label>客户 / 单位</label><input class="input" id="p-client" placeholder="客户名称" value="' + esc(project ? project.client : '') + '"></div>' +
         '<div class="field full"><label>授权目标（每行一个）</label><textarea class="textarea" id="p-targets" placeholder="192.168.56.0/24&#10;http://10.0.0.10:8080&#10;example.internal" required>' + esc(project ? project.targets.join('\n') : '') + '</textarea><div class="hint">支持 IP、CIDR、域名与 URL。任务只能使用项目范围内的目标。</div></div>' +
         '<div class="field full"><label>授权依据</label><input class="input" id="p-basis" placeholder="合同编号 / 授权书 / 比赛通知 / 内部演练审批" value="' + esc(project ? project.authorization_basis : '') + '" required></div>' +
+        '<div class="field"><label>授权强度</label><select class="select" id="p-strength">' +
+          '<option value="read" ' + (project && project.mandate_strength === 'read' ? 'selected' : '') + '>read · 只读侦察（GET/HEAD）</option>' +
+          '<option value="active" ' + (!project || project.mandate_strength !== 'read' && project.mandate_strength !== 'exploit' ? 'selected' : '') + '>active · 主动探测（禁止 DELETE）</option>' +
+          '<option value="exploit" ' + (project && project.mandate_strength === 'exploit' ? 'selected' : '') + '>exploit · 允许利用/写入</option>' +
+        '</select><div class="hint">超出强度的请求会被执行层直接拒绝并记入审计。</div></div>' +
+        '<div class="field"><label>授权有效期</label><input class="input" id="p-expiry" type="date" value="' + (project && project.mandate_expires_at ? esc(String(project.mandate_expires_at).slice(0, 10)) : '') + '"><div class="hint">留空表示不设到期；到期后任务无法启动。</div></div>' +
+        '<label class="check full"><input type="checkbox" id="p-pathscoped" ' + (project && project.path_scoped ? 'checked' : '') + '><span><span class="t">启用路径级范围约束</span><span class="d">目标含路径时（如 https://host/auth/login），只允许该路径及其子路径，避免扫到范围外的目录。</span></span></label>' +
         '<div class="field full"><label>项目说明</label><textarea class="textarea" id="p-desc" placeholder="测试背景、限制条件、禁止项..." style="min-height:70px">' + esc(project ? project.description : '') + '</textarea></div>' +
         '<label class="check full"><input type="checkbox" id="p-auth" ' + (!isEdit || project.authorized ? '' : '') + ' required><span><span class="t">我确认已获得目标系统的书面测试授权</span><span class="d">平台仅允许对授权范围内的目标执行安全测试；所有操作会记录审计日志。</span></span></label>' +
       '</div></form></div>' +
@@ -997,7 +1004,10 @@ function openProjectModal(project) {
       description: document.getElementById('p-desc').value.trim(),
       authorization_basis: document.getElementById('p-basis').value.trim(),
       authorized: true,
-      targets: targets
+      targets: targets,
+      mandate_strength: document.getElementById('p-strength').value,
+      mandate_expires_at: document.getElementById('p-expiry').value,
+      path_scoped: document.getElementById('p-pathscoped').checked
     };
     this.disabled = true;
     try {

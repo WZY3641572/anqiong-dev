@@ -88,6 +88,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/tasks/{id}/restart", s.auth(s.handleRestartTask))
 	m.HandleFunc("POST /api/tasks/{id}/analyze", s.auth(s.handleAnalyzeTask))
 	m.HandleFunc("GET /api/tasks/{id}/logs", s.auth(s.handleTaskLogs))
+	m.HandleFunc("GET /api/tasks/{id}/denials", s.auth(s.handleTaskDenials))
 	m.HandleFunc("GET /api/tasks/{id}/stream", s.auth(s.handleEvents))
 	m.HandleFunc("GET /api/tasks/{id}/report", s.auth(s.handleTaskReport))
 	m.HandleFunc("POST /api/tasks/{id}/report/regenerate", s.auth(s.handleRegenerateReport))

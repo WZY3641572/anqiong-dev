@@ -305,7 +305,7 @@ func (s *Server) handleAnalyzeTask(w http.ResponseWriter, r *http.Request) {
 		assets, _ := s.st.ListAssets(project.ID, task.ID, "", 2000)
 		findings, _ := s.st.ListFindings(project.ID, task.ID, "", "", "", 2000)
 		chains, gate := s.chainSnapshot(project.ID, task.ID)
-		content := engine.BuildReportDocument(project, latest, s.reportIDForTask(task.ID), assets, findings, chains, gate)
+		content := engine.BuildReportDocument(project, latest, s.reportIDForTask(task.ID), assets, findings, chains, gate, s.scopeAudit(task.ID))
 		updated, err := s.st.UpdateLatestReport(task.ID, content)
 		if err != nil {
 			logf("warn", "报告更新失败: %v", err)
@@ -320,6 +320,24 @@ func (s *Server) handleAnalyzeTask(w http.ResponseWriter, r *http.Request) {
 		s.hub.Publish(model.Event{Type: "task", TaskID: task.ID, ProjectID: project.ID, Data: map[string]string{"ai": "done"}})
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "started"})
+}
+
+func (s *Server) scopeAudit(taskID string) *model.ScopeAudit {
+	denials, total, err := s.st.ScopeDenials(taskID, 12)
+	if err != nil {
+		return nil
+	}
+	return &model.ScopeAudit{Total: total, Recent: denials}
+}
+
+func (s *Server) handleTaskDenials(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	denials, total, err := s.st.ScopeDenials(taskID, 200)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total": total, "items": denials})
 }
 
 func (s *Server) handleTaskReport(w http.ResponseWriter, r *http.Request) {
@@ -357,7 +375,7 @@ func (s *Server) handleRegenerateReport(w http.ResponseWriter, r *http.Request) 
 	findings, _ := s.st.ListFindings(project.ID, task.ID, "", "", "", 2000)
 	chains, gate := s.chainSnapshot(project.ID, task.ID)
 	reportID := s.reportIDForTask(task.ID)
-	content := engine.BuildReportDocument(project, task, reportID, assets, findings, chains, gate)
+	content := engine.BuildReportDocument(project, task, reportID, assets, findings, chains, gate, s.scopeAudit(task.ID))
 	updated, err := s.st.UpdateLatestReport(task.ID, content)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, err.Error())
