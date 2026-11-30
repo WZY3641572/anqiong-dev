@@ -144,6 +144,17 @@ func (s *Server) handleUpdateFinding(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if in.Status == model.FindingConfirmed && (finding.Severity == "critical" || finding.Severity == "high" || finding.Severity == "medium") {
+		if _, err := s.st.GetChainByFinding(finding.ID); err != nil {
+			if project, perr := s.st.GetProject(finding.ProjectID); perr == nil && project.Authorized {
+				user := currentUser(r)
+				c := &model.Chain{ProjectID: project.ID, TaskID: finding.TaskID, FindingID: finding.ID, Title: finding.Title, Depth: 0, Status: model.ChainOpen, CreatedBy: user.ID}
+				if err := s.st.CreateChain(c); err == nil {
+					s.audit(r, "chain.autoopen", c.ID, "确认中高危漏洞时自动开链")
+				}
+			}
+		}
+	}
 	s.audit(r, "finding.status", finding.ID, in.Status)
 	writeJSON(w, http.StatusOK, map[string]string{"status": in.Status})
 }

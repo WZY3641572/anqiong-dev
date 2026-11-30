@@ -3,8 +3,8 @@ services:
     build:
       context: .
       args:
-        VERSION: "2.1.0"
-    image: anqiong:2.1.0
+        VERSION: "2.4.1"
+    image: anqiong:2.4.1
     container_name: anqiong
     restart: unless-stopped
     ports:

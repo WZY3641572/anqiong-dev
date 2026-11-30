@@ -145,16 +145,13 @@ networks:
   core:
     name: anqiong-core
 `
-	stamp := time.Now().UnixNano()
-	dbFlag := fmt.Sprintf("flag{lab_%d_db}", stamp)
-	smbFlag := fmt.Sprintf("flag{lab_%d_smb}", stamp)
-	mysqlInit := fmt.Sprintf(`CREATE DATABASE IF NOT EXISTS intranet;
+	mysqlInit := `CREATE DATABASE IF NOT EXISTS intranet;
 USE intranet;
 CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY, username VARCHAR(64), password VARCHAR(64));
 INSERT INTO users VALUES (1,'admin','P@ssw0rd!') ON DUPLICATE KEY UPDATE password=VALUES(password);
 CREATE TABLE IF NOT EXISTS secrets (id INT PRIMARY KEY, flag VARCHAR(255));
-INSERT INTO secrets VALUES (1,'%s') ON DUPLICATE KEY UPDATE flag=VALUES(flag);
-`, dbFlag)
+INSERT INTO secrets VALUES (1,'flag{anqiong_docker_range_db_13306}') ON DUPLICATE KEY UPDATE flag=VALUES(flag);
+`
 	return []scenario{
 		{
 			LabScenario: model.LabScenario{
@@ -184,8 +181,20 @@ INSERT INTO secrets VALUES (1,'%s') ON DUPLICATE KEY UPDATE flag=VALUES(flag);
 			},
 			files: map[string]string{
 				"mysql-init.sql": mysqlInit,
-				"share/flag.txt": smbFlag + "\n",
+				"share/flag.txt": "flag{anqiong_docker_range_smb_1445}\n",
 			},
+		},
+		{
+			LabScenario: model.LabScenario{
+				ID: "dc-vmware", Name: "DC-1..DC-9 VM 靶场", Level: "vm",
+				Description: "使用本机 H:\\虚拟机\\DC靶机 下的 DC 系列 OVA/VMDK，在 VMware 仅主机网络组网。适用于真实域环境与多层内网渗透训练。属于外部靶场，启动方式见 scripts/import-dc-range.ps1。",
+				Networks:    []string{"VMnet1 (host-only)"},
+				Services: []model.LabService{
+					{Name: "DC-1..DC-9", Role: "VulnHub DC 系列虚拟机", Image: "VMware OVA/VMDK", Ports: []string{}, Targets: []string{"http://<vm-ip>"}},
+				},
+				Status: "external",
+			},
+			files: map[string]string{},
 		},
 	}
 }
@@ -227,6 +236,9 @@ func (m *Manager) Start(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if id == "dc-vmware" {
+		return "", fmt.Errorf("VM 靶场需使用 scripts/import-dc-range.ps1 在 VMware 中启动")
+	}
 	ok, _, msg := m.DockerInfo()
 	if !ok {
 		return "", fmt.Errorf("%s", msg)
@@ -251,6 +263,9 @@ func (m *Manager) Stop(id string) (string, error) {
 	sc, err := m.st.GetLabScenario(id)
 	if err != nil {
 		return "", err
+	}
+	if id == "dc-vmware" {
+		return "", fmt.Errorf("VM 靶场请使用 VMware 关闭虚拟机")
 	}
 	ok, _, msg := m.DockerInfo()
 	if !ok {

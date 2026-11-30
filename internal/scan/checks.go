@@ -79,6 +79,11 @@ func (c *CheckContext) Finding(checkID, title, severity, category, url, descript
 	if c.Asset != nil {
 		f.AssetID = c.Asset.ID
 	}
+	// Attach the raw exchange that produced this URL, so the report can show
+	// reproducible request/response evidence instead of a text summary only.
+	if c.Fetch != nil {
+		f.Request, f.Response = c.Fetch.Exchange(url)
+	}
 	return f
 }
 

@@ -1,7 +1,7 @@
 ﻿param(
     [ValidateSet('list', 'prepare', 'start', 'stop', 'status', 'discover', 'sweep')]
     [string]$Action = 'list',
-    [string]$Root = $(if ($env:DC_RANGE_ROOT) { $env:DC_RANGE_ROOT } else { Join-Path $env:USERPROFILE 'anqiong-dc-range' }),
+    [string]$Root = 'H:\虚拟机\DC靶机',
     [string]$VM = '',
     [switch]$ImportOva,
     [int]$TimeoutMs = 120

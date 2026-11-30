@@ -37,7 +37,8 @@ const ICONS = {
   database: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
-  send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>'
+  send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>',
+  route: '<circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H14a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.5"/>'
 };
 
 function icon(name, cls = '') {
@@ -284,8 +285,10 @@ const NAV = [
   { page: 'manual', label: '作战手册', icon: 'target' },
   { page: 'assets', label: '资产测绘', icon: 'server' },
   { page: 'findings', label: '漏洞中心', icon: 'shield' },
+  { page: 'chains', label: '利用链', icon: 'route' },
   { page: 'reports', label: '报告中心', icon: 'file' },
   { group: '作战资源' },
+  { page: 'awareness', label: '意识演练', icon: 'send' },
   { page: 'remote', label: '远程控制台', icon: 'terminal' },
   { page: 'labstudio', label: '赛题工坊', icon: 'flask' },
   { page: 'lab', label: '靶场编排', icon: 'flask' },
@@ -409,10 +412,13 @@ async function route() {
     else if (r.page === 'task') await pageTask(r.id);
     else if (r.page === 'supervisor') await pageSupervisor();
     else if (r.page === 'manual') await pageManual();
+    else if (r.page === 'awareness') await pageAwareness();
     else if (r.page === 'remote') await pageRemote();
     else if (r.page === 'labstudio') await pageLabStudio();
     else if (r.page === 'assets') await pageAssets();
     else if (r.page === 'findings') await pageFindings();
+    else if (r.page === 'chains') await pageChains();
+    else if (r.page === 'chain') await pageChain(r.id);
     else if (r.page === 'reports') await pageReports();
     else if (r.page === 'lab') await pageLab();
     else if (r.page === 'settings') await pageSettings(r.id || 'providers');
@@ -575,11 +581,44 @@ async function openFinding(id) {
       (f.evidence ? '<div class="detail-section"><h4>证据</h4><div class="evidence">' + esc(f.evidence) + '</div></div>' : '') +
       (f.remediation ? '<div class="detail-section"><h4>修复建议</h4><p>' + esc(f.remediation) + '</p></div>' : '') +
       (f.next_step ? '<div class="detail-section"><h4>下一步验证</h4><p>' + esc(f.next_step) + '</p></div>' : '') +
+      '<div class="detail-section"><h4>证据完整性</h4>' +
+        '<div class="info-note"><div class="tiny muted mb-8">SHA-256 证据哈希在发现写入时生成，用于核对证据是否被修改。</div>' +
+        '<div class="mono small" id="evidence-hash" style="word-break:break-all">' + esc(f.evidence_hash || '未记录') + '</div>' +
+        '<div class="actions mt-12"><button class="btn btn-sm" id="verify-evidence">' + icon('shield') + ' 校验证据</button><span class="small muted" id="verify-result"></span></div></div>' +
+      '</div>' +
+      '<div class="detail-section"><h4>利用链</h4><div class="info-note">漏洞确认只是链的起点。建立利用链后继续记录每次尝试与证据，链未收口前项目不可交付。</div>' +
+        '<div class="actions mt-12"><button class="btn btn-sm btn-primary" id="chain-open">' + icon('route') + ' 建立利用链</button><span class="small muted" id="chain-status"></span></div></div>' +
       '<div class="detail-section"><h4>标记状态</h4><div class="actions">' +
         ['open', 'confirmed', 'fixed', 'ignored'].map(function (s) { return '<button class="btn btn-sm ' + (f.status === s ? 'btn-primary' : '') + '" data-fstatus="' + s + '">' + statusLabel(s) + '</button>'; }).join('') +
       '</div></div>' +
     '</div></aside>';
   document.getElementById('drawer-close').addEventListener('click', closeDrawer);
+  document.getElementById('verify-evidence').addEventListener('click', async function () {
+    const out = document.getElementById('verify-result');
+    try {
+      const v = await api('/findings/' + f.id + '/verify');
+      out.textContent = v.valid ? '校验通过' : '校验不一致：证据可能已被修改';
+      out.style.color = v.valid ? '#34d399' : '#fb7185';
+      const hashEl = document.getElementById('evidence-hash');
+      if (hashEl) hashEl.textContent = v.computed || f.evidence_hash || '未记录';
+    } catch (e) { out.textContent = e.message; out.style.color = '#fb7185'; }
+  });
+  const chainBtn = document.getElementById('chain-open');
+  if (chainBtn) {
+    api('/chains?limit=1000&project_id=' + encodeURIComponent(f.project_id)).then(function (list) {
+      const existing = (list || []).find(function (c) { return c.finding_id === f.id; });
+      if (existing) {
+        chainBtn.textContent = '打开利用链';
+        chainBtn.addEventListener('click', function () { closeDrawer(); go('#/chain/' + existing.id); });
+        const st = document.getElementById('chain-status');
+        if (st) st.textContent = (existing.status === 'open' ? '进行中 · ' : existing.status === 'closed' ? '已收口 · ' : '已放弃 · ') + existing.depth_label;
+      } else {
+        chainBtn.addEventListener('click', function () { openChainModal(f); });
+      }
+    }).catch(function () {
+      chainBtn.addEventListener('click', function () { openChainModal(f); });
+    });
+  }
   drawerRoot.querySelector('.drawer-mask').addEventListener('click', closeDrawer);
   drawerRoot.querySelectorAll('[data-fstatus]').forEach(function (btn) {
     btn.addEventListener('click', async function () {
@@ -848,12 +887,21 @@ function animateCounters(root) {
   });
 }
 
+function graphCoverageHTML(cov) {
+  if (!cov) return '';
+  const rate = cov.assets ? Math.round((cov.covered || 0) * 100 / cov.assets) : 0;
+  return '<div class="toolbar" style="margin-bottom:10px"><span class="badge badge-ghost">资产 ' + (cov.assets || 0) + '</span>' +
+    '<span class="badge badge-cyan">有发现 ' + (cov.covered || 0) + '</span>' +
+    '<span class="badge">未发现 ' + (cov.uncovered || 0) + '</span>' +
+    '<span class="small muted">发现覆盖率 ' + rate + '% · 覆盖率表示资产是否已产生可复核发现，不等同于完整测试覆盖。</span></div>';
+}
+
 function renderGraph(containerId, graph) {
   const el = document.getElementById(containerId);
   if (!el) return;
   const nodes = (graph.nodes || []).slice(0, 90);
   const edges = (graph.edges || []).slice(0, 400);
-  if (!nodes.length) { el.innerHTML = emptyBlock('暂无图谱数据', '执行一次扫描后生成资产与漏洞关联图', 'layers'); return; }
+  if (!nodes.length) { el.innerHTML = graphCoverageHTML(graph.coverage) + emptyBlock('暂无图谱数据', '执行一次扫描后生成资产与漏洞关联图', 'layers'); return; }
   const W = 1000, H = 620, cx = 500, cy = 305;
   const groups = { project: [], host: [], port: [], url: [], path: [], finding: [] };
   nodes.forEach(function (n) { (groups[n.type] || (groups[n.type] = [])).push(n); });
@@ -896,17 +944,19 @@ function renderGraph(containerId, graph) {
     else if (n.type === 'path') { r = 3; fill = '#475569'; stroke = 'rgba(148,163,184,0.35)'; }
     else if (n.type === 'endpoint') { r = 4; fill = '#38bdf8'; stroke = '#7dd3fc'; }
     else if (n.type === 'finding') { r = 6; fill = sevColor(n.severity); stroke = '#fff'; }
+    const uncovered = n.status === 'uncovered';
+    if (uncovered) { fill = '#1e293b'; stroke = '#475569'; }
     const shortLabel = label.length > 26 ? label.slice(0, 25) + '…' : label;
     const anchor = p.x < cx ? 'end' : 'start';
     const dx = p.x < cx ? -10 : 10;
     const showLabel = n.type === 'project' || n.type === 'host' || n.type === 'url' || n.type === 'finding' || n.type === 'endpoint';
-    svg += '<g class="gnode" data-node="' + esc(n.id) + '" data-type="' + esc(n.type) + '" style="cursor:pointer">';
+    svg += '<g class="gnode" data-node="' + esc(n.id) + '" data-type="' + esc(n.type) + '" data-status="' + esc(n.status || '') + '" style="cursor:pointer;opacity:' + (uncovered ? '0.58' : '1') + '">';
     svg += '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + r + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.2"' + (n.type === 'project' || n.type === 'finding' ? ' filter="url(#glow)"' : '') + '/>';
-    if (showLabel) svg += '<text x="' + (p.x + dx).toFixed(1) + '" y="' + (p.y + 3).toFixed(1) + '" text-anchor="' + anchor + '" font-size="' + (n.type === 'project' ? 12 : 9) + '" fill="' + (n.type === 'finding' ? sevColor(n.severity) : '#9fb3c8') + '">' + esc(shortLabel) + '</text>';
-    svg += '<title>' + esc(label) + '</title></g>';
+    if (showLabel) svg += '<text x="' + (p.x + dx).toFixed(1) + '" y="' + (p.y + 3).toFixed(1) + '" text-anchor="' + anchor + '" font-size="' + (n.type === 'project' ? 12 : 9) + '" fill="' + (n.type === 'finding' ? sevColor(n.severity) : (uncovered ? '#64748b' : '#9fb3c8')) + '">' + esc(shortLabel) + '</text>';
+    svg += '<title>' + esc(label + (uncovered ? ' · 未产生发现' : '')) + '</title></g>';
   });
   svg += '</svg>';
-  el.innerHTML = svg;
+  el.innerHTML = graphCoverageHTML(graph.coverage) + svg;
   el.querySelectorAll('.gnode').forEach(function (g) {
     g.addEventListener('click', function () {
       const id = g.getAttribute('data-node');

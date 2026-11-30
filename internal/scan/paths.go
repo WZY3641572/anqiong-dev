@@ -2,9 +2,13 @@ package scan
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 )
 
 type PathHit struct {
@@ -45,6 +49,13 @@ func DiscoverPaths(ctx context.Context, f *Fetcher, baseURL string, concurrency 
 	if concurrency <= 0 || concurrency > 16 {
 		concurrency = 8
 	}
+	baselineHash := ""
+	baselineStatus := 0
+	probe := JoinPath(baseURL, fmt.Sprintf("anqiong-soft404-%d", time.Now().UnixNano()))
+	if resp, err := f.Get(ctx, probe); err == nil {
+		baselineHash = bodyDigest(resp.Body)
+		baselineStatus = resp.Status
+	}
 	jobs := make(chan string)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -73,7 +84,7 @@ func DiscoverPaths(ctx context.Context, f *Fetcher, baseURL string, concurrency 
 					ContentType: resp.Headers.Get("Content-Type"),
 					Redirect:    resp.Headers.Get("Location"),
 				}
-				if isSoftNotFound(resp, path) {
+				if isSoftNotFound(resp, path, baselineHash, baselineStatus) {
 					continue
 				}
 				mu.Lock()
@@ -99,7 +110,15 @@ func DiscoverPaths(ctx context.Context, f *Fetcher, baseURL string, concurrency 
 	return out
 }
 
-func isSoftNotFound(resp *Response, path string) bool {
+func bodyDigest(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+func isSoftNotFound(resp *Response, path, baselineHash string, baselineStatus int) bool {
+	if baselineHash != "" && resp.Status == baselineStatus && bodyDigest(resp.Body) == baselineHash {
+		return true
+	}
 	body := strings.ToLower(string(resp.Body))
 	ct := strings.ToLower(resp.Headers.Get("Content-Type"))
 	if resp.Status == 200 && strings.Contains(ct, "text/html") {

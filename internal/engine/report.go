@@ -7,11 +7,12 @@ import (
 	"time"
 
 	"anqiong/internal/model"
+	"anqiong/internal/store"
 )
 
 var severityOrder = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
-var Version = "2.3.0"
+var Version = "2.4.1"
 
 func severityName(s string) string {
 	switch s {
@@ -29,6 +30,17 @@ func severityName(s string) string {
 }
 
 func BuildReport(project *model.Project, task *model.Task, assets []*model.Asset, findings []*model.Finding) string {
+	return BuildReportDocument(project, task, "", assets, findings, nil, model.DeliveryGate{Deliverable: true})
+}
+
+func BuildReportWithChains(project *model.Project, task *model.Task, assets []*model.Asset, findings []*model.Finding, chains []*model.Chain, gate model.DeliveryGate) string {
+	return BuildReportDocument(project, task, "", assets, findings, chains, gate)
+}
+
+// BuildReportDocument renders the deliverable report. reportID is the archived
+// report's own ID; it is used as the report number so regenerating the same
+// report never changes its identity (task IDs are not report IDs).
+func BuildReportDocument(project *model.Project, task *model.Task, reportID string, assets []*model.Asset, findings []*model.Finding, chains []*model.Chain, gate model.DeliveryGate) string {
 	sort.SliceStable(findings, func(i, j int) bool {
 		oi, oj := severityOrder[findings[i].Severity], severityOrder[findings[j].Severity]
 		if oi != oj {
@@ -42,8 +54,8 @@ func BuildReport(project *model.Project, task *model.Task, assets []*model.Asset
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s — 渗透测试报告\n\n", project.Name)
-	fmt.Fprintf(&b, "> 报告编号：%s  \n> 生成时间：%s  \n> 任务：%s（%s）  \n> 平台：黯穹 ANQIONG %s\n\n",
-		task.ID, time.Now().Format("2006-01-02 15:04:05"), task.Name, task.ID, Version)
+	fmt.Fprintf(&b, "> 报告编号：%s  \n> 任务编号：%s  \n> 生成时间：%s  \n> 任务：%s（%s）  \n> 平台：黯穹 ANQIONG %s\n\n",
+		reportNumber(reportID, task.ID), task.ID, time.Now().Format("2006-01-02 15:04:05 -07:00"), task.Name, task.ID, Version)
 	b.WriteString("## 一、测试授权与范围\n\n")
 	fmt.Fprintf(&b, "- 客户/单位：%s\n", fallback(project.Client, "未填写"))
 	fmt.Fprintf(&b, "- 授权依据：%s\n", fallback(project.AuthorizationBasis, "未填写"))
@@ -126,6 +138,12 @@ func BuildReport(project *model.Project, task *model.Task, assets []*model.Asset
 		if f.Evidence != "" {
 			fmt.Fprintf(&b, "**证据**\n\n```text\n%s\n```\n\n", sanitizeFence(f.Evidence))
 		}
+		if f.Request != "" {
+			fmt.Fprintf(&b, "**原始请求**\n\n```http\n%s\n```\n\n", sanitizeFence(f.Request))
+		}
+		if f.Response != "" {
+			fmt.Fprintf(&b, "**原始响应**\n\n```http\n%s\n```\n\n", sanitizeFence(f.Response))
+		}
 		if f.Remediation != "" {
 			fmt.Fprintf(&b, "**修复建议**\n\n%s\n\n", f.Remediation)
 		}
@@ -135,16 +153,49 @@ func BuildReport(project *model.Project, task *model.Task, assets []*model.Asset
 		b.WriteString("---\n\n")
 	}
 
-	b.WriteString("## 六、攻击链研判\n\n")
+	b.WriteString("## 六、利用链与交付闸门\n\n")
+	if len(chains) > 0 {
+		b.WriteString("| 利用链 | 深度 | 状态 | 尝试 | 打穿 | 被拦 | 收口说明 |\n| --- | --- | --- | --- | --- | --- | --- |\n")
+		for _, c := range chains {
+			reason := c.CloseReason
+			if reason == "" {
+				reason = "—"
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s | %d | %d | %d | %s |\n",
+				escapeCell(c.Title), escapeCell(c.DepthLabel), chainStatusText(c.Status),
+				c.AttemptCount, c.ExploitedCount, c.BlockedCount, escapeCell(reason))
+		}
+		if gate.Open > 0 {
+			fmt.Fprintf(&b, "\n> **交付闸门未通过**：仍有 %d 条利用链未收口。漏洞确认不等于交付完成。\n\n", gate.Open)
+		} else {
+			b.WriteString("\n> 交付闸门通过：所有利用链已收口或明确放弃。\n\n")
+		}
+	} else {
+		b.WriteString("本次任务未建立利用链。建议对中高危漏洞建立利用链，记录从确认到实际影响的完整证据。\n\n")
+	}
+
+	b.WriteString("## 七、攻击链研判\n\n")
 	b.WriteString(attackChain(findings))
 	b.WriteString("\n\n")
 
-	b.WriteString("## 七、说明\n\n")
+	b.WriteString("## 八、说明\n\n")
 	b.WriteString("1. 本报告由黯穹平台自动化引擎生成，所有结论均需安全工程师人工复核。\n")
-	b.WriteString("2. 报告中不包含任何未授权目标的测试数据；敏感值已做脱敏处理。\n")
-	b.WriteString("3. 建议在修复后使用平台的复测功能验证整改效果。\n\n")
+	b.WriteString("2. 报告中不包含任何未授权目标的测试数据；`Authorization`、`Cookie`、`Set-Cookie` 与口令类字段已做脱敏处理，原始报文按 1–2 KB 截断。\n")
+	b.WriteString("3. 证据哈希算法：`SHA-256(check_id \\x00 title \\x00 url \\x00 evidence \\x00 request \\x00 response)`；任一字段被篡改哈希即失效，可在平台「证据校验」处复核。\n")
+	b.WriteString("4. 建议在修复后使用平台的复测功能验证整改效果。\n\n")
 	fmt.Fprintf(&b, "---\n\n*黯穹 ANQIONG · 全链自动化渗透作战平台 · %s*\n", time.Now().Format("2006-01-02 15:04:05"))
 	return b.String()
+}
+
+func chainStatusText(s string) string {
+	switch s {
+	case model.ChainClosed:
+		return "已收口"
+	case model.ChainDropped:
+		return "已放弃"
+	default:
+		return "进行中"
+	}
 }
 
 func fallback(v, def string) string {
@@ -152,6 +203,64 @@ func fallback(v, def string) string {
 		return def
 	}
 	return v
+}
+
+// reportNumber derives a stable, human-readable report number from the archived
+// report ID. Falls back to the task ID only for legacy reports that predate it.
+func reportNumber(reportID, taskID string) string {
+	id := reportID
+	if strings.TrimSpace(id) == "" {
+		id = taskID
+	}
+	id = strings.ToUpper(strings.ReplaceAll(id, "-", ""))
+	if len(id) > 12 {
+		id = id[:12]
+	}
+	if id == "" {
+		return "ANQ-UNASSIGNED"
+	}
+	return "ANQ-" + id
+}
+
+// SnapshotChains loads the chain ledger and summarises the delivery gate, so
+// the report archived at task completion reflects chains exactly like the
+// on-demand regenerate endpoint does.
+func SnapshotChains(st *store.Store, projectID, taskID string) ([]*model.Chain, model.DeliveryGate) {
+	gate := model.DeliveryGate{ProjectID: projectID, Deliverable: true, Reasons: []string{}, Blocking: []model.GateItem{}}
+	if st == nil {
+		return nil, gate
+	}
+	chains, err := st.ListChains(projectID, taskID, "", 1000)
+	if err != nil {
+		return nil, gate
+	}
+	for _, c := range chains {
+		attempts, blocked, exploited, last, _ := st.ChainStats(c.ID)
+		c.AttemptCount, c.BlockedCount, c.ExploitedCount, c.LastVerdict = attempts, blocked, exploited, last
+		c.IdleStreak, _ = st.IdleStreak(c.ID)
+		c.StopLoss = c.IdleStreak >= 3
+		c.HardStop = c.IdleStreak >= 6
+		if c.StopLoss {
+			gate.Reasons = append(gate.Reasons, fmt.Sprintf("利用链「%s」已连续 %d 次无打穿，进入止损轮", c.Title, c.IdleStreak))
+		}
+		gate.Chains++
+		gate.Exploited += exploited
+		gate.Blocked += blocked
+		switch c.Status {
+		case model.ChainClosed:
+			gate.Closed++
+		case model.ChainDropped:
+			gate.Dropped++
+		default:
+			gate.Open++
+			gate.Deliverable = false
+			gate.Blocking = append(gate.Blocking, model.GateItem{ChainID: c.ID, Title: c.Title, Depth: c.Depth, Status: c.Status, Attempts: attempts})
+		}
+	}
+	if gate.Open > 0 {
+		gate.Reasons = append(gate.Reasons, fmt.Sprintf("%d 条利用链仍未收口", gate.Open))
+	}
+	return chains, gate
 }
 
 func portDisplay(opts model.TaskOptions) string {
@@ -213,27 +322,32 @@ func attackChain(findings []*model.Finding) string {
 	}
 	var steps []string
 	if has["信息泄露"] || has["git_exposure"] || has["env_exposure"] || has["backup_files"] {
-		steps = append(steps, "1. **情报收集**：还原泄露的源码/配置/备份，提取数据库连接串、云密钥、硬编码口令与内网资产。")
+		steps = append(steps, "**情报收集**：还原泄露的源码/配置/备份，提取数据库连接串、云密钥、硬编码口令与内网资产。")
 	}
 	if has["weak_basic"] || has["weak_form_login"] || has["弱口令"] {
-		steps = append(steps, "2. **初始访问**：使用弱口令登录后台或管理入口，寻找文件上传、模板编辑、数据导出等可执行能力。")
+		steps = append(steps, "**初始访问**：使用弱口令登录后台或管理入口，寻找文件上传、模板编辑、数据导出等可执行能力。")
 	}
 	if has["actuator"] || has["未授权访问"] {
-		steps = append(steps, "3. **凭据提取**：从 Actuator env/heapdump、未授权 API 与配置中提取凭据，评估同口令复用。")
+		steps = append(steps, "**凭据提取**：从 Actuator env/heapdump、未授权 API 与配置中提取凭据，评估同口令复用。")
 	}
 	if has["shiro"] || has["thinkphp"] || has["组件识别"] {
-		steps = append(steps, "4. **组件利用**：确认中间件/框架版本，在授权范围内验证对应历史漏洞（Shiro、ThinkPHP 等）。")
+		steps = append(steps, "**组件利用**：确认中间件/框架版本，在授权范围内验证对应历史漏洞（Shiro、ThinkPHP 等）。")
 	}
 	if has["admin_panel"] || has["攻击面"] {
-		steps = append(steps, "5. **后台利用**：枚举管理后台功能，重点检查上传、备份恢复、SQL 执行与命令执行类功能。")
+		steps = append(steps, "**后台利用**：枚举管理后台功能，重点检查上传、备份恢复、SQL 执行与命令执行类功能。")
 	}
 	if has["注入漏洞"] || has["文件读取"] || has["reflected_xss"] || has["sqli_error"] || has["path_traversal"] {
-		steps = append(steps, "6. **参数级验证**：对反射 XSS、报错型 SQL 注入、路径穿越进行人工复核，确认可利用性与影响范围。")
+		steps = append(steps, "**参数级验证**：对反射 XSS、报错型 SQL 注入、路径穿越进行人工复核，确认可利用性与影响范围。")
 	}
 	if len(steps) == 0 {
 		return "当前未形成明确攻击链。建议继续扩大端口与路径覆盖，或结合人工测试验证业务逻辑漏洞。"
 	}
-	steps = append(steps, fmt.Sprintf("%d. **横向与提权**：使用已获取凭据尝试 SSH/SMB/RDP/数据库横向，结合本地提权漏洞获取更高权限。", len(steps)+1))
-	steps = append(steps, fmt.Sprintf("%d. **证据留存与复测**：对每个关键步骤保存请求响应证据，修复后执行复测关闭问题。", len(steps)+1))
-	return strings.Join(steps, "\n")
+	steps = append(steps, "**横向与提权**：使用已获取凭据尝试 SSH/SMB/RDP/数据库横向，结合本地提权漏洞获取更高权限。")
+	steps = append(steps, "**证据留存与复测**：对每个关键步骤保存请求响应证据，修复后执行复测关闭问题。")
+
+	var b strings.Builder
+	for i, s := range steps {
+		fmt.Fprintf(&b, "%d. %s\n", i+1, s)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

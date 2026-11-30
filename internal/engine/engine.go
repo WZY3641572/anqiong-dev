@@ -390,10 +390,13 @@ func (m *Manager) run(taskID string) {
 			if explicitScheme != "" {
 				schemes = []string{explicitScheme}
 			} else if port == 443 || port == 8443 || port == 9443 {
-				schemes = []string{"https", "http"}
+				schemes = []string{"https"}
 			}
 			for _, scheme := range schemes {
 				raw := fmt.Sprintf("%s://%s", scheme, netJoin(host, port))
+				if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+					raw = fmt.Sprintf("%s://%s", scheme, host)
+				}
 				if !queued[raw] {
 					queued[raw] = true
 					probeQueue = append(probeQueue, [2]string{raw, scheme})
@@ -403,7 +406,15 @@ func (m *Manager) run(taskID string) {
 		for _, raw := range explicitURLs {
 			u, _ := url.Parse(raw)
 			if u != nil {
-				rawBase := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+				host := u.Hostname()
+				port := 0
+				if p := u.Port(); p != "" {
+					fmt.Sscanf(p, "%d", &port)
+				}
+				rawBase := fmt.Sprintf("%s://%s", u.Scheme, netJoin(host, port))
+				if (u.Scheme == "https" && port == 443) || (u.Scheme == "http" && port == 80) {
+					rawBase = fmt.Sprintf("%s://%s", u.Scheme, host)
+				}
 				if !queued[rawBase] {
 					queued[rawBase] = true
 					probeQueue = append(probeQueue, [2]string{rawBase, u.Scheme})
@@ -664,9 +675,10 @@ func (m *Manager) run(taskID string) {
 	if latest == nil {
 		latest = task
 	}
-	content := BuildReport(project, latest, allAssets, allFindings)
-	report := &model.Report{ProjectID: project.ID, TaskID: taskID, Title: project.Name + " 渗透测试报告",
-		Format: "markdown", Content: content}
+	chains, gate := SnapshotChains(m.st, project.ID, taskID)
+	report := &model.Report{ID: store.NewReportID(), ProjectID: project.ID, TaskID: taskID, Title: project.Name + " 渗透测试报告",
+		Format: "markdown"}
+	report.Content = BuildReportDocument(project, latest, report.ID, allAssets, allFindings, chains, gate)
 	if err := m.st.CreateReport(report); err != nil {
 		logf("warn", "报告入库失败: %v", err)
 	} else {

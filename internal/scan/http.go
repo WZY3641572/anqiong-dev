@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,16 @@ type Fetcher struct {
 	mu        sync.Mutex
 	last      time.Time
 	requested int
+
+	// exchanges keeps the last raw request/response seen for each URL so
+	// findings can carry reproducible evidence into the report.
+	exMu      sync.Mutex
+	exchanges map[string]rawExchange
+}
+
+type rawExchange struct {
+	request  string
+	response string
 }
 
 func NewFetcher(scope *Scope, timeout time.Duration, intensity string) *Fetcher {
@@ -48,7 +59,7 @@ func NewFetcher(scope *Scope, timeout time.Duration, intensity string) *Fetcher 
 		ResponseHeaderTimeout: timeout,
 		DisableKeepAlives:     false,
 	}
-	f := &Fetcher{scope: scope, timeout: timeout, pace: pace}
+	f := &Fetcher{scope: scope, timeout: timeout, pace: pace, exchanges: map[string]rawExchange{}}
 	jar, _ := cookiejar.New(nil)
 	f.client = &http.Client{
 		Timeout:   timeout + 5*time.Second,
@@ -110,6 +121,7 @@ func (f *Fetcher) do(ctx context.Context, method, rawURL string, headers map[str
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	reqDump := dumpRequest(req, body)
 	start := time.Now()
 	client := f.client
 	if !follow {
@@ -121,10 +133,12 @@ func (f *Fetcher) do(ctx context.Context, method, rawURL string, headers map[str
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		f.recordExchange(reqDump, "", rawURL)
 		return nil, err
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	f.recordExchange(reqDump, dumpResponse(resp, data), rawURL, resp.Request.URL.String())
 	return &Response{
 		URL:      resp.Request.URL.String(),
 		Status:   resp.StatusCode,
@@ -133,6 +147,90 @@ func (f *Fetcher) do(ctx context.Context, method, rawURL string, headers map[str
 		Duration: time.Since(start),
 		TLS:      resp.TLS,
 	}, nil
+}
+
+// Exchange returns the raw request/response captured for rawURL, if any.
+// It is a best-effort match: exact URL first, then ignoring a trailing slash.
+func (f *Fetcher) Exchange(rawURL string) (string, string) {
+	if f == nil {
+		return "", ""
+	}
+	f.exMu.Lock()
+	defer f.exMu.Unlock()
+	for _, key := range []string{rawURL, strings.TrimRight(rawURL, "/")} {
+		if ex, ok := f.exchanges[key]; ok {
+			return ex.request, ex.response
+		}
+	}
+	return "", ""
+}
+
+func (f *Fetcher) recordExchange(reqDump, respDump string, urls ...string) {
+	if f == nil {
+		return
+	}
+	f.exMu.Lock()
+	defer f.exMu.Unlock()
+	if f.exchanges == nil {
+		f.exchanges = map[string]rawExchange{}
+	}
+	if len(f.exchanges) >= 256 {
+		for k := range f.exchanges {
+			delete(f.exchanges, k)
+			break
+		}
+	}
+	ex := rawExchange{request: reqDump, response: respDump}
+	for _, u := range urls {
+		if u == "" {
+			continue
+		}
+		f.exchanges[u] = ex
+		f.exchanges[strings.TrimRight(u, "/")] = ex
+	}
+}
+
+func dumpRequest(req *http.Request, body []byte) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s HTTP/1.1\n", req.Method, req.URL.RequestURI())
+	fmt.Fprintf(&b, "Host: %s\n", req.URL.Host)
+	keys := make([]string, 0, len(req.Header))
+	for k := range req.Header {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Cookie") {
+			fmt.Fprintf(&b, "%s: <redacted>\n", k)
+			continue
+		}
+		fmt.Fprintf(&b, "%s: %s\n", k, strings.Join(req.Header[k], ", "))
+	}
+	if len(body) > 0 {
+		fmt.Fprintf(&b, "\n%s", truncate(redactSecret(string(body)), 600))
+	}
+	return truncate(b.String(), 1200)
+}
+
+func dumpResponse(resp *http.Response, body []byte) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "HTTP/1.1 %d %s\n", resp.StatusCode, http.StatusText(resp.StatusCode))
+	keys := make([]string, 0, len(resp.Header))
+	for k := range resp.Header {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if strings.EqualFold(k, "Set-Cookie") {
+			fmt.Fprintf(&b, "%s: <redacted>\n", k)
+			continue
+		}
+		fmt.Fprintf(&b, "%s: %s\n", k, strings.Join(resp.Header[k], ", "))
+	}
+	if len(body) > 0 {
+		fmt.Fprintf(&b, "\n%s", truncate(redactSecret(string(body)), 1500))
+	}
+	return truncate(b.String(), 2200)
 }
 
 func (f *Fetcher) Get(ctx context.Context, rawURL string) (*Response, error) {

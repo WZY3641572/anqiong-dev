@@ -312,6 +312,8 @@ func (s *Store) DeleteProject(projectID string) error {
 	}
 	defer tx.Rollback()
 	queries := []string{
+		"DELETE FROM chain_attempts WHERE chain_id IN (SELECT id FROM chains WHERE project_id=?)",
+		"DELETE FROM chains WHERE project_id=?",
 		"DELETE FROM reports WHERE project_id=?",
 		"DELETE FROM findings WHERE project_id=?",
 		"DELETE FROM assets WHERE project_id=?",
@@ -440,6 +442,8 @@ func (s *Store) DeleteTask(taskID string) error {
 	}
 	defer tx.Rollback()
 	for _, q := range []string{
+		"DELETE FROM chain_attempts WHERE chain_id IN (SELECT id FROM chains WHERE task_id=?)",
+		"DELETE FROM chains WHERE task_id=?",
 		"DELETE FROM task_logs WHERE task_id=?",
 		"DELETE FROM findings WHERE task_id=?",
 		"DELETE FROM reports WHERE task_id=?",
@@ -725,8 +729,14 @@ func (s *Store) Counts(projectID, taskID string) (model.TaskCounts, error) {
 	return c, nil
 }
 
+// NewReportID returns a fresh report ID. Callers may pre-assign it so the
+// rendered document can carry the same number as the archived report.
+func NewReportID() string { return id.New() }
+
 func (s *Store) CreateReport(r *model.Report) error {
-	r.ID = id.New()
+	if r.ID == "" {
+		r.ID = id.New()
+	}
 	r.CreatedAt = time.Now().UTC()
 	return s.exec("INSERT INTO reports(id,project_id,task_id,title,format,content,created_at) VALUES(?,?,?,?,?,?,?)",
 		r.ID, r.ProjectID, r.TaskID, r.Title, r.Format, r.Content, r.CreatedAt.Format(time.RFC3339Nano))

@@ -109,6 +109,14 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /a/{token}", s.handleAwarenessLanding)
 	m.HandleFunc("POST /a/{token}/report", s.handleAwarenessReported)
 
+	m.HandleFunc("GET /api/chains", s.auth(s.handleListChains))
+	m.HandleFunc("POST /api/chains", s.auth(s.handleCreateChain))
+	m.HandleFunc("GET /api/chains/{id}", s.auth(s.handleGetChain))
+	m.HandleFunc("POST /api/chains/{id}/attempts", s.auth(s.handleAddChainAttempt))
+	m.HandleFunc("POST /api/chains/{id}/close", s.auth(s.handleCloseChain))
+	m.HandleFunc("POST /api/chains/{id}/reopen", s.auth(s.handleReopenChain))
+	m.HandleFunc("GET /api/projects/{id}/gate", s.auth(s.handleDeliveryGate))
+
 	m.HandleFunc("GET /api/reports", s.auth(s.handleListReports))
 	m.HandleFunc("GET /api/reports/{id}", s.auth(s.handleGetReport))
 	m.HandleFunc("GET /api/reports/{id}/download", s.auth(s.handleDownloadReport))

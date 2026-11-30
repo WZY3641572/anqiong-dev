@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"anqiong/internal/model"
+	"anqiong/internal/scan"
 )
 
 func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
@@ -42,9 +45,8 @@ func (s *Server) handleCreateProvider(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "名称、Base URL、模型 ID 不能为空")
 		return
 	}
-	u, err := url.Parse(in.BaseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		fail(w, http.StatusBadRequest, "Base URL 必须是 http/https 地址")
+	if err := validateProviderURL(in.BaseURL); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if in.Temperature <= 0 || in.Temperature > 2 {
@@ -87,9 +89,8 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "名称、Base URL、模型 ID 不能为空")
 		return
 	}
-	u, err := url.Parse(in.BaseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		fail(w, http.StatusBadRequest, "Base URL 必须是 http/https 地址")
+	if err := validateProviderURL(in.BaseURL); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if in.Temperature <= 0 || in.Temperature > 2 {
@@ -103,6 +104,21 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "provider.update", p.ID, p.Name)
 	p.HasKey = old.HasKey || strings.TrimSpace(in.APIKey) != ""
 	writeJSON(w, http.StatusOK, p)
+}
+
+func validateProviderURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return fmt.Errorf("Base URL 必须是有效的 http/https 地址")
+	}
+	host := strings.Trim(strings.ToLower(u.Hostname()), "[]")
+	if scan.IsBlockedHost(host) {
+		return fmt.Errorf("Base URL 不允许指向本机或云元数据地址")
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || scan.IsBlockedIP(ip)) {
+		return fmt.Errorf("Base URL 指向禁止访问的地址")
+	}
+	return nil
 }
 
 func normalizeProviderKind(kind string) string {

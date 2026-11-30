@@ -188,7 +188,7 @@ curl -s http://127.0.0.1:8787/api/health
 Windows：
 
 ```powershell
-# 将 ollama-windows-amd64.zip 解压到 %LOCALAPPDATA%\ollama
+# 将 ollama-windows-amd64.zip 解压到 C:\tools\ollama
 powershell -ExecutionPolicy Bypass -File .\scripts\start-ollama.ps1
 ```
 

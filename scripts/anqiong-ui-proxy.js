@@ -27,6 +27,23 @@ function fail(res, code, message) {
   res.end(message);
 }
 
+function requireSession(req, res, next) {
+  const headers = Object.assign({}, req.headers);
+  headers.host = '127.0.0.1:' + PORT;
+  const check = http.request({
+    host: '127.0.0.1', port: UPSTREAM, method: 'GET', path: '/api/me', headers
+  }, (up) => {
+    up.resume();
+    if (up.statusCode === 200) return next();
+    fail(res, 401, 'authentication required');
+  });
+  check.on('error', (err) => {
+    if (!res.headersSent) fail(res, 502, 'auth upstream unavailable: ' + err.message);
+    else res.destroy();
+  });
+  check.end();
+}
+
 function serveStatic(req, res, pathname) {
   let name = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.slice(1));
   if (!name || name.includes('..') || name.startsWith('/') || name.includes('\0')) return fail(res, 400, 'bad path');
@@ -59,54 +76,60 @@ const server = http.createServer((req, res) => {
   try { u = new URL(req.url, 'http://127.0.0.1:' + PORT); } catch (_) { return fail(res, 400, 'bad url'); }
 
   if (u.pathname === '/remote' || u.pathname.startsWith('/remote/')) {
-    const targetPath = (u.pathname.replace(/^\/remote/, '') || '/') + (u.search || '');
-    const headers = Object.assign({}, req.headers);
-    headers.host = '127.0.0.1:' + PORT;
-    const upstream = http.request({
-      host: '127.0.0.1', port: REMOTE_PORT, method: req.method, path: targetPath, headers: headers
-    }, (up) => {
-      res.writeHead(up.statusCode || 502, up.headers);
-      up.pipe(res);
+    return requireSession(req, res, () => {
+      const targetPath = (u.pathname.replace(/^\/remote/, '') || '/') + (u.search || '');
+      const headers = Object.assign({}, req.headers);
+      headers.host = '127.0.0.1:' + PORT;
+      const upstream = http.request({
+        host: '127.0.0.1', port: REMOTE_PORT, method: req.method, path: targetPath, headers: headers
+      }, (up) => {
+        res.writeHead(up.statusCode || 502, up.headers);
+        up.pipe(res);
+      });
+      upstream.on('error', (err) => {
+        if (!res.headersSent) fail(res, 502, 'remote console unavailable: ' + err.message);
+        else res.destroy();
+      });
+      req.pipe(upstream);
     });
-    upstream.on('error', (err) => {
-      if (!res.headersSent) fail(res, 502, 'remote console unavailable: ' + err.message);
-      else res.destroy();
-    });
-    return req.pipe(upstream);
   }
 
   if (u.pathname === '/supervisor' || u.pathname.startsWith('/supervisor/')) {
-    const targetPath = (u.pathname.replace(/^\/supervisor/, '') || '/') + (u.search || '');
-    const headers = Object.assign({}, req.headers);
-    headers.host = '127.0.0.1:' + PORT;
-    const upstream = http.request({
-      host: '127.0.0.1', port: SUPERVISOR_PORT, method: req.method, path: targetPath, headers: headers
-    }, (up) => {
-      res.writeHead(up.statusCode || 502, up.headers);
-      up.pipe(res);
+    return requireSession(req, res, () => {
+      const targetPath = (u.pathname.replace(/^\/supervisor/, '') || '/') + (u.search || '');
+      const headers = Object.assign({}, req.headers);
+      headers.host = '127.0.0.1:' + PORT;
+      const upstream = http.request({
+        host: '127.0.0.1', port: SUPERVISOR_PORT, method: req.method, path: targetPath, headers: headers
+      }, (up) => {
+        res.writeHead(up.statusCode || 502, up.headers);
+        up.pipe(res);
+      });
+      upstream.on('error', (err) => {
+        if (!res.headersSent) fail(res, 502, 'supervisor unavailable: ' + err.message);
+        else res.destroy();
+      });
+      req.pipe(upstream);
     });
-    upstream.on('error', (err) => {
-      if (!res.headersSent) fail(res, 502, 'supervisor unavailable: ' + err.message);
-      else res.destroy();
-    });
-    return req.pipe(upstream);
   }
 
   if (u.pathname === '/labstudio' || u.pathname.startsWith('/labstudio/')) {
-    const targetPath = (u.pathname.replace(/^\/labstudio/, '') || '/') + (u.search || '');
-    const headers = Object.assign({}, req.headers);
-    headers.host = '127.0.0.1:' + PORT;
-    const upstream = http.request({
-      host: '127.0.0.1', port: LAB_STUDIO_PORT, method: req.method, path: targetPath, headers: headers
-    }, (up) => {
-      res.writeHead(up.statusCode || 502, up.headers);
-      up.pipe(res);
+    return requireSession(req, res, () => {
+      const targetPath = (u.pathname.replace(/^\/labstudio/, '') || '/') + (u.search || '');
+      const headers = Object.assign({}, req.headers);
+      headers.host = '127.0.0.1:' + PORT;
+      const upstream = http.request({
+        host: '127.0.0.1', port: LAB_STUDIO_PORT, method: req.method, path: targetPath, headers: headers
+      }, (up) => {
+        res.writeHead(up.statusCode || 502, up.headers);
+        up.pipe(res);
+      });
+      upstream.on('error', (err) => {
+        if (!res.headersSent) fail(res, 502, 'lab studio unavailable: ' + err.message);
+        else res.destroy();
+      });
+      req.pipe(upstream);
     });
-    upstream.on('error', (err) => {
-      if (!res.headersSent) fail(res, 502, 'lab studio unavailable: ' + err.message);
-      else res.destroy();
-    });
-    return req.pipe(upstream);
   }
 
   if (!u.pathname.startsWith('/api/')) {
@@ -128,7 +151,7 @@ const server = http.createServer((req, res) => {
       up.on('data', (c) => chunks.push(c));
       up.on('end', () => {
         let body = Buffer.concat(chunks).toString('utf8');
-        if ((up.headers['content-type'] || '').includes('json')) body = body.replace(/"version"\s*:\s*"[^"]*"/, '"version":"' + (process.env.ANQIONG_UI_VERSION || '2.3.0') + '"');
+        if ((up.headers['content-type'] || '').includes('json')) body = body.replace(/"version"\s*:\s*"[^"]*"/, '"version":"' + (process.env.ANQIONG_UI_VERSION || '2.4.0') + '"');
         const out = Buffer.from(body, 'utf8');
         const h = Object.assign({}, up.headers);
         delete h['content-length'];

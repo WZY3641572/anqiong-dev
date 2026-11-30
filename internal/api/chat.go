@@ -391,6 +391,9 @@ func (s *Server) executeChatCommand(r *http.Request, c *model.Conversation, line
 		if len(p.Targets) == 0 {
 			return "", fmt.Errorf("项目没有授权目标")
 		}
+		if err := validateTaskTargets(p, p.Targets); err != nil {
+			return "", fmt.Errorf("项目目标越界: %w", err)
+		}
 		crawl, sub, active := true, false, true
 		opts := model.TaskOptions{
 			Targets: p.Targets, Ports: "top", HTTPProbe: true, PathScan: true,

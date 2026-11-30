@@ -1,5 +1,5 @@
 param(
-    [string]$Root = (Join-Path $env:LOCALAPPDATA 'ollama'),
+    [string]$Root = 'C:\tools\ollama',
     [string]$Model = 'qwen2.5:3b'
 )
 

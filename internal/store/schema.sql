@@ -207,6 +207,37 @@ CREATE TABLE IF NOT EXISTS awareness_events (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_awareness_events_unique ON awareness_events(target_id, type);
 CREATE INDEX IF NOT EXISTS idx_awareness_events_campaign ON awareness_events(campaign_id, id);
 
+CREATE TABLE IF NOT EXISTS chains (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	task_id TEXT NOT NULL DEFAULT '',
+	finding_id TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	depth INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'open',
+	close_reason TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	closed_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chains_finding ON chains(finding_id) WHERE finding_id <> '';
+CREATE INDEX IF NOT EXISTS idx_chains_project ON chains(project_id, status);
+
+CREATE TABLE IF NOT EXISTS chain_attempts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	chain_id TEXT NOT NULL,
+	depth INTEGER NOT NULL DEFAULT 0,
+	payload TEXT NOT NULL DEFAULT '',
+	evidence TEXT NOT NULL DEFAULT '',
+	verdict TEXT NOT NULL DEFAULT 'unclear',
+	note TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chain_attempts_chain ON chain_attempts(chain_id, id);
+
 CREATE TABLE IF NOT EXISTS lab_scenarios (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL,

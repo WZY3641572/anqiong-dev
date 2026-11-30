@@ -11,6 +11,7 @@ import (
 	"anqiong/internal/engine"
 	"anqiong/internal/model"
 	"anqiong/internal/scan"
+	"anqiong/internal/store"
 )
 
 func defaultOptions(opts *model.TaskOptions, mode string) {
@@ -108,21 +109,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if len(targets) == 0 {
 		targets = project.Targets
 	}
-	scope, err := scan.NewScope(project)
-	if err != nil {
-		fail(w, http.StatusForbidden, err.Error())
+	if err := validateTaskTargets(project, targets); err != nil {
+		fail(w, http.StatusBadRequest, "任务目标越界: "+err.Error())
 		return
-	}
-	for _, t := range targets {
-		if strings.Contains(t, "://") {
-			err = scope.CheckURL(t)
-		} else {
-			err = scope.CheckHost(t)
-		}
-		if err != nil {
-			fail(w, http.StatusBadRequest, "任务目标越界: "+err.Error())
-			return
-		}
 	}
 	if len(targets) == 0 {
 		fail(w, http.StatusBadRequest, "没有可用目标")
@@ -145,6 +134,40 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "task.create", task.ID, name)
 	_ = s.engine.Start(task.ID)
 	writeJSON(w, http.StatusCreated, task)
+}
+
+func validateTaskTargets(project *model.Project, targets []string) error {
+	scope, err := scan.ValidateProjectTargets(project)
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		if strings.Contains(t, "://") {
+			if err := scope.CheckURL(t); err != nil {
+				return err
+			}
+		} else {
+			if err := scope.CheckHost(t); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// chainSnapshot loads the chain ledger for a project/task and summarises the
+// delivery gate, so reports never claim completion while a chain is still open.
+func (s *Server) chainSnapshot(projectID, taskID string) ([]*model.Chain, model.DeliveryGate) {
+	return engine.SnapshotChains(s.st, projectID, taskID)
+}
+
+// reportIDForTask returns the archived report ID for a task, or a fresh one
+// when no report exists yet, so the document number matches the stored record.
+func (s *Server) reportIDForTask(taskID string) string {
+	if reports, err := s.st.ListReports("", taskID); err == nil && len(reports) > 0 {
+		return reports[0].ID
+	}
+	return store.NewReportID()
 }
 
 func modeName(mode string) string {
@@ -207,6 +230,10 @@ func (s *Server) handleRestartTask(w http.ResponseWriter, r *http.Request) {
 	project, err := s.st.GetProject(old.ProjectID)
 	if err != nil {
 		fail(w, http.StatusNotFound, "项目不存在")
+		return
+	}
+	if err := validateTaskTargets(project, old.Options.Targets); err != nil {
+		fail(w, http.StatusBadRequest, "复测目标越界: "+err.Error())
 		return
 	}
 	user := currentUser(r)
@@ -273,7 +300,8 @@ func (s *Server) handleAnalyzeTask(w http.ResponseWriter, r *http.Request) {
 		}
 		assets, _ := s.st.ListAssets(project.ID, task.ID, "", 2000)
 		findings, _ := s.st.ListFindings(project.ID, task.ID, "", "", "", 2000)
-		content := engine.BuildReport(project, latest, assets, findings)
+		chains, gate := s.chainSnapshot(project.ID, task.ID)
+		content := engine.BuildReportDocument(project, latest, s.reportIDForTask(task.ID), assets, findings, chains, gate)
 		updated, err := s.st.UpdateLatestReport(task.ID, content)
 		if err != nil {
 			logf("warn", "报告更新失败: %v", err)
@@ -323,14 +351,16 @@ func (s *Server) handleRegenerateReport(w http.ResponseWriter, r *http.Request) 
 	}
 	assets, _ := s.st.ListAssets(project.ID, task.ID, "", 2000)
 	findings, _ := s.st.ListFindings(project.ID, task.ID, "", "", "", 2000)
-	content := engine.BuildReport(project, task, assets, findings)
+	chains, gate := s.chainSnapshot(project.ID, task.ID)
+	reportID := s.reportIDForTask(task.ID)
+	content := engine.BuildReportDocument(project, task, reportID, assets, findings, chains, gate)
 	updated, err := s.st.UpdateLatestReport(task.ID, content)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !updated {
-		report := &model.Report{ProjectID: project.ID, TaskID: task.ID, Title: project.Name + " 渗透测试报告", Format: "markdown", Content: content}
+		report := &model.Report{ID: reportID, ProjectID: project.ID, TaskID: task.ID, Title: project.Name + " 渗透测试报告", Format: "markdown", Content: content}
 		if err := s.st.CreateReport(report); err != nil {
 			fail(w, http.StatusInternalServerError, err.Error())
 			return

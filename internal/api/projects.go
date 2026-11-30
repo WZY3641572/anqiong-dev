@@ -46,7 +46,7 @@ func validateTargetList(targets []string) error {
 		return errText("至少需要填写一个授权目标")
 	}
 	project := &model.Project{Authorized: true, Targets: targets}
-	_, err := scan.NewScope(project)
+	_, err := scan.ValidateProjectTargets(project)
 	return err
 }
 

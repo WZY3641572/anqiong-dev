@@ -100,21 +100,43 @@ ONLY=network node lab-studio/selftest.mjs
 → 直接测试（弱口令/SQLi/穿越/flag可达） → 平台扫描验收 → 覆盖率报告 → 迭代
 ```
 
-## 平台检查器修复
+## 平台检查器修复（源码 + 编译）
 
 `internal/scan/checks_web.go` 的 `checkWeakFormLogin` 原先固定 POST 到首页，不解析 `<form action>`。
 已补上 `formActionRe` 与相对地址解析，登录请求会发到真实 action。
 
-## 运行与网络
+编译已打通：
 
-- 默认靶场绑定 `127.0.0.1`，适用于平台与靶场同机
-- 跨机扫描时设置：
-  - `LAB_BIND`：靶场监听地址
-  - `LAB_DIRECT_HOST`：生成器直连验证地址
-  - `LAB_PLATFORM_HOST`：平台任务目标地址
-- 后端地址由 `data/supervisor.json` 的 `base_url` 配置
-- 启动：`scripts/start-lab-studio.cmd`
-- 回归：`node lab-studio/selftest.mjs`（71 项生成/启动/漏洞/协议/负向用例）
+- 使用 Microsoft 签名的 Go 1.27.4（`C:\tools\msgolang`，Authenticode 状态 `Valid`）
+- `go vet ./...` 通过
+- 产物：`dist/anqiong-2.2.2.exe`
+- 构建脚本：`scripts/build-msgo.ps1`
+
+运行层：已部署到隔离 Alpine VM，2.2.2 后端可通过
+`http://127.0.0.1:18787` 访问，前端 8788 已切换。
+
+- Windows 原生 exe 仍被 Smart App Control 拦截（未关闭、未修改信任库）
+- Linux 版后端在 VM 内运行，4 GB 数据盘持久化数据库与二进制
+- 一键恢复：`powershell -File vm/start-runtime.ps1`
+- 详细拓扑、验证与回滚见 `docs/VM-RUNTIME.md`
+
+Lab Studio 与 VM 2.2.2 已打通：
+
+- `LAB_STUDIO_BASE` / `LAB_STUDIO_AUTH_BASE` 指向 18787
+- 靶场绑定 `192.168.112.1`（VMnet8），平台扫描从 VM 访问该地址
+- 防火墙 19000-21999 仅放行 `192.168.112.0/24`
+- 实测生成→启动→验收：direct **5/5**，platform **100%**，`weak_form_login` 命中
+- 启动脚本：`scripts/start-lab-studio.cmd`
+
+启动环境变量：
+
+```
+LAB_STUDIO_BASE=http://127.0.0.1:18787
+LAB_STUDIO_AUTH_BASE=http://127.0.0.1:18787
+LAB_BIND=192.168.112.1
+LAB_DIRECT_HOST=192.168.112.1
+LAB_PLATFORM_HOST=192.168.112.1
+```
 
 ## 使用
 

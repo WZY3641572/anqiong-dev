@@ -105,11 +105,72 @@ func blockedIP(ip net.IP) bool {
 	return false
 }
 
+func IsBlockedIP(ip net.IP) bool { return blockedIP(ip) }
+
+func IsBlockedHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	switch h {
+	case "localhost", "metadata.google.internal", "metadata.azure.com", "instance-data", "metadata":
+		return true
+	}
+	return false
+}
+
+// ValidateProjectTargets validates the declared target list without requiring
+// every entry to be a concrete host (CIDRs are allowed). It rejects explicit
+// metadata/link-local/unspecified targets before they can be saved.
+func ValidateProjectTargets(project *model.Project) (*Scope, error) {
+	s, err := NewScope(project)
+	if err != nil {
+		return nil, err
+	}
+	for _, raw := range project.Targets {
+		value := strings.TrimSpace(raw)
+		if value == "" || strings.HasPrefix(value, "#") {
+			continue
+		}
+		if strings.Contains(value, "://") {
+			u, err := url.Parse(value)
+			if err != nil || u.Hostname() == "" {
+				return nil, fmt.Errorf("无效目标: %s", raw)
+			}
+			if IsBlockedHost(u.Hostname()) {
+				return nil, fmt.Errorf("目标 %s 属于禁止访问的地址", raw)
+			}
+			if ip := net.ParseIP(strings.Trim(u.Hostname(), "[]")); ip != nil && blockedIP(ip) {
+				return nil, fmt.Errorf("目标 %s 属于禁止访问的地址", raw)
+			}
+			continue
+		}
+		if _, ipnet, err := net.ParseCIDR(value); err == nil {
+			if blockedIP(ipnet.IP) {
+				return nil, fmt.Errorf("目标 %s 属于禁止访问的地址", raw)
+			}
+			continue
+		}
+		host := value
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.Trim(host, "[]")
+		if IsBlockedHost(host) {
+			return nil, fmt.Errorf("目标 %s 属于禁止访问的地址", raw)
+		}
+		if ip := net.ParseIP(host); ip != nil && blockedIP(ip) {
+			return nil, fmt.Errorf("目标 %s 属于禁止访问的地址", raw)
+		}
+	}
+	return s, nil
+}
+
 func (s *Scope) CheckHost(host string) error {
 	host = strings.Trim(host, "[]")
 	host = strings.TrimSuffix(host, ".")
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
+	}
+	if IsBlockedHost(host) {
+		return fmt.Errorf("目标 %s 属于禁止访问的地址", host)
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if blockedIP(ip) {

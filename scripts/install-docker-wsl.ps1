@@ -1,5 +1,5 @@
 param(
-    [string]$Installer = (Join-Path $env:TEMP 'DockerDesktopInstaller.exe'),
+    [string]$Installer = 'C:\tools\DockerDesktopInstaller.exe',
     [switch]$SkipFeature
 )
 
