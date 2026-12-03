@@ -1,5 +1,24 @@
 # 更新日志
 
+## 2.7.1（2026-12-03）
+
+2.7.0 第二步：把“研究状态”最小化落地为事实与能力，并让失效能力真正阻断 Planner 假设。
+
+### 新增
+
+- **研究事实**：新增 `facts` 表与 `GET/POST /api/projects/{id}/research|facts`、`PATCH/DELETE /api/facts/{id}`；状态 `observed/verified/refuted/stale`，修订自动递增 `version`。AI 只能记录 `observed/refuted`，`verified` 必须人工复核。
+- **能力状态**：新增 `capabilities` 表与 `POST /api/projects/{id}/capabilities`、`PATCH/DELETE /api/capabilities/{id}`；类型覆盖身份/会话/访问/凭据/网络；`expires_at` 到期自动判为 `expired`，支持人工 `blocked`。
+- **Planner 能力闸门**：Planner 输出的每个假设可带 `requires`；若依赖 `blocked/expired` 能力，`guardPlan` 自动把假设改成 `blocked=true` 并附原因，Worker 收到的是已阻断版本。
+- **AI 工具**：新增 `list_research`、`record_fact`、`record_capability`、`block_capability`，Worker 可在执行中记录事实/能力，但不能自证 `verified`、不保存明文口令或 token。
+- **研究状态页**：项目详情新增「研究状态」标签，展示事实与能力、状态、版本、到期时间；支持人工补录、复核、推翻、阻断与删除。
+- **报告附录**：报告新增「研究状态与能力」章节，列出事实状态、能力状态与阻断数量；`engine.Version` 同步为 2.7.1。
+- **测试**：新增 `TestResearchFactsAndCapabilities`、`TestGuardPlanBlocksExpiredCapability`、`TestReportResearchAppendix`；API 端到端验证：创建事实/能力 → 到期自动 `expired` → `blocked_capabilities=1` → 人工复核 `verified` 且 `version=2`。
+
+### 说明
+
+- 本轮是“计划级阻断”，不是完整的意图/依赖图引擎；`blocked` 状态随 Planner 计划下发，尚未持久化为独立 `intents` 表。该部分留到 2.7.2。
+- 能力只记录标识与入口，不保存明文口令/token；证据字段仍应避免粘贴敏感凭据。
+
 ## 2.7.0（2026-12-03）
 
 2.7.0 第一步：把单模型 Agent 升级为“模型池 + Planner 前置规划”，先解决 429/单端点卡死和“直接开扫、没有假设”的问题。

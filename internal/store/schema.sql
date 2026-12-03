@@ -271,3 +271,40 @@ CREATE TABLE IF NOT EXISTS lab_scenarios (
 	status TEXT NOT NULL DEFAULT 'stopped',
 	updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS facts (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	task_id TEXT NOT NULL DEFAULT '',
+	statement TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT '',
+	confidence TEXT NOT NULL DEFAULT 'medium',
+	status TEXT NOT NULL DEFAULT 'observed',
+	evidence TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL DEFAULT 1,
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_facts_task ON facts(task_id);
+
+CREATE TABLE IF NOT EXISTS capabilities (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	task_id TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL,
+	kind TEXT NOT NULL DEFAULT 'other',
+	identity TEXT NOT NULL DEFAULT '',
+	entry TEXT NOT NULL DEFAULT '',
+	evidence TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'active',
+	expires_at TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_capabilities_project ON capabilities(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_capabilities_task ON capabilities(task_id);

@@ -209,13 +209,14 @@ async function pageProject(id) {
   const results = await Promise.all([api('/projects/' + id), api('/stats?project_id=' + id)]);
   const project = results[0], stats = results[1];
   state.project = project;
+  state.projectStats = stats;
   if (!state.projects.some(function (p) { return p.id === project.id; })) state.projects.push(project);
   setCrumb(project.name, 'PROJECT / ' + project.id.toUpperCase());
   const view = document.getElementById('view');
   view.innerHTML = '<div class="page"><div class="detail-head"><div><a href="#/projects" class="small muted">' + icon('arrow', '') + ' 返回项目空间</a><div class="detail-title">' + esc(project.name) + '</div>' +
     '<div class="detail-meta"><span class="badge status-done">已书面授权</span>' + (project.client ? '<span>' + esc(project.client) + '</span>' : '') + '<span>' + project.targets.length + ' 个目标</span><span class="detail-id">' + esc(project.id) + '</span></div></div>' +
     '<div class="detail-actions"><button class="btn" id="proj-edit">' + icon('edit') + ' 编辑</button><button class="btn btn-danger" id="proj-del">' + icon('trash') + '</button><button class="btn btn-primary" id="proj-task">' + icon('play') + ' 新建任务</button></div></div>' +
-    '<div class="tabs" id="proj-tabs">' + [['overview', '概览'], ['tasks', '任务'], ['assets', '资产'], ['findings', '漏洞'], ['chains', '利用链'], ['graph', '攻击面图谱'], ['reports', '报告']].map(function (t) {
+    '<div class="tabs" id="proj-tabs">' + [['overview', '概览'], ['tasks', '任务'], ['assets', '资产'], ['findings', '漏洞'], ['chains', '利用链'], ['graph', '攻击面图谱'], ['research', '研究状态'], ['reports', '报告']].map(function (t) {
       return '<button class="tab ' + (state.projectTab === t[0] ? 'active' : '') + '" data-ptab="' + t[0] + '">' + t[1] + '</button>';
     }).join('') + '</div><div id="project-tab-content">' + loadingHTML('加载项目数据...') + '</div></div>';
   document.getElementById('proj-edit').addEventListener('click', function () { openProjectModal(project); });
@@ -335,6 +336,69 @@ async function loadProjectTab(project, stats) {
         try { renderGraph('graph-svg-wrap', await api('/projects/' + project.id + '/graph' + q)); } catch (e) { toast(e.message, 'err'); }
       });
       const gr = document.getElementById('graph-refresh'); if (gr) gr.addEventListener('click', function () { loadProjectTab(project, stats); });
+    } else if (tab === 'research') {
+      const data = await api('/projects/' + project.id + '/research');
+      if (!document.getElementById('project-tab-content')) return;
+      const facts = data.facts || [], caps = data.capabilities || [];
+      const verified = facts.filter(function (f) { return f.status === 'verified'; }).length;
+      const active = caps.filter(function (c) { return c.status === 'active'; }).length;
+      const blocked = caps.filter(function (c) { return c.status !== 'active'; }).length;
+      box.innerHTML = '<div class="stat-grid">' + statCard('spark', '研究事实', facts.length, '已复核 ' + verified, '', '') +
+        statCard('key', '可用能力', active, '身份、会话与访问', 'green', '') +
+        statCard('alert', '失效能力', blocked, 'blocked / expired', blocked ? 'red' : '', '') +
+        statCard('clock', '版本', facts.length ? (facts[0].version || 1) : 0, '事实修订计数', '', '') + '</div>' +
+        '<div class="info-note mt-16"><b>能力纪律：</b>只有 active 的能力可以作为动作前提；blocked/expired 能力会被 Planner 标记为阻断。事实 verified 只能由人工复核，AI 只能记录 observed/refuted。</div>' +
+        '<div class="toolbar mt-16"><span class="muted small">研究状态只记录结论与证据摘要，不保存明文口令或 token。</span><span class="spacer"></span><button class="btn btn-sm" id="res-fact-new">' + icon('plus') + ' 记录事实</button><button class="btn btn-sm btn-primary" id="res-cap-new">' + icon('key') + ' 记录能力</button></div>' +
+        '<div class="card mt-12"><div class="card-head"><div class="card-title">' + icon('spark') + ' 研究事实</div><span class="tiny muted">v = 修订版本</span></div><div class="card-body tight">' +
+        (facts.length ? '<div class="table-wrap"><table class="table"><thead><tr><th>事实</th><th>状态</th><th>置信度</th><th>更新</th><th></th></tr></thead><tbody>' +
+          facts.map(function (f) {
+            return '<tr><td><div class="cell-title">' + esc(f.statement) + '</div><div class="cell-sub">' + esc(f.source || '未填来源') + ' · v' + (f.version || 1) + '</div>' +
+              (f.evidence ? '<div class="cell-sub mono">' + esc(String(f.evidence).slice(0, 180)) + '</div>' : '') + '</td>' +
+              '<td>' + researchBadge(f.status) + '</td><td class="small">' + esc(f.confidence || 'medium') + '</td><td class="muted small nowrap">' + fmtTime(f.updated_at) + '</td>' +
+              '<td class="td-actions"><select class="select" style="width:108px" data-fact-status="' + esc(f.id) + '">' +
+              [['observed', '观察'], ['verified', '已复核'], ['refuted', '已推翻'], ['stale', '已过期']].map(function (s) { return '<option value="' + s[0] + '"' + (f.status === s[0] ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
+              '</select> <button class="btn btn-xs" data-fact-del="' + esc(f.id) + '">删除</button></td></tr>';
+          }).join('') + '</tbody></table></div>' : emptyBlock('还没有研究事实', 'AI 执行时会记录观察事实，也可以人工补录。', 'spark')) + '</div></div>' +
+        '<div class="card mt-16"><div class="card-head"><div class="card-title">' + icon('key') + ' 能力与访问状态</div><span class="tiny muted">到期即自动 expired</span></div><div class="card-body tight">' +
+        (caps.length ? '<div class="table-wrap"><table class="table"><thead><tr><th>能力</th><th>类型</th><th>身份 / 入口</th><th>状态</th><th>到期</th><th></th></tr></thead><tbody>' +
+          caps.map(function (c) {
+            return '<tr><td><div class="cell-title">' + esc(c.name) + '</div>' + (c.evidence ? '<div class="cell-sub mono">' + esc(String(c.evidence).slice(0, 160)) + '</div>' : '') + '</td>' +
+              '<td><span class="badge badge-ghost">' + esc(c.kind || 'other') + '</span></td>' +
+              '<td class="small">' + esc(c.identity || '—') + '<div class="cell-sub">' + esc(c.entry || '未填入口') + '</div></td>' +
+              '<td>' + researchBadge(c.status) + '</td><td class="muted small nowrap">' + (c.expires_at ? fmtTime(c.expires_at) : '未设') + '</td>' +
+              '<td class="td-actions"><select class="select" style="width:100px" data-cap-status="' + esc(c.id) + '">' +
+              [['active', '可用'], ['blocked', '阻断']].map(function (s) { return '<option value="' + s[0] + '"' + (c.status === s[0] ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
+              (c.status === 'expired' ? '<option value="expired" selected>已过期</option>' : '') +
+              '</select> <button class="btn btn-xs" data-cap-del="' + esc(c.id) + '">删除</button></td></tr>';
+          }).join('') + '</tbody></table></div>' : emptyBlock('还没有能力记录', '登录成功后记录身份/会话，Planner 才能给出依赖能力的验证顺序。', 'key')) + '</div></div>';
+      const fn = document.getElementById('res-fact-new'); if (fn) fn.addEventListener('click', function () { openFactModal(project); });
+      const cn = document.getElementById('res-cap-new'); if (cn) cn.addEventListener('click', function () { openCapabilityModal(project); });
+      box.querySelectorAll('[data-fact-status]').forEach(function (sel) {
+        sel.addEventListener('change', async function () {
+          try { await api('/facts/' + sel.getAttribute('data-fact-status'), { method: 'PATCH', body: { status: sel.value } }); toast('事实状态已更新', 'ok'); loadProjectTab(project, stats); } catch (e) { toast(e.message, 'err'); }
+        });
+      });
+      box.querySelectorAll('[data-cap-status]').forEach(function (sel) {
+        sel.addEventListener('change', async function () {
+          try { await api('/capabilities/' + sel.getAttribute('data-cap-status'), { method: 'PATCH', body: { status: sel.value } }); toast('能力状态已更新', 'ok'); loadProjectTab(project, stats); } catch (e) { toast(e.message, 'err'); }
+        });
+      });
+      box.querySelectorAll('[data-fact-del]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          confirmAction('删除事实', '删除后 Planner 不再引用这条事实，且无法恢复。', '确认删除', async function () {
+            await api('/facts/' + btn.getAttribute('data-fact-del'), { method: 'DELETE' });
+            toast('事实已删除', 'ok'); loadProjectTab(project, stats);
+          });
+        });
+      });
+      box.querySelectorAll('[data-cap-del]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          confirmAction('删除能力', '删除后依赖它的计划会失去前提，且无法恢复。', '确认删除', async function () {
+            await api('/capabilities/' + btn.getAttribute('data-cap-del'), { method: 'DELETE' });
+            toast('能力已删除', 'ok'); loadProjectTab(project, stats);
+          });
+        });
+      });
     } else if (tab === 'reports') {
       const reports = await api('/reports?project_id=' + project.id);
       if (!document.getElementById('project-tab-content')) return;
@@ -350,8 +414,64 @@ async function loadProjectTab(project, stats) {
   }
 }
 
-/* ---------------- tasks ---------------- */
+function researchBadge(status) {
+  const map = {
+    verified: ['已复核', '#34d399'], observed: ['观察', '#fbbf24'], refuted: ['已推翻', '#fb7185'], stale: ['已过期', '#94a3b8'],
+    active: ['可用', '#34d399'], blocked: ['已阻断', '#fb7185'], expired: ['已过期', '#94a3b8']
+  };
+  const item = map[status] || [status || '未知', '#94a3b8'];
+  return '<span class="badge" style="color:' + item[1] + ';border-color:' + item[1] + '55;background:' + item[1] + '18">' + item[0] + '</span>';
+}
 
+function openFactModal(project) {
+  openModal('<div class="modal-head"><div class="modal-title">记录研究事实</div><button class="modal-close" data-close>' + icon('x') + '</button></div>' +
+    '<div class="modal-body"><div class="form-grid">' +
+    '<div class="field full"><label>事实内容</label><textarea class="textarea" id="rf-statement" placeholder="例如：/admin 使用默认口令 admin/admin 登录成功"></textarea><div class="hint">只写可核验的结论，不写推测。</div></div>' +
+    '<div class="field"><label>来源</label><input class="input" id="rf-source" placeholder="http_request / 手工验证 / URL"></div>' +
+    '<div class="field"><label>置信度</label><select class="select" id="rf-confidence"><option value="low">低</option><option value="medium" selected>中</option><option value="high">高</option></select></div>' +
+    '<div class="field full"><label>证据摘要</label><textarea class="textarea" id="rf-evidence" placeholder="请求/响应关键行；不要粘贴明文口令或 token"></textarea></div>' +
+    '</div></div><div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn btn-primary" id="rf-save">保存事实</button></div>');
+  document.getElementById('rf-save').addEventListener('click', async function () {
+    this.disabled = true;
+    try {
+      await api('/projects/' + project.id + '/facts', { method: 'POST', body: {
+        statement: document.getElementById('rf-statement').value,
+        source: document.getElementById('rf-source').value,
+        confidence: document.getElementById('rf-confidence').value,
+        evidence: document.getElementById('rf-evidence').value
+      } });
+      closeModal(); toast('事实已记录', 'ok'); loadProjectTab(project, state.projectStats || { severity: {} });
+    } catch (e) { toast(e.message, 'err'); this.disabled = false; }
+  });
+}
+
+function openCapabilityModal(project) {
+  openModal('<div class="modal-head"><div class="modal-title">记录能力</div><button class="modal-close" data-close>' + icon('x') + '</button></div>' +
+    '<div class="modal-body"><div class="form-grid">' +
+    '<div class="field full"><label>能力名称</label><input class="input" id="rc-name" placeholder="例如：后台管理员会话"></div>' +
+    '<div class="field"><label>类型</label><select class="select" id="rc-kind"><option value="identity">身份</option><option value="session">会话</option><option value="access">访问</option><option value="credential">凭据</option><option value="network">网络</option><option value="other">其他</option></select></div>' +
+    '<div class="field"><label>到期时间（可选）</label><input class="input" type="datetime-local" id="rc-expires"></div>' +
+    '<div class="field"><label>身份</label><input class="input" id="rc-identity" placeholder="admin / 普通用户 / 只读账号"></div>' +
+    '<div class="field"><label>入口</label><input class="input" id="rc-entry" placeholder="/admin · Cookie 名 · VPN"></div>' +
+    '<div class="field full"><label>验证证据</label><textarea class="textarea" id="rc-evidence" placeholder="登录成功响应/页面标题；不要粘贴明文口令或 token"></textarea></div>' +
+    '</div></div><div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn btn-primary" id="rc-save">保存能力</button></div>');
+  document.getElementById('rc-save').addEventListener('click', async function () {
+    this.disabled = true;
+    try {
+      await api('/projects/' + project.id + '/capabilities', { method: 'POST', body: {
+        name: document.getElementById('rc-name').value,
+        kind: document.getElementById('rc-kind').value,
+        identity: document.getElementById('rc-identity').value,
+        entry: document.getElementById('rc-entry').value,
+        evidence: document.getElementById('rc-evidence').value,
+        expires_at: document.getElementById('rc-expires').value
+      } });
+      closeModal(); toast('能力已记录', 'ok'); loadProjectTab(project, state.projectStats || { severity: {} });
+    } catch (e) { toast(e.message, 'err'); this.disabled = false; }
+  });
+}
+
+/* ---------------- tasks ---------------- */
 async function pageTasks() {
   setCrumb('扫描任务', 'TASKS');
   const results = await Promise.all([api('/tasks?limit=200'), api('/projects')]);

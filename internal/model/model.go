@@ -146,6 +146,82 @@ type Asset struct {
 	LastSeen  time.Time `json:"last_seen"`
 }
 
+// 研究事实状态：observed 只代表观察到，不能自证 verified；refuted/stale 保留修订痕迹。
+const (
+	FactObserved = "observed"
+	FactVerified = "verified"
+	FactRefuted  = "refuted"
+	FactStale    = "stale"
+)
+
+// 能力状态：active 可用，blocked 被人工/工具阻断，expired 由到期时间自动判定。
+const (
+	CapabilityActive  = "active"
+	CapabilityBlocked = "blocked"
+	CapabilityExpired = "expired"
+)
+
+const (
+	CapabilityKindIdentity   = "identity"
+	CapabilityKindSession    = "session"
+	CapabilityKindAccess     = "access"
+	CapabilityKindCredential = "credential"
+	CapabilityKindNetwork    = "network"
+	CapabilityKindOther      = "other"
+)
+
+type Fact struct {
+	ID         string    `json:"id"`
+	ProjectID  string    `json:"project_id"`
+	TaskID     string    `json:"task_id"`
+	Statement  string    `json:"statement"`
+	Source     string    `json:"source"`
+	Confidence string    `json:"confidence"`
+	Status     string    `json:"status"`
+	Evidence   string    `json:"evidence,omitempty"`
+	Version    int       `json:"version"`
+	CreatedBy  string    `json:"created_by"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type Capability struct {
+	ID        string     `json:"id"`
+	ProjectID string     `json:"project_id"`
+	TaskID    string     `json:"task_id"`
+	Name      string     `json:"name"`
+	Kind      string     `json:"kind"`
+	Identity  string     `json:"identity,omitempty"`
+	Entry     string     `json:"entry,omitempty"`
+	Evidence  string     `json:"evidence,omitempty"`
+	Status    string     `json:"status"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	CreatedBy string     `json:"created_by"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+}
+
+// EffectiveStatus 把“已过期但库中仍为 active”的能力即时降级为 expired。
+func (c *Capability) EffectiveStatus() string {
+	if c.Status == CapabilityActive && c.ExpiresAt != nil && !c.ExpiresAt.IsZero() && time.Now().After(*c.ExpiresAt) {
+		return CapabilityExpired
+	}
+	if c.Status == "" {
+		return CapabilityBlocked
+	}
+	return c.Status
+}
+
+func (c *Capability) Active() bool { return c.EffectiveStatus() == CapabilityActive }
+
+type ResearchState struct {
+	Facts        []*Fact        `json:"facts"`
+	Capabilities []*Capability  `json:"capabilities"`
+	FactStatus   map[string]int `json:"fact_status"`
+	CapStatus    map[string]int `json:"capability_status"`
+	Blocked      int            `json:"blocked_capabilities"`
+}
+
 type Finding struct {
 	ID           string  `json:"id"`
 	ProjectID    string  `json:"project_id"`

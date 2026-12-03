@@ -682,6 +682,7 @@ func (m *Manager) run(taskID string) {
 	latest, _ := m.st.GetTask(taskID)
 	allAssets, _ := m.st.ListAssets(project.ID, taskID, "", 2000)
 	allFindings, _ := m.st.ListFindings(project.ID, taskID, "", "", "", 2000)
+	research, _ := m.st.GetResearch(project.ID, taskID)
 	if latest == nil {
 		latest = task
 	}
@@ -690,7 +691,7 @@ func (m *Manager) run(taskID string) {
 	audit := &model.ScopeAudit{Total: deniedTotal, Recent: denials}
 	report := &model.Report{ID: store.NewReportID(), ProjectID: project.ID, TaskID: taskID, Title: project.Name + " 渗透测试报告",
 		Format: "markdown"}
-	report.Content = BuildReportDocument(project, latest, report.ID, allAssets, allFindings, chains, gate, audit)
+	report.Content = BuildReportDocument(project, latest, report.ID, allAssets, allFindings, chains, gate, audit, research)
 	if err := m.st.CreateReport(report); err != nil {
 		logf("warn", "报告入库失败: %v", err)
 	} else {

@@ -129,6 +129,152 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		return toJSON(findings), false, ""
 	}
 
+	reg.defs = append(reg.defs, toolDef("list_research", "查询项目事实与能力状态。执行动作前先看这里；blocked/expired 能力不能作为前提。",
+		map[string]any{"limit": map[string]any{"type": "integer"}}, nil))
+	reg.handlers["list_research"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Limit int `json:"limit"`
+		}
+		_ = json.Unmarshal(args, &in)
+		limit := in.Limit
+		if limit <= 0 || limit > 120 {
+			limit = 80
+		}
+		state, err := r.st.GetResearch(project.ID, "")
+		if err != nil {
+			return "ERROR: " + err.Error(), false, ""
+		}
+		if len(state.Facts) > limit {
+			state.Facts = state.Facts[:limit]
+		}
+		if len(state.Capabilities) > limit {
+			state.Capabilities = state.Capabilities[:limit]
+		}
+		return toJSON(map[string]any{"facts": state.Facts, "capabilities": state.Capabilities, "counts": state.FactStatus, "blocked_capabilities": state.Blocked}), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("record_fact", "记录一条观察到的事实（observed）或已被证据推翻的事实（refuted）。不能自证 verified；verified 由人工复核。",
+		map[string]any{
+			"statement":  map[string]any{"type": "string", "description": "一句话事实，必须具体可核验"},
+			"source":     map[string]any{"type": "string", "description": "来源，例如工具名/URL/请求"},
+			"confidence": map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
+			"evidence":   map[string]any{"type": "string", "description": "关键证据，不写明文凭据"},
+			"status":     map[string]any{"type": "string", "enum": []string{"observed", "refuted"}},
+		}, []string{"statement", "source"}))
+	reg.handlers["record_fact"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Statement  string `json:"statement"`
+			Source     string `json:"source"`
+			Confidence string `json:"confidence"`
+			Evidence   string `json:"evidence"`
+			Status     string `json:"status"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil || strings.TrimSpace(in.Statement) == "" {
+			return "ERROR: statement 不能为空", false, ""
+		}
+		if len(in.Statement) > 4000 || len(in.Evidence) > 8192 {
+			return "ERROR: 事实或证据过长", false, ""
+		}
+		status := model.FactObserved
+		if strings.EqualFold(strings.TrimSpace(in.Status), model.FactRefuted) {
+			status = model.FactRefuted
+		}
+		confidence := strings.ToLower(strings.TrimSpace(in.Confidence))
+		if confidence != "low" && confidence != "medium" && confidence != "high" {
+			confidence = "medium"
+		}
+		f := &model.Fact{ProjectID: project.ID, TaskID: task.ID, Statement: strings.TrimSpace(in.Statement),
+			Source: strings.TrimSpace(in.Source), Confidence: confidence, Status: status,
+			Evidence: in.Evidence, CreatedBy: "ai"}
+		if err := r.st.InsertFact(f); err != nil {
+			return "ERROR: 入库失败: " + err.Error(), false, ""
+		}
+		if r.hub != nil {
+			r.hub.Publish(model.Event{Type: "research", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{
+				"kind": "fact", "action": "create", "id": f.ID, "status": f.Status,
+			}})
+		}
+		logf("ai", "记录事实[%s]: %s", f.Status, f.Statement)
+		return "已记录事实 " + f.ID, false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("record_capability", "记录一个已验证可用的身份/会话/访问能力。只记录能力标识与入口，不记录明文口令或 token；默认 active。",
+		map[string]any{
+			"name":       map[string]any{"type": "string"},
+			"kind":       map[string]any{"type": "string", "enum": []string{"identity", "session", "access", "credential", "network", "other"}},
+			"identity":   map[string]any{"type": "string", "description": "身份描述，例如 admin/普通用户"},
+			"entry":      map[string]any{"type": "string", "description": "入口，例如登录 URL/Cookie 名"},
+			"evidence":   map[string]any{"type": "string", "description": "能力验证证据，不写明文凭据"},
+			"expires_at": map[string]any{"type": "string", "description": "可选，RFC3339 或 YYYY-MM-DDTHH:MM"},
+		}, []string{"name", "kind", "evidence"}))
+	reg.handlers["record_capability"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Name      string `json:"name"`
+			Kind      string `json:"kind"`
+			Identity  string `json:"identity"`
+			Entry     string `json:"entry"`
+			Evidence  string `json:"evidence"`
+			ExpiresAt string `json:"expires_at"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil || strings.TrimSpace(in.Name) == "" {
+			return "ERROR: name 不能为空", false, ""
+		}
+		if len(in.Evidence) > 8192 {
+			return "ERROR: 证据过长", false, ""
+		}
+		expires, err := parseToolExpiry(in.ExpiresAt)
+		if err != nil {
+			return "ERROR: expires_at 格式无效", false, ""
+		}
+		kind := strings.ToLower(strings.TrimSpace(in.Kind))
+		switch kind {
+		case model.CapabilityKindIdentity, model.CapabilityKindSession, model.CapabilityKindAccess,
+			model.CapabilityKindCredential, model.CapabilityKindNetwork, model.CapabilityKindOther:
+		default:
+			kind = model.CapabilityKindOther
+		}
+		c := &model.Capability{ProjectID: project.ID, TaskID: task.ID, Name: strings.TrimSpace(in.Name),
+			Kind: kind, Identity: strings.TrimSpace(in.Identity), Entry: strings.TrimSpace(in.Entry),
+			Evidence: in.Evidence, Status: model.CapabilityActive, ExpiresAt: expires, CreatedBy: "ai"}
+		if err := r.st.InsertCapability(c); err != nil {
+			return "ERROR: 入库失败: " + err.Error(), false, ""
+		}
+		if r.hub != nil {
+			r.hub.Publish(model.Event{Type: "research", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{
+				"kind": "capability", "action": "create", "id": c.ID, "status": c.EffectiveStatus(),
+			}})
+		}
+		logf("ai", "记录能力[%s]: %s", c.Kind, c.Name)
+		return "已记录能力 " + c.ID, false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("block_capability", "把已失效的能力标记为 blocked，并写明原因；后续动作不得再依赖它。",
+		map[string]any{
+			"id":     map[string]any{"type": "string"},
+			"reason": map[string]any{"type": "string"},
+		}, []string{"id", "reason"}))
+	reg.handlers["block_capability"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			ID     string `json:"id"`
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(args, &in)
+		c, err := r.st.GetCapability(strings.TrimSpace(in.ID))
+		if err != nil || c.ProjectID != project.ID {
+			return "ERROR: 能力不存在或不属于当前项目", false, ""
+		}
+		if strings.TrimSpace(in.Reason) == "" {
+			return "ERROR: reason 不能为空", false, ""
+		}
+		c.Status = model.CapabilityBlocked
+		c.Evidence = strings.TrimSpace(c.Evidence + "\n[blocked] " + in.Reason)
+		if err := r.st.UpdateCapability(c); err != nil {
+			return "ERROR: 更新失败: " + err.Error(), false, ""
+		}
+		logf("warn", "能力已阻断: %s（%s）", c.Name, in.Reason)
+		return "已阻断能力 " + c.Name, false, ""
+	}
+
 	reg.defs = append(reg.defs, toolDef("http_request", "对授权范围内 URL 发起低风险 HTTP 请求（仅 GET/HEAD/OPTIONS/POST），用于验证指纹、未授权访问与信息泄露。",
 		map[string]any{
 			"method":  map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST"}},
@@ -382,6 +528,20 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 	}
 
 	return reg
+}
+
+func parseToolExpiry(raw string) (*time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04", "2006-01-02 15:04"} {
+		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			u := t.UTC()
+			return &u, nil
+		}
+	}
+	return nil, fmt.Errorf("invalid time")
 }
 
 func toJSON(v any) string {

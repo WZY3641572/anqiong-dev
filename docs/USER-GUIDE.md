@@ -233,6 +233,16 @@ Supervisor 自动巡检：
 - AI 只拥有受控工具，不提供任意 shell
 - 所有 URL/主机操作仍经过范围校验
 
+### 研究状态与能力
+
+项目详情页的「研究状态」标签把“结论”和“能力”分开记录：
+
+- **事实**：`observed` 是 AI/人工观察到的结论；`verified` 只能由人工复核后设置；`refuted` 表示被证据推翻，`stale` 表示过期。每次修订 `version` 自动加 1。
+- **能力**：记录身份、会话、访问、凭据、网络五类能力，只写名称、身份描述、入口和证据摘要，**不要粘贴明文口令或 token**。`expires_at` 到期后自动显示为 `expired`，也可以人工设为 `blocked`。
+- **阻断规则**：Planner 的假设如果依赖 `blocked/expired` 能力，会自动标记 `blocked=true`；Worker 不会把失效能力当作动作前提。
+- **AI 工具**：Worker 可用 `record_fact` / `record_capability` / `block_capability` 记录执行中发现的事实与能力，但不能自证 `verified`。
+- **报告**：生成报告时会附加「研究状态与能力」章节，包含事实状态、能力状态和阻断数量。
+
 ## 13. 安全与合规
 
 - 仅用于已获得书面授权的目标、自有靶场和教学研究

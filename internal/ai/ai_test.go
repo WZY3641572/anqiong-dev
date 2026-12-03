@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"anqiong/internal/events"
 	"anqiong/internal/model"
@@ -70,5 +71,31 @@ func TestPlannerPrePlanning(t *testing.T) {
 	}
 	if !strings.Contains(joined, "Planner 前置计划") || !strings.Contains(joined, "验证入口") {
 		t.Fatalf("worker did not receive planner context: %s", joined)
+	}
+}
+
+func TestGuardPlanBlocksExpiredCapability(t *testing.T) {
+	expired := time.Now().Add(-time.Hour).UTC()
+	caps := []*model.Capability{
+		{ID: "cap-1", Name: "后台管理员会话", Status: model.CapabilityActive, ExpiresAt: &expired},
+		{ID: "cap-2", Name: "普通用户身份", Status: model.CapabilityActive},
+	}
+	plan := `{"hypotheses":[{"goal":"验证越权","requires":["后台管理员会话"]},{"goal":"浏览页面","requires":["普通用户身份"]}],"gaps":[]}`
+	out := guardPlan(plan, caps)
+	if !strings.Contains(out, "能力阻断") || !strings.Contains(out, `"blocked":true`) {
+		t.Fatalf("expired capability did not block plan: %s", out)
+	}
+	var doc struct {
+		Hypotheses []map[string]any `json:"hypotheses"`
+	}
+	body := out[strings.Index(out, "{"):]
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("guard output is not JSON: %v\n%s", err, out)
+	}
+	if doc.Hypotheses[0]["blocked"] != true {
+		t.Fatalf("first hypothesis should be blocked: %+v", doc.Hypotheses[0])
+	}
+	if doc.Hypotheses[1]["blocked"] == true {
+		t.Fatalf("active-capability hypothesis should not be blocked: %+v", doc.Hypotheses[1])
 	}
 }

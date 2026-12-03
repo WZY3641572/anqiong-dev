@@ -12,7 +12,7 @@ import (
 
 var severityOrder = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
-var Version = "2.5.0"
+var Version = "2.7.1"
 
 func severityName(s string) string {
 	switch s {
@@ -40,7 +40,11 @@ func BuildReportWithChains(project *model.Project, task *model.Task, assets []*m
 // BuildReportDocument renders the deliverable report. reportID is the archived
 // report's own ID; it is used as the report number so regenerating the same
 // report never changes its identity (task IDs are not report IDs).
-func BuildReportDocument(project *model.Project, task *model.Task, reportID string, assets []*model.Asset, findings []*model.Finding, chains []*model.Chain, gate model.DeliveryGate, audit *model.ScopeAudit) string {
+func BuildReportDocument(project *model.Project, task *model.Task, reportID string, assets []*model.Asset, findings []*model.Finding, chains []*model.Chain, gate model.DeliveryGate, audit *model.ScopeAudit, research ...*model.ResearchState) string {
+	var researchState *model.ResearchState
+	if len(research) > 0 {
+		researchState = research[0]
+	}
 	sort.SliceStable(findings, func(i, j int) bool {
 		oi, oj := severityOrder[findings[i].Severity], severityOrder[findings[j].Severity]
 		if oi != oj {
@@ -283,13 +287,87 @@ func BuildReportDocument(project *model.Project, task *model.Task, reportID stri
 	b.WriteString(attackChain(findings))
 	b.WriteString("\n\n")
 
-	b.WriteString("## 八、说明\n\n")
+	b.WriteString("## 八、研究状态与能力\n\n")
+	if researchState == nil || (len(researchState.Facts) == 0 && len(researchState.Capabilities) == 0) {
+		b.WriteString("本次任务未记录结构化研究事实或能力状态。\n\n")
+	} else {
+		b.WriteString("### 研究事实\n\n")
+		if len(researchState.Facts) == 0 {
+			b.WriteString("（未记录）\n\n")
+		} else {
+			b.WriteString("| 状态 | 置信度 | 事实 | 来源 | 版本 |\n| --- | --- | --- | --- | --- |\n")
+			for _, f := range researchState.Facts {
+				fmt.Fprintf(&b, "| %s | %s | %s | %s | v%d |\n", factStatusText(f.Status), f.Confidence,
+					escapeCell(truncateText(f.Statement, 120)), escapeCell(truncateText(f.Source, 80)), maxInt(f.Version, 1))
+			}
+			b.WriteString("\n> `verified` 仅代表人工复核通过；`observed` 仍需独立验证，`refuted/stale` 不得作为后续动作前提。\n\n")
+		}
+		b.WriteString("### 能力状态\n\n")
+		if len(researchState.Capabilities) == 0 {
+			b.WriteString("（未记录）\n\n")
+		} else {
+			b.WriteString("| 状态 | 能力 | 类型 | 身份/入口 | 到期 |\n| --- | --- | --- | --- | --- |\n")
+			for _, c := range researchState.Capabilities {
+				entry := c.Identity
+				if c.Entry != "" {
+					if entry != "" {
+						entry += " / "
+					}
+					entry += c.Entry
+				}
+				expiry := "未设"
+				if c.ExpiresAt != nil && !c.ExpiresAt.IsZero() {
+					expiry = c.ExpiresAt.Local().Format("2006-01-02 15:04")
+				}
+				fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", capabilityStatusText(c.EffectiveStatus()),
+					escapeCell(truncateText(c.Name, 100)), escapeCell(c.Kind), escapeCell(truncateText(entry, 120)), expiry)
+			}
+			if researchState.Blocked > 0 {
+				fmt.Fprintf(&b, "\n> 共有 %d 个 blocked/expired 能力；依赖它们的计划应标记为阻断，需先重新获取能力。\n\n", researchState.Blocked)
+			}
+		}
+	}
+
+	b.WriteString("## 九、说明\n\n")
 	b.WriteString("1. 本报告由黯穹平台自动化引擎生成，所有结论均需安全工程师人工复核。\n")
 	b.WriteString("2. 报告中不包含任何未授权目标的测试数据；`Authorization`、`Cookie`、`Set-Cookie` 与口令类字段已做脱敏处理，原始报文按 1–2 KB 截断。\n")
 	b.WriteString("3. 证据哈希算法：`SHA-256(check_id \\x00 title \\x00 url \\x00 evidence \\x00 request \\x00 response)`；任一字段被篡改哈希即失效，可在平台「证据校验」处复核。\n")
 	b.WriteString("4. 建议在修复后使用平台的复测功能验证整改效果。\n\n")
 	fmt.Fprintf(&b, "---\n\n*黯穹 ANQIONG · 全链自动化渗透作战平台 · %s*\n", time.Now().Format("2006-01-02 15:04:05"))
 	return b.String()
+}
+
+func factStatusText(s string) string {
+	switch s {
+	case model.FactVerified:
+		return "已复核"
+	case model.FactRefuted:
+		return "已推翻"
+	case model.FactStale:
+		return "已过期"
+	default:
+		return "观察"
+	}
+}
+
+func capabilityStatusText(s string) string {
+	switch s {
+	case model.CapabilityActive:
+		return "可用"
+	case model.CapabilityBlocked:
+		return "已阻断"
+	case model.CapabilityExpired:
+		return "已过期"
+	default:
+		return "未知"
+	}
+}
+
+func maxInt(v, def int) int {
+	if v <= 0 {
+		return def
+	}
+	return v
 }
 
 func chainStatusText(s string) string {

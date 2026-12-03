@@ -31,6 +31,23 @@ func TestBuildReport(t *testing.T) {
 	}
 }
 
+func TestReportResearchAppendix(t *testing.T) {
+	exp := time.Now().Add(-time.Hour)
+	project := &model.Project{Name: "研究项目", AuthorizationBasis: "LAB-2026", Authorized: true, Targets: []string{"http://127.0.0.1:18080"}}
+	task := &model.Task{ID: "task-3", Name: "AI 研判", Mode: "ai"}
+	state := &model.ResearchState{
+		Facts:        []*model.Fact{{Statement: "后台使用默认口令", Source: "manual", Confidence: "high", Status: model.FactVerified, Version: 2}},
+		Capabilities: []*model.Capability{{Name: "后台管理员会话", Kind: model.CapabilityKindSession, Identity: "admin", Status: model.CapabilityActive, ExpiresAt: &exp}},
+		Blocked:      1,
+	}
+	report := BuildReportDocument(project, task, "rep-3", nil, nil, nil, model.DeliveryGate{Deliverable: true}, nil, state)
+	for _, needle := range []string{"研究状态与能力", "后台使用默认口令", "已复核", "后台管理员会话", "已过期", "blocked/expired"} {
+		if !strings.Contains(report, needle) {
+			t.Errorf("research appendix missing %q", needle)
+		}
+	}
+}
+
 func TestReportMandateAndDenials(t *testing.T) {
 	exp := time.Now().Add(24 * time.Hour)
 	project := &model.Project{

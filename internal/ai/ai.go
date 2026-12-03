@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -93,7 +94,9 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 	}
 	assets, _ := r.st.ListAssets(project.ID, task.ID, "", 120)
 	findings, _ := r.st.ListFindings(project.ID, task.ID, "", "", "", 120)
-	situation := buildSituation(project, task, assets, findings)
+	facts, _ := r.st.ListFacts(project.ID, "", 120)
+	caps, _ := r.st.ListCapabilities(project.ID, "", 120)
+	situation := buildSituation(project, task, assets, findings, facts, caps)
 
 	system := systemPrompt(project, task)
 	messages := []ChatMessage{
@@ -102,15 +105,16 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 	}
 	// Planner 前置规划：只读态势，不调用工具、不发请求；输出结构化假设交给 Worker 执行。
 	plannerPrompt := situation + "\n\n你现在是 Planner，只做规划，不调用工具、不发任何请求。请基于以上态势输出最多 5 个验证假设，严格输出 JSON：" +
-		`{"hypotheses":[{"priority":1,"goal":"要验证什么","precondition":"需要什么身份/状态/入口","action":"下一步具体动作","stop_condition":"什么情况下停止","negative_control":"用什么对照证明不是误报"}],"gaps":["缺少的证据"]}` +
-		"\n只输出 JSON，不要 Markdown 代码块。信息不足时把缺口写进 gaps，不要编造资产或漏洞。"
+		`{"hypotheses":[{"priority":1,"goal":"要验证什么","precondition":"需要什么身份/状态/入口","action":"下一步具体动作","stop_condition":"什么情况下停止","negative_control":"用什么对照证明不是误报","requires":["依赖的能力名称或ID，没有则空数组"],"blocked":false}],"gaps":["缺少的证据"]}` +
+		"\n只输出 JSON，不要 Markdown 代码块。信息不足时把缺口写进 gaps，不要编造资产或漏洞。若某假设依赖的能力状态不是 active，必须把 blocked 设为 true 并说明原因。"
 	plannerMessages := []ChatMessage{
 		{Role: "system", Content: system},
 		{Role: "user", Content: plannerPrompt},
 	}
-	if planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 1400}, logf); planErr != nil {
+	if planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 1600}, logf); planErr != nil {
 		logf("warn", "Planner 前置规划失败，退回单 Agent 流程：%v", planErr)
 	} else if plan := strings.TrimSpace(planResult.Message.Content); plan != "" {
+		plan = guardPlan(plan, caps)
 		logf("ai", "Planner 已生成前置计划（%d 字）", len(plan))
 		messages = append(messages, ChatMessage{
 			Role:    "user",
@@ -190,7 +194,7 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 	return finalSummary, nil
 }
 
-func buildSituation(project *model.Project, task *model.Task, assets []*model.Asset, findings []*model.Finding) string {
+func buildSituation(project *model.Project, task *model.Task, assets []*model.Asset, findings []*model.Finding, facts []*model.Fact, caps []*model.Capability) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "【项目】%s\n【授权依据】%s\n【授权状态】%v\n【授权范围】%s\n【任务】%s（模式 %s）\n\n",
 		project.Name, fallback(project.AuthorizationBasis, "未填写"), project.Authorized,
@@ -224,8 +228,121 @@ func buildSituation(project *model.Project, task *model.Task, assets []*model.As
 	for _, f := range findings[:limit] {
 		fmt.Fprintf(&b, "- [%s] %s | %s | %s\n", f.Severity, f.Title, f.URL, f.CheckID)
 	}
+	b.WriteString("\n【研究事实】（只能作为参考，verified 才是已复核事实；refuted/stale 不得继续作为前提）\n")
+	if len(facts) == 0 {
+		b.WriteString("（暂无）\n")
+	}
+	for _, f := range facts {
+		fmt.Fprintf(&b, "- [%s/%s] %s", f.Status, f.Confidence, f.Statement)
+		if f.Source != "" {
+			fmt.Fprintf(&b, " | 来源: %s", truncate(f.Source, 120))
+		}
+		if f.Version > 1 {
+			fmt.Fprintf(&b, " | v%d", f.Version)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\n【能力与访问状态】（active 才能作为动作前提；blocked/expired 不得继续使用）\n")
+	if len(caps) == 0 {
+		b.WriteString("（暂无）\n")
+	}
+	for _, c := range caps {
+		status := strings.ToUpper(c.EffectiveStatus())
+		fmt.Fprintf(&b, "- [%s] %s | 类型: %s", status, c.Name, c.Kind)
+		if c.Identity != "" {
+			fmt.Fprintf(&b, " | 身份: %s", truncate(c.Identity, 120))
+		}
+		if c.Entry != "" {
+			fmt.Fprintf(&b, " | 入口: %s", truncate(c.Entry, 120))
+		}
+		if c.ExpiresAt != nil && !c.ExpiresAt.IsZero() {
+			fmt.Fprintf(&b, " | 到期: %s", c.ExpiresAt.Local().Format("2006-01-02 15:04"))
+		}
+		if c.Status != model.CapabilityActive {
+			fmt.Fprintf(&b, " | 已失效，依赖它的动作必须标记 blocked")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\n【能力纪律】不要基于 blocked/expired 能力发起新动作；先重新获取能力或把假设标记 blocked。事实与能力冲突时，以最新证据为准。\n")
 	b.WriteString("\n请基于以上态势完成研判，并输出一份面向安全工程师的中文分析结论。")
 	return b.String()
+}
+
+func guardPlan(plan string, caps []*model.Capability) string {
+	blocked := []*model.Capability{}
+	for _, c := range caps {
+		if !c.Active() {
+			blocked = append(blocked, c)
+		}
+	}
+	if len(blocked) == 0 {
+		return plan
+	}
+	var notices []string
+	for _, c := range blocked {
+		notices = append(notices, fmt.Sprintf("%s（%s，%s）", c.Name, c.ID, c.EffectiveStatus()))
+	}
+	header := "【能力阻断】以下能力已失效：" + strings.Join(notices, "；") + "。依赖它们的假设已标记 blocked=true，不得直接执行。\n"
+
+	clean := strings.TrimSpace(plan)
+	if strings.HasPrefix(clean, "```") {
+		clean = strings.TrimPrefix(clean, "```json")
+		clean = strings.TrimPrefix(clean, "```JSON")
+		clean = strings.TrimPrefix(clean, "```")
+		clean = strings.TrimSuffix(clean, "```")
+		clean = strings.TrimSpace(clean)
+	}
+	var doc struct {
+		Hypotheses []map[string]any `json:"hypotheses"`
+		Gaps       []string         `json:"gaps"`
+	}
+	if err := json.Unmarshal([]byte(clean), &doc); err != nil {
+		return header + plan
+	}
+	for _, h := range doc.Hypotheses {
+		reqs := append(jsonStrings(h["requires"]), jsonStrings(h["requires_capability"])...)
+		var reasons []string
+		for _, req := range reqs {
+			for _, c := range blocked {
+				if strings.EqualFold(req, c.ID) || strings.EqualFold(req, c.Name) ||
+					(len(c.Name) > 2 && strings.Contains(strings.ToLower(req), strings.ToLower(c.Name))) {
+					reasons = append(reasons, fmt.Sprintf("%s 已 %s", c.Name, c.EffectiveStatus()))
+					break
+				}
+			}
+		}
+		if len(reasons) > 0 {
+			h["blocked"] = true
+			h["blocked_reason"] = strings.Join(reasons, "；")
+		}
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return header + plan
+	}
+	return header + string(out)
+}
+
+func jsonStrings(v any) []string {
+	switch x := v.(type) {
+	case string:
+		if strings.TrimSpace(x) == "" {
+			return nil
+		}
+		return []string{x}
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		return x
+	default:
+		return nil
+	}
 }
 
 func systemPrompt(project *model.Project, task *model.Task) string {
