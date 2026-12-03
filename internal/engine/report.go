@@ -220,6 +220,18 @@ func BuildReportDocument(project *model.Project, task *model.Task, reportID stri
 		if f.ReviewNote != "" {
 			fmt.Fprintf(&b, "\n> **复核说明**：%s\n\n", strings.ReplaceAll(f.ReviewNote, "\n", " "))
 		}
+		if f.ReviewRequest != "" || f.ReviewResponse != "" || f.ReviewNegativeControl != "" {
+			b.WriteString("**复核证据副本**\n\n")
+			if f.ReviewRequest != "" {
+				fmt.Fprintf(&b, "复核请求：\n\n```http\n%s\n```\n\n", truncateText(f.ReviewRequest, 2000))
+			}
+			if f.ReviewResponse != "" {
+				fmt.Fprintf(&b, "复核响应：\n\n```http\n%s\n```\n\n", truncateText(f.ReviewResponse, 2000))
+			}
+			if f.ReviewNegativeControl != "" {
+				fmt.Fprintf(&b, "负对照：\n\n```text\n%s\n```\n\n", truncateText(f.ReviewNegativeControl, 1000))
+			}
+		}
 		hash := f.EvidenceHash
 		if hash == "" {
 			hash = model.EvidenceDigest(f)

@@ -167,11 +167,15 @@ type Finding struct {
 	Status       string  `json:"status"`
 	// 独立复核闭环：复核状态、说明、复核人与时间。
 	// 原始发现不能自证；verified 需由独立请求/命令或新证据支撑。
-	ReviewStatus string    `json:"review_status"`
-	ReviewNote   string    `json:"review_note,omitempty"`
-	ReviewedBy   string    `json:"reviewed_by,omitempty"`
-	ReviewedAt   string    `json:"reviewed_at,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
+	ReviewStatus string `json:"review_status"`
+	ReviewNote   string `json:"review_note,omitempty"`
+	ReviewedBy   string `json:"reviewed_by,omitempty"`
+	ReviewedAt   string `json:"reviewed_at,omitempty"`
+	// 复核证据副本：独立于原始发现保存，便于证明复核不是复读原请求。
+	ReviewRequest         string    `json:"review_request,omitempty"`
+	ReviewResponse        string    `json:"review_response,omitempty"`
+	ReviewNegativeControl string    `json:"review_negative_control,omitempty"`
+	CreatedAt             time.Time `json:"created_at"`
 }
 
 type Report struct {

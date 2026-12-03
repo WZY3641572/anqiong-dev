@@ -103,6 +103,9 @@ CREATE TABLE IF NOT EXISTS findings (
 	review_note TEXT NOT NULL DEFAULT '',
 	reviewed_by TEXT NOT NULL DEFAULT '',
 	reviewed_at TEXT NOT NULL DEFAULT '',
+	review_request TEXT NOT NULL DEFAULT '',
+	review_response TEXT NOT NULL DEFAULT '',
+	review_negative_control TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
 );
 

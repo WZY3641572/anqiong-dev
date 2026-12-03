@@ -550,27 +550,58 @@ async function pageFindings() {
   state.projects = projects;
   const view = document.getElementById('view');
   view.innerHTML = '<div class="page"><div class="page-head"><div><div class="eyebrow">VULNERABILITIES</div><h1>漏洞中心</h1><div class="sub">所有项目检测结果统一复核、标记状态并导出证据。</div></div></div>' +
+    '<div class="info-note mb-16" id="f-review-summary" style="display:none"></div>' +
     '<div class="toolbar"><div class="search">' + icon('search') + '<input class="input" id="f-q" placeholder="搜索漏洞 / URL / 检查项"></div>' +
     '<select class="select" id="f-project" style="width:180px"><option value="">全部项目</option>' + projects.map(function (p) { return '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>'; }).join('') + '</select>' +
     '<select class="select" id="f-severity" style="width:130px"><option value="">全部级别</option>' + ['critical', 'high', 'medium', 'low', 'info'].map(function (s) { return '<option value="' + s + '">' + sevLabel(s) + '</option>'; }).join('') + '</select>' +
     '<select class="select" id="f-status" style="width:130px"><option value="">全部状态</option>' + ['open', 'confirmed', 'fixed', 'ignored'].map(function (s) { return '<option value="' + s + '">' + statusLabel(s) + '</option>'; }).join('') + '</select>' +
+    '<select class="select" id="f-review" style="width:140px"><option value="">全部复核</option>' + ['pending', 'verified', 'not_reproduced', 'needs_evidence'].map(function (s) { return '<option value="' + s + '">' + reviewLabel(s) + '</option>'; }).join('') + '</select>' +
+    '<button class="btn btn-sm" id="f-queue">待复核高危</button>' +
     '<span class="spacer"></span><span class="muted small" id="f-count"></span></div><div class="card"><div class="card-body tight" id="f-table">' + loadingHTML() + '</div></div></div>';
+  let queueMode = false;
+  const renderQueueSummary = async function () {
+    const pid = document.getElementById('f-project').value;
+    try {
+      const q = await api('/findings/review-queue?limit=1' + (pid ? '&project_id=' + encodeURIComponent(pid) : ''));
+      const box = document.getElementById('f-review-summary');
+      if (box) {
+        box.style.display = q.high_open ? '' : 'none';
+        box.innerHTML = '待复核队列：高危/严重未独立验证 <strong>' + q.high_open + '</strong> 条（含未复核与待补证）。点「待复核高危」只看队列。';
+      }
+    } catch (e) { /* 摘要失败不阻塞列表 */ }
+  };
   const render = async function () {
-    const params = new URLSearchParams();
-    ['project', 'severity', 'status'].forEach(function (k) { const v = document.getElementById('f-' + k).value; if (v) params.set(k === 'project' ? 'project_id' : k, v); });
-    const q = document.getElementById('f-q').value.trim(); if (q) params.set('q', q);
-    params.set('limit', '800');
-    const findings = await api('/findings?' + params.toString());
+    const pid = document.getElementById('f-project').value;
+    let findings;
+    if (queueMode) {
+      const q = await api('/findings/review-queue?limit=200' + (pid ? '&project_id=' + encodeURIComponent(pid) : ''));
+      findings = q.items || [];
+    } else {
+      const params = new URLSearchParams();
+      ['project', 'severity', 'status'].forEach(function (k) { const v = document.getElementById('f-' + k).value; if (v) params.set(k === 'project' ? 'project_id' : k, v); });
+      const q = document.getElementById('f-q').value.trim(); if (q) params.set('q', q);
+      params.set('limit', '800');
+      findings = await api('/findings?' + params.toString());
+      const review = document.getElementById('f-review').value;
+      if (review) findings = (findings || []).filter(function (f) { return (f.review_status || 'pending') === review; });
+    }
     const box = document.getElementById('f-table'); if (!box) return;
-    document.getElementById('f-count').textContent = '共 ' + findings.length + ' 条';
+    document.getElementById('f-count').textContent = (queueMode ? '待复核高危 ' : '共 ') + findings.length + ' 条';
     box.innerHTML = findingRows(findings);
     bindFindingRows(box);
   };
-  document.getElementById('f-project').addEventListener('change', render);
+  document.getElementById('f-project').addEventListener('change', function () { renderQueueSummary(); render(); });
   document.getElementById('f-severity').addEventListener('change', render);
   document.getElementById('f-status').addEventListener('change', render);
+  document.getElementById('f-review').addEventListener('change', render);
+  document.getElementById('f-queue').addEventListener('click', function () {
+    queueMode = !queueMode;
+    this.classList.toggle('btn-primary', queueMode);
+    render();
+  });
   let timer;
   document.getElementById('f-q').addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(render, 300); });
+  await renderQueueSummary();
   await render();
 }
 

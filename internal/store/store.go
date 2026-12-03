@@ -61,6 +61,9 @@ func Open(dataDir, dbPath string) (*Store, error) {
 		{"review_note", "TEXT NOT NULL DEFAULT ''"},
 		{"reviewed_by", "TEXT NOT NULL DEFAULT ''"},
 		{"reviewed_at", "TEXT NOT NULL DEFAULT ''"},
+		{"review_request", "TEXT NOT NULL DEFAULT ''"},
+		{"review_response", "TEXT NOT NULL DEFAULT ''"},
+		{"review_negative_control", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.ensureColumn("findings", c.name, c.ddl); err != nil {
 			return nil, fmt.Errorf("migrate findings.%s: %w", c.name, err)
@@ -681,8 +684,13 @@ func (s *Store) ListFindings(projectID, taskID, severity, status, query string, 
 		args = append(args, q, q, q)
 	}
 	args = append(args, limit)
-	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,review_status,review_note,reviewed_by,reviewed_at,created_at
-		FROM findings WHERE `+strings.Join(clauses, " AND ")+` ORDER BY CASE severity
+	return s.listFindingsWhere(strings.Join(clauses, " AND "), args...)
+}
+
+// listFindingsWhere 统一查询入口，where 中需自带 LIMIT ? 占位。
+func (s *Store) listFindingsWhere(where string, args ...any) ([]*model.Finding, error) {
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,review_status,review_note,reviewed_by,reviewed_at,review_request,review_response,review_negative_control,created_at
+		FROM findings WHERE `+where+` ORDER BY CASE severity
 		WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, created_at DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
@@ -694,7 +702,7 @@ func (s *Store) ListFindings(projectID, taskID, severity, status, query string, 
 		var created string
 		if err := rows.Scan(&f.ID, &f.ProjectID, &f.TaskID, &f.AssetID, &f.CheckID, &f.Title, &f.Severity, &f.Category,
 			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.EvidenceHash, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status,
-			&f.ReviewStatus, &f.ReviewNote, &f.ReviewedBy, &f.ReviewedAt, &created); err != nil {
+			&f.ReviewStatus, &f.ReviewNote, &f.ReviewedBy, &f.ReviewedAt, &f.ReviewRequest, &f.ReviewResponse, &f.ReviewNegativeControl, &created); err != nil {
 			return nil, err
 		}
 		f.CreatedAt = ts(created)
@@ -718,7 +726,7 @@ func (s *Store) GetFinding(findingID string) (*model.Finding, error) {
 }
 
 func (s *Store) ListFindingsByID(findingID string) ([]*model.Finding, error) {
-	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,review_status,review_note,reviewed_by,reviewed_at,created_at
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,review_status,review_note,reviewed_by,reviewed_at,review_request,review_response,review_negative_control,created_at
 		FROM findings WHERE id=?`, findingID)
 	if err != nil {
 		return nil, err
@@ -730,7 +738,7 @@ func (s *Store) ListFindingsByID(findingID string) ([]*model.Finding, error) {
 		var created string
 		if err := rows.Scan(&f.ID, &f.ProjectID, &f.TaskID, &f.AssetID, &f.CheckID, &f.Title, &f.Severity, &f.Category,
 			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.EvidenceHash, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status,
-			&f.ReviewStatus, &f.ReviewNote, &f.ReviewedBy, &f.ReviewedAt, &created); err != nil {
+			&f.ReviewStatus, &f.ReviewNote, &f.ReviewedBy, &f.ReviewedAt, &f.ReviewRequest, &f.ReviewResponse, &f.ReviewNegativeControl, &created); err != nil {
 			return nil, err
 		}
 		f.CreatedAt = ts(created)
@@ -747,10 +755,64 @@ func (s *Store) UpdateFindingStatus(findingID, status string) error {
 }
 
 // UpdateFindingReview 记录一次独立复核结论。复核说明由人工填写，
-// 用于区分「原始发现」与「后续独立复现」。
-func (s *Store) UpdateFindingReview(findingID, status, note, reviewer string) error {
-	return s.exec(`UPDATE findings SET review_status=?, review_note=?, reviewed_by=?, reviewed_at=? WHERE id=?`,
-		status, note, reviewer, now(), findingID)
+// 用于区分「原始发现」与「后续独立复现」；请求/响应/负对照是独立副本。
+func (s *Store) UpdateFindingReview(findingID, status, note, request, response, negativeControl, reviewer string) error {
+	return s.exec(`UPDATE findings SET review_status=?, review_note=?, reviewed_by=?, reviewed_at=?,
+		review_request=?, review_response=?, review_negative_control=? WHERE id=?`,
+		status, note, reviewer, now(), request, response, negativeControl, findingID)
+}
+
+// ListReviewQueue 返回待人工复核的高危/严重漏洞：未复核或待补证，且尚未修复/忽略。
+func (s *Store) ListReviewQueue(projectID string, limit int) ([]*model.Finding, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	clauses := []string{"severity IN ('critical','high')", "review_status IN ('pending','needs_evidence')", "status NOT IN ('fixed','ignored')"}
+	args := []any{}
+	if projectID != "" {
+		clauses = append(clauses, "project_id=?")
+		args = append(args, projectID)
+	}
+	args = append(args, limit)
+	return s.listFindingsWhere(strings.Join(clauses, " AND "), args...)
+}
+
+// ReviewQueueCount 返回待复核高危数量，与分页 limit 无关。
+func (s *Store) ReviewQueueCount(projectID string) (int, error) {
+	clauses := []string{"severity IN ('critical','high')", "review_status IN ('pending','needs_evidence')", "status NOT IN ('fixed','ignored')"}
+	args := []any{}
+	if projectID != "" {
+		clauses = append(clauses, "project_id=?")
+		args = append(args, projectID)
+	}
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM findings WHERE `+strings.Join(clauses, " AND "), args...).Scan(&count)
+	return count, err
+}
+
+// ReviewCounts 按复核状态统计，供漏洞中心队列与报告使用。
+func (s *Store) ReviewCounts(projectID string) (map[string]int, error) {
+	clauses := []string{"1=1"}
+	args := []any{}
+	if projectID != "" {
+		clauses = append(clauses, "project_id=?")
+		args = append(args, projectID)
+	}
+	rows, err := s.db.Query(`SELECT COALESCE(NULLIF(review_status,''),'pending'), COUNT(*) FROM findings WHERE `+strings.Join(clauses, " AND ")+` GROUP BY 1`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var status string
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		out[status] = count
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Counts(projectID, taskID string) (model.TaskCounts, error) {

@@ -1,5 +1,26 @@
 # 更新日志
 
+## 2.6.1（2026-12-03）
+
+把 2.6.0 的「复核记录」升级为「复核闸门 + 复核证据副本 + 待复核队列」。
+
+### 新增
+
+- **高危确认闸门**：`critical/high` 漏洞在 `review_status != verified` 时，`POST /api/findings/{id}/status` 标记 `confirmed` 返回 409；必须先完成独立复核，不能直接确认。
+- **复核证据副本**：新增 `review_request`、`review_response`、`review_negative_control` 三列；`verified` 至少需要请求或响应副本，单段上限 8KB，防止把原始发现复读成复核。
+- **待复核队列**：新增 `GET /api/findings/review-queue`，返回高危/严重且未复核/待补证的漏洞、`high_open` 数量与复核状态计数。
+- **漏洞中心队列视图**：「待复核高危」按钮 + 队列摘要；新增复核状态筛选（未复核/已独立验证/未复现/待补证）。
+- **报告**：漏洞详情新增「复核证据副本」区块（复核请求/响应/负对照），仍按长度截断。
+
+### 数据兼容
+
+- 旧库启动时自动补三列 `review_request/review_response/review_negative_control`，默认空串。
+
+### 验证
+
+- `go test ./...` 全绿；store 测试覆盖“高危待复核入队 → 复核后出队 → 计数变化”。
+- `node --check` 通过 `app.js` / `pages.js`。
+
 ## 2.6.0（2026-12-03）
 
 参考 Gatyusha「独立复核」的状态模型，把「发现漏洞」与「独立复现」拆成两层，避免原始发现自证；不引入其多 Agent/证据图重型依赖。

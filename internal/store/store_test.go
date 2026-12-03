@@ -95,12 +95,29 @@ func TestStoreCRUD(t *testing.T) {
 	if findings[0].ReviewStatus != model.FindingReviewPending {
 		t.Fatalf("new finding should be pending review, got %q", findings[0].ReviewStatus)
 	}
-	if err := st.UpdateFindingReview(findings[0].ID, model.FindingReviewVerified, "使用独立请求重新复现，返回 200 且包含 .git/config", "admin"); err != nil {
+	queue, err := st.ListReviewQueue(project.ID, 10)
+	if err != nil || len(queue) != 1 {
+		t.Fatalf("pending high finding should be in review queue: %d %v", len(queue), err)
+	}
+	reviewCounts, err := st.ReviewCounts(project.ID)
+	if err != nil || reviewCounts[model.FindingReviewPending] != 1 {
+		t.Fatalf("pending review count = %d %v", reviewCounts[model.FindingReviewPending], err)
+	}
+	if err := st.UpdateFindingReview(findings[0].ID, model.FindingReviewVerified, "使用独立请求重新复现，返回 200 且包含 .git/config", "GET /.git/config HTTP/1.1\nHost: 127.0.0.1", "HTTP/1.1 200 OK\n[core]", "GET /.git/nonexistent HTTP/1.1 返回 404", "admin"); err != nil {
 		t.Fatalf("update finding review: %v", err)
 	}
 	reviewed, err := st.GetFinding(findings[0].ID)
-	if err != nil || reviewed.ReviewStatus != model.FindingReviewVerified || reviewed.ReviewedBy != "admin" || reviewed.ReviewedAt == "" {
+	if err != nil || reviewed.ReviewStatus != model.FindingReviewVerified || reviewed.ReviewedBy != "admin" || reviewed.ReviewedAt == "" ||
+		reviewed.ReviewRequest == "" || reviewed.ReviewResponse == "" || reviewed.ReviewNegativeControl == "" {
 		t.Fatalf("review not persisted: %+v %v", reviewed, err)
+	}
+	queue, err = st.ListReviewQueue(project.ID, 10)
+	if err != nil || len(queue) != 0 {
+		t.Fatalf("verified finding should leave review queue: %d %v", len(queue), err)
+	}
+	reviewCounts, err = st.ReviewCounts(project.ID)
+	if err != nil || reviewCounts[model.FindingReviewVerified] != 1 {
+		t.Fatalf("verified review count = %d %v", reviewCounts[model.FindingReviewVerified], err)
 	}
 	counts, err := st.Counts(project.ID, task.ID)
 	if err != nil || counts.Assets != 1 || counts.Findings != 1 || counts.High != 1 {

@@ -600,11 +600,18 @@ async function openFinding(id) {
           ['pending', 'verified', 'not_reproduced', 'needs_evidence'].map(function (s) { return '<option value="' + s + '"' + ((f.review_status || 'pending') === s ? ' selected' : '') + '>' + reviewLabel(s) + '</option>'; }).join('') +
         '</select>' +
         '<textarea class="input mt-8" id="review-note" rows="3" placeholder="复核说明：复现请求/命令输出、基线或未复现原因（至少 8 个字）">' + esc(f.review_note || '') + '</textarea>' +
+        '<details class="mt-8"><summary class="small muted">复核证据副本（已独立验证至少填请求或响应；可选负对照）</summary>' +
+          '<textarea class="input mt-8" id="review-request" rows="3" placeholder="复核请求副本：独立发出、与原始发现不同的请求">' + esc(f.review_request || '') + '</textarea>' +
+          '<textarea class="input mt-8" id="review-response" rows="3" placeholder="复核响应副本：状态行、关键响应头/正文">' + esc(f.review_response || '') + '</textarea>' +
+          '<textarea class="input mt-8" id="review-negative-control" rows="2" placeholder="负对照：不存在的路径/无权限身份等应失败的请求">' + esc(f.review_negative_control || '') + '</textarea>' +
+        '</details>' +
         '<div class="actions mt-12"><button class="btn btn-sm btn-primary" id="review-save">' + icon('check') + ' 保存复核结论</button><span class="small muted" id="review-result">' + reviewBadge(f.review_status) + '</span></div>' +
       '</div></div>' +
       '<div class="detail-section"><h4>利用链</h4><div class="info-note">漏洞确认只是链的起点。建立利用链后继续记录每次尝试与证据，链未收口前项目不可交付。</div>' +
         '<div class="actions mt-12"><button class="btn btn-sm btn-primary" id="chain-open">' + icon('route') + ' 建立利用链</button><span class="small muted" id="chain-status"></span></div></div>' +
-      '<div class="detail-section"><h4>标记状态</h4><div class="actions">' +
+      '<div class="detail-section"><h4>标记状态</h4>' +
+        ((f.severity === 'high' || f.severity === 'critical') && f.review_status !== 'verified' ? '<div class="info-note mb-8" style="color:#fbbf24">该漏洞为高危/严重，需先在「独立复核」标记为已独立验证，才能确认。</div>' : '') +
+        '<div class="actions">' +
         ['open', 'confirmed', 'fixed', 'ignored'].map(function (s) { return '<button class="btn btn-sm ' + (f.status === s ? 'btn-primary' : '') + '" data-fstatus="' + s + '">' + statusLabel(s) + '</button>'; }).join('') +
       '</div></div>' +
     '</div></aside>';
@@ -622,14 +629,20 @@ async function openFinding(id) {
   document.getElementById('review-save').addEventListener('click', async function () {
     const status = document.getElementById('review-status').value;
     const note = document.getElementById('review-note').value.trim();
+    const request = document.getElementById('review-request').value.trim();
+    const response = document.getElementById('review-response').value.trim();
+    const negativeControl = document.getElementById('review-negative-control').value.trim();
     const out = document.getElementById('review-result');
     this.disabled = true;
     try {
-      const updated = await api('/findings/' + f.id + '/review', { method: 'POST', body: { status: status, note: note } });
+      const updated = await api('/findings/' + f.id + '/review', { method: 'POST', body: { status: status, note: note, review_request: request, review_response: response, review_negative_control: negativeControl } });
       f.review_status = updated.review_status;
       f.review_note = updated.review_note;
       f.reviewed_by = updated.reviewed_by;
       f.reviewed_at = updated.reviewed_at;
+      f.review_request = updated.review_request;
+      f.review_response = updated.review_response;
+      f.review_negative_control = updated.review_negative_control;
       out.innerHTML = reviewBadge(updated.review_status);
       toast('复核结论已保存：' + reviewLabel(updated.review_status), 'ok');
     } catch (e) { toast(e.message, 'err'); }

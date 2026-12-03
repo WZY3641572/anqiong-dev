@@ -128,8 +128,11 @@ func (s *Server) handleReviewFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Status string `json:"status"`
-		Note   string `json:"note"`
+		Status          string `json:"status"`
+		Note            string `json:"note"`
+		Request         string `json:"review_request"`
+		Response        string `json:"review_response"`
+		NegativeControl string `json:"review_negative_control"`
 	}
 	if err := decode(r, &in); err != nil {
 		fail(w, http.StatusBadRequest, "请求格式错误")
@@ -142,12 +145,29 @@ func (s *Server) handleReviewFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.Note = strings.TrimSpace(in.Note)
+	in.Request = strings.TrimSpace(in.Request)
+	in.Response = strings.TrimSpace(in.Response)
+	in.NegativeControl = strings.TrimSpace(in.NegativeControl)
+	if in.Status == model.FindingReviewPending {
+		// 重置复核结论时一并清空证据副本，避免「未复核」却残留旧结论。
+		in.Note, in.Request, in.Response, in.NegativeControl = "", "", "", ""
+	}
 	if in.Status != model.FindingReviewPending && len([]rune(in.Note)) < 8 {
 		fail(w, http.StatusBadRequest, "复核说明至少 8 个字：请写明复现请求、命令输出或未复现原因")
 		return
 	}
-	if in.Status == model.FindingReviewVerified && finding.EvidenceHash == "" {
-		fail(w, http.StatusBadRequest, "该发现没有可校验的原始证据，不能标记为已独立验证")
+	if in.Status == model.FindingReviewVerified {
+		if finding.EvidenceHash == "" {
+			fail(w, http.StatusBadRequest, "该发现没有可校验的原始证据，不能标记为已独立验证")
+			return
+		}
+		if in.Request == "" && in.Response == "" {
+			fail(w, http.StatusBadRequest, "已独立验证需附新的复核请求或响应副本，不能只引用原始发现")
+			return
+		}
+	}
+	if len(in.Request) > 8192 || len(in.Response) > 8192 || len(in.NegativeControl) > 8192 {
+		fail(w, http.StatusBadRequest, "复核证据副本单段不能超过 8KB")
 		return
 	}
 	user := currentUser(r)
@@ -155,7 +175,7 @@ func (s *Server) handleReviewFinding(w http.ResponseWriter, r *http.Request) {
 	if user != nil {
 		reviewer = user.Username
 	}
-	if err := s.st.UpdateFindingReview(finding.ID, in.Status, in.Note, reviewer); err != nil {
+	if err := s.st.UpdateFindingReview(finding.ID, in.Status, in.Note, in.Request, in.Response, in.NegativeControl, reviewer); err != nil {
 		fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -166,6 +186,31 @@ func (s *Server) handleReviewFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleReviewQueue(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	projectID := strings.TrimSpace(q.Get("project_id"))
+	limit := 200
+	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 && v <= 500 {
+		limit = v
+	}
+	items, err := s.st.ListReviewQueue(projectID, limit)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	counts, err := s.st.ReviewCounts(projectID)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	highOpen, err := s.st.ReviewQueueCount(projectID)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "counts": counts, "high_open": highOpen})
 }
 
 func (s *Server) handleUpdateFinding(w http.ResponseWriter, r *http.Request) {
@@ -185,6 +230,10 @@ func (s *Server) handleUpdateFinding(w http.ResponseWriter, r *http.Request) {
 	case model.FindingOpen, model.FindingConfirmed, model.FindingFixed, model.FindingIgnored:
 	default:
 		fail(w, http.StatusBadRequest, "无效状态")
+		return
+	}
+	if in.Status == model.FindingConfirmed && (finding.Severity == "critical" || finding.Severity == "high") && finding.ReviewStatus != model.FindingReviewVerified {
+		fail(w, http.StatusConflict, "高危/严重漏洞需先完成独立复核（复核结论=已独立验证），不能直接确认")
 		return
 	}
 	if err := s.st.UpdateFindingStatus(finding.ID, in.Status); err != nil {
