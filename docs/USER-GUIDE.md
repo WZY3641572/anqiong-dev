@@ -228,6 +228,8 @@ Supervisor 自动巡检：
 
 - DeepSeek / 通义千问 / OpenAI / Ollama
 - API Key 使用 AES-GCM 加密存储，接口不回显
+- 可配置多个启用端点：按启用顺序尝试，429/5xx/网络错误自动切换，全部失败才报错
+- AI 任务先由 Planner 只读规划验证假设，再交给 Worker 执行；计划仅供参考，不替代证据
 - AI 只拥有受控工具，不提供任意 shell
 - 所有 URL/主机操作仍经过范围校验
 
