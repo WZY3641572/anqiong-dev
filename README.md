@@ -40,6 +40,7 @@
 | 爬虫与前端分析 | 同源爬虫、JS 端点提取、硬编码密钥/Token 识别（AK、sk、Google、GitHub、JWT） |
 | 子域枚举 | 内置 80+ 常见子域字典，自动校验授权范围并纳入扫描 |
 | 漏洞检测 | 28 个内置检查：源码/配置/备份泄露、目录浏览、Actuator、Swagger、Druid、pprof、Docker API、Elasticsearch、CORS、安全响应头、Cookie 属性、GraphQL、Basic/表单弱口令、Shiro/ThinkPHP 指纹、管理入口、TLS、敏感构建文件、反射 XSS、报错 SQLi、路径穿越、开放重定向、WAF 识别 |
+| 漏洞复核 | 独立复核状态（未复核 / 已独立验证 / 本轮未复现 / 待补证）、复核说明与复核人/时间留痕；报告输出复核计数与逐条结论 |
 | 外部模板 | Nuclei JSONL 适配器（安装后可选启用） |
 | AI 智能体 | OpenAI 兼容接口；工具：资产/漏洞查询、HTTP 请求、端口/路径扫描、内置检查、记录漏洞、笔记、提交结论 |
 | 实时协同 | SSE 日志、进度、漏洞、报告事件；任务停止 / 复测 / 重新研判 |

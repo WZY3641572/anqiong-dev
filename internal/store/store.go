@@ -57,6 +57,16 @@ func Open(dataDir, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("migrate findings.evidence_hash: %w", err)
 	}
 	for _, c := range []struct{ name, ddl string }{
+		{"review_status", "TEXT NOT NULL DEFAULT 'pending'"},
+		{"review_note", "TEXT NOT NULL DEFAULT ''"},
+		{"reviewed_by", "TEXT NOT NULL DEFAULT ''"},
+		{"reviewed_at", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := s.ensureColumn("findings", c.name, c.ddl); err != nil {
+			return nil, fmt.Errorf("migrate findings.%s: %w", c.name, err)
+		}
+	}
+	for _, c := range []struct{ name, ddl string }{
 		{"mandate_strength", "TEXT NOT NULL DEFAULT 'active'"},
 		{"mandate_expires_at", "TEXT NOT NULL DEFAULT ''"},
 		{"path_scoped", "INTEGER NOT NULL DEFAULT 0"},
@@ -671,7 +681,7 @@ func (s *Store) ListFindings(projectID, taskID, severity, status, query string, 
 		args = append(args, q, q, q)
 	}
 	args = append(args, limit)
-	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,created_at
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,review_status,review_note,reviewed_by,reviewed_at,created_at
 		FROM findings WHERE `+strings.Join(clauses, " AND ")+` ORDER BY CASE severity
 		WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, created_at DESC LIMIT ?`, args...)
 	if err != nil {
@@ -683,7 +693,8 @@ func (s *Store) ListFindings(projectID, taskID, severity, status, query string, 
 		var f model.Finding
 		var created string
 		if err := rows.Scan(&f.ID, &f.ProjectID, &f.TaskID, &f.AssetID, &f.CheckID, &f.Title, &f.Severity, &f.Category,
-			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.EvidenceHash, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status, &created); err != nil {
+			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.EvidenceHash, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status,
+			&f.ReviewStatus, &f.ReviewNote, &f.ReviewedBy, &f.ReviewedAt, &created); err != nil {
 			return nil, err
 		}
 		f.CreatedAt = ts(created)
@@ -707,7 +718,7 @@ func (s *Store) GetFinding(findingID string) (*model.Finding, error) {
 }
 
 func (s *Store) ListFindingsByID(findingID string) ([]*model.Finding, error) {
-	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,created_at
+	rows, err := s.db.Query(`SELECT id,project_id,task_id,asset_id,check_id,title,severity,category,url,description,evidence,request,response,evidence_hash,remediation,next_step,cvss,status,review_status,review_note,reviewed_by,reviewed_at,created_at
 		FROM findings WHERE id=?`, findingID)
 	if err != nil {
 		return nil, err
@@ -718,7 +729,8 @@ func (s *Store) ListFindingsByID(findingID string) ([]*model.Finding, error) {
 		var f model.Finding
 		var created string
 		if err := rows.Scan(&f.ID, &f.ProjectID, &f.TaskID, &f.AssetID, &f.CheckID, &f.Title, &f.Severity, &f.Category,
-			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.EvidenceHash, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status, &created); err != nil {
+			&f.URL, &f.Description, &f.Evidence, &f.Request, &f.Response, &f.EvidenceHash, &f.Remediation, &f.NextStep, &f.CVSS, &f.Status,
+			&f.ReviewStatus, &f.ReviewNote, &f.ReviewedBy, &f.ReviewedAt, &created); err != nil {
 			return nil, err
 		}
 		f.CreatedAt = ts(created)
@@ -732,6 +744,13 @@ func (s *Store) ListFindingsByID(findingID string) ([]*model.Finding, error) {
 
 func (s *Store) UpdateFindingStatus(findingID, status string) error {
 	return s.exec("UPDATE findings SET status=? WHERE id=?", status, findingID)
+}
+
+// UpdateFindingReview 记录一次独立复核结论。复核说明由人工填写，
+// 用于区分「原始发现」与「后续独立复现」。
+func (s *Store) UpdateFindingReview(findingID, status, note, reviewer string) error {
+	return s.exec(`UPDATE findings SET review_status=?, review_note=?, reviewed_by=?, reviewed_at=? WHERE id=?`,
+		status, note, reviewer, now(), findingID)
 }
 
 func (s *Store) Counts(projectID, taskID string) (model.TaskCounts, error) {

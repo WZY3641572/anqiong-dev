@@ -98,6 +98,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/findings/{id}", s.auth(s.handleGetFinding))
 	m.HandleFunc("PATCH /api/findings/{id}", s.auth(s.handleUpdateFinding))
 	m.HandleFunc("GET /api/findings/{id}/verify", s.auth(s.handleVerifyFindingEvidence))
+	m.HandleFunc("POST /api/findings/{id}/review", s.auth(s.handleReviewFinding))
 	m.HandleFunc("GET /api/findings", s.auth(s.handleAllFindings))
 	m.HandleFunc("GET /api/assets", s.auth(s.handleAllAssets))
 

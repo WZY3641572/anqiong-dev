@@ -1,0 +1,12 @@
+[
+  { "name": "2024 网鼎杯半决赛渗透赛", "flags": 18, "tags": ["APK", "弱口令", "SQLi", "上传", "SUID", "XSS", "内网", "CVE"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/2024网鼎杯半决赛渗透赛/writeup.md" },
+  { "name": "2025 上海网络安全测评能手渗透赛", "flags": 6, "tags": ["Web", "内网", "提权", "凭据复用"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/wp20250507-2025上海网络安全测评能手渗透赛/writeup.md" },
+  { "name": "LMB 菠菜渗透赛", "flags": 26, "tags": ["Web", "上传", "内网", "代理", "提权", "域"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/writeup-LMB菠菜渗透赛/writeup.md" },
+  { "name": "湖南工业渗透赛", "flags": 14, "tags": ["Web", "内网", "CVE", "提权"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/writeup-湖南工业渗透赛/writeup.md" },
+  { "name": "建行集团 金科杯 渗透赛", "flags": 1, "tags": ["Web", "定向", "业务逻辑"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/writeup-建行集团“金科杯”渗透赛/writeup.md" },
+  { "name": "农发行招聘渗透赛", "flags": 6, "tags": ["Web", "弱口令", "内网", "提权"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/writeup-农发行招聘渗透赛/writeup.md" },
+  { "name": "西安卫测渗透赛", "flags": 9, "tags": ["Web", "内网", "代理", "凭据复用"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/writeup-西安卫测渗透赛/writeup.md" },
+  { "name": "中国移动渗透赛", "flags": 8, "tags": ["Web", "内网", "CVE", "横向"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/writeup-中国移动渗透赛/writeup.md" },
+  { "name": "中国移动运维赛", "flags": 8, "tags": ["运维", "Web", "内网", "提权"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/writeup-中国移动运维赛/writeup.md" },
+  { "name": "佛山启沅杯渗透赛", "flags": 16, "tags": ["Web", "上传", "内网", "域", "CVE"], "path": "H:/ai/ai自动渗透测试/1.渗透赛&运维赛标准化过程/writeup-佛山启沅杯渗透赛/writeup/writeup.md" }
+]

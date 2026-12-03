@@ -18,6 +18,14 @@ const (
 	FindingIgnored   = "ignored"
 )
 
+// 独立复核状态：把「确认漏洞」与「独立复现」分开，避免原始发现自证。
+const (
+	FindingReviewPending       = "pending"
+	FindingReviewVerified      = "verified"
+	FindingReviewNotReproduced = "not_reproduced"
+	FindingReviewNeedsEvidence = "needs_evidence"
+)
+
 type User struct {
 	ID           string    `json:"id"`
 	Username     string    `json:"username"`
@@ -139,24 +147,30 @@ type Asset struct {
 }
 
 type Finding struct {
-	ID           string    `json:"id"`
-	ProjectID    string    `json:"project_id"`
-	TaskID       string    `json:"task_id"`
-	AssetID      string    `json:"asset_id"`
-	CheckID      string    `json:"check_id"`
-	Title        string    `json:"title"`
-	Severity     string    `json:"severity"`
-	Category     string    `json:"category"`
-	URL          string    `json:"url"`
-	Description  string    `json:"description"`
-	Evidence     string    `json:"evidence"`
-	Request      string    `json:"request"`
-	Response     string    `json:"response"`
-	EvidenceHash string    `json:"evidence_hash,omitempty"`
-	Remediation  string    `json:"remediation"`
-	NextStep     string    `json:"next_step"`
-	CVSS         float64   `json:"cvss"`
-	Status       string    `json:"status"`
+	ID           string  `json:"id"`
+	ProjectID    string  `json:"project_id"`
+	TaskID       string  `json:"task_id"`
+	AssetID      string  `json:"asset_id"`
+	CheckID      string  `json:"check_id"`
+	Title        string  `json:"title"`
+	Severity     string  `json:"severity"`
+	Category     string  `json:"category"`
+	URL          string  `json:"url"`
+	Description  string  `json:"description"`
+	Evidence     string  `json:"evidence"`
+	Request      string  `json:"request"`
+	Response     string  `json:"response"`
+	EvidenceHash string  `json:"evidence_hash,omitempty"`
+	Remediation  string  `json:"remediation"`
+	NextStep     string  `json:"next_step"`
+	CVSS         float64 `json:"cvss"`
+	Status       string  `json:"status"`
+	// 独立复核闭环：复核状态、说明、复核人与时间。
+	// 原始发现不能自证；verified 需由独立请求/命令或新证据支撑。
+	ReviewStatus string    `json:"review_status"`
+	ReviewNote   string    `json:"review_note,omitempty"`
+	ReviewedBy   string    `json:"reviewed_by,omitempty"`
+	ReviewedAt   string    `json:"reviewed_at,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 }
 

@@ -121,6 +121,53 @@ func (s *Server) handleVerifyFindingEvidence(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+func (s *Server) handleReviewFinding(w http.ResponseWriter, r *http.Request) {
+	finding, err := s.st.GetFinding(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "漏洞不存在")
+		return
+	}
+	var in struct {
+		Status string `json:"status"`
+		Note   string `json:"note"`
+	}
+	if err := decode(r, &in); err != nil {
+		fail(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	switch in.Status {
+	case model.FindingReviewPending, model.FindingReviewVerified, model.FindingReviewNotReproduced, model.FindingReviewNeedsEvidence:
+	default:
+		fail(w, http.StatusBadRequest, "无效复核状态")
+		return
+	}
+	in.Note = strings.TrimSpace(in.Note)
+	if in.Status != model.FindingReviewPending && len([]rune(in.Note)) < 8 {
+		fail(w, http.StatusBadRequest, "复核说明至少 8 个字：请写明复现请求、命令输出或未复现原因")
+		return
+	}
+	if in.Status == model.FindingReviewVerified && finding.EvidenceHash == "" {
+		fail(w, http.StatusBadRequest, "该发现没有可校验的原始证据，不能标记为已独立验证")
+		return
+	}
+	user := currentUser(r)
+	reviewer := ""
+	if user != nil {
+		reviewer = user.Username
+	}
+	if err := s.st.UpdateFindingReview(finding.ID, in.Status, in.Note, reviewer); err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "finding.review", finding.ID, in.Status)
+	updated, err := s.st.GetFinding(finding.ID)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (s *Server) handleUpdateFinding(w http.ResponseWriter, r *http.Request) {
 	finding, err := s.st.GetFinding(r.PathValue("id"))
 	if err != nil {

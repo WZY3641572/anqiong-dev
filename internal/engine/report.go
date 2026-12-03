@@ -99,6 +99,20 @@ func BuildReportDocument(project *model.Project, task *model.Task, reportID stri
 		fmt.Fprintf(&b, "| %s | %d |\n", severityName(sev), counts[sev])
 	}
 	b.WriteString("\n")
+	if len(findings) > 0 {
+		reviewCounts := map[string]int{}
+		for _, f := range findings {
+			status := f.ReviewStatus
+			if status == "" {
+				status = model.FindingReviewPending
+			}
+			reviewCounts[status]++
+		}
+		b.WriteString("### 独立复核\n\n")
+		fmt.Fprintf(&b, "未复核 %d 条、已独立验证 %d 条、本轮未复现 %d 条、待补证 %d 条。复核结论与原始发现分开记录，原始发现不能自证。\n\n",
+			reviewCounts[model.FindingReviewPending], reviewCounts[model.FindingReviewVerified],
+			reviewCounts[model.FindingReviewNotReproduced], reviewCounts[model.FindingReviewNeedsEvidence])
+	}
 
 	b.WriteString("## 三、资产清单\n\n")
 	if len(assets) == 0 {
@@ -194,6 +208,18 @@ func BuildReportDocument(project *model.Project, task *model.Task, reportID stri
 			fmt.Fprintf(&b, "- **CVSS**：%.1f\n", f.CVSS)
 		}
 		fmt.Fprintf(&b, "- **状态**：%s\n", statusName(f.Status))
+		fmt.Fprintf(&b, "- **复核结论**：%s\n", reviewName(f.ReviewStatus))
+		if f.ReviewedBy != "" || f.ReviewedAt != "" {
+			who := fallback(f.ReviewedBy, "未记录")
+			when := f.ReviewedAt
+			if when == "" {
+				when = "未记录"
+			}
+			fmt.Fprintf(&b, "- **复核人 / 时间**：%s / %s\n", who, when)
+		}
+		if f.ReviewNote != "" {
+			fmt.Fprintf(&b, "\n> **复核说明**：%s\n\n", strings.ReplaceAll(f.ReviewNote, "\n", " "))
+		}
 		hash := f.EvidenceHash
 		if hash == "" {
 			hash = model.EvidenceDigest(f)
@@ -401,6 +427,19 @@ func statusName(s string) string {
 		return "已忽略"
 	default:
 		return "待复核"
+	}
+}
+
+func reviewName(s string) string {
+	switch s {
+	case model.FindingReviewVerified:
+		return "已独立验证"
+	case model.FindingReviewNotReproduced:
+		return "本轮未复现"
+	case model.FindingReviewNeedsEvidence:
+		return "待补证"
+	default:
+		return "未复核"
 	}
 }
 

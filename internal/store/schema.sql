@@ -99,6 +99,10 @@ CREATE TABLE IF NOT EXISTS findings (
 	next_step TEXT NOT NULL DEFAULT '',
 	cvss REAL NOT NULL DEFAULT 0,
 	status TEXT NOT NULL DEFAULT 'open',
+	review_status TEXT NOT NULL DEFAULT 'pending',
+	review_note TEXT NOT NULL DEFAULT '',
+	reviewed_by TEXT NOT NULL DEFAULT '',
+	reviewed_at TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
 );
 
