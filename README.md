@@ -146,12 +146,15 @@ go build -o bin\anqiong.exe .\cmd\anqiong
 
 | 服务 | Base URL 示例 | 模型示例 |
 | --- | --- | --- |
+| 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` | `glm-5.3-flash` |
 | DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
 | 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` |
 | OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
 | Ollama | `http://127.0.0.1:11434/v1` | `qwen2.5:14b` |
 
 API Key 使用 AES-GCM 加密存储，接口永不回显。智能体只拥有受控工具，所有 URL 与主机操作都经过项目范围校验。
+
+> 推理模型（如 `glm-5.3-flash`）会先用隐藏 `reasoning_content` 消耗输出预算。平台已针对此类模型做自动预算重试（Planner 从 4096 起，耗尽时翻倍重试），无需手动调参。
 
 #### 本地 Ollama（无需外部 Key）
 
@@ -169,6 +172,24 @@ ollama pull qwen2.5:3b
 ```
 
 平台添加端点：`http://127.0.0.1:11434/v1`，模型 `qwen2.5:3b`，API Key 留空。3B 模型在纯 CPU 上即可运行，适合离线靶场研判；有 GPU 或更强机器可切换 `qwen2.5:7b` 等模型。Windows 脚本会注册计划任务 `Anqiong-Ollama`，登录后自动启动。
+
+### API Token（CI/CD 集成）
+
+管理员可在「设置」创建 scoped Bearer Token，供外部系统 / CI 流水线调用平台 API，无需 Cookie 会话：
+
+```bash
+# 创建（仅管理员；明文只返回一次）
+curl -X POST http://127.0.0.1:8787/api/tokens \
+  -H "Cookie: anqiong_session=<管理员会话>" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"CI流水线","scope":"write","expires_at":"2027-01-01T00:00:00Z"}'
+# 返回 {"token":"anq_xxxx...", "prefix":"anq_xxxx", ...}
+
+# 用 Bearer 调用任意 API
+curl -H "Authorization: Bearer anq_xxxx..." http://127.0.0.1:8787/api/projects
+```
+
+三种 scope：`read`（只读，写操作 403）、`write`（业务读写，推荐 CI 用）、`admin`（管理接口）。令牌哈希落库、明文不可恢复，支持过期与撤销，`last_used_at` 记录最近调用时间。
 
 ## 靶场
 

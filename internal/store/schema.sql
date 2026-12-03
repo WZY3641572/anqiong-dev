@@ -329,3 +329,20 @@ CREATE TABLE IF NOT EXISTS intents (
 
 CREATE INDEX IF NOT EXISTS idx_intents_project ON intents(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intents_task ON intents(task_id);
+
+-- API Token：scoped Bearer token，供 CI/CD 与外部集成调用。
+-- 仅保存 token 的哈希（与会话同一 hashToken 算法），明文只在创建时返回一次。
+CREATE TABLE IF NOT EXISTS api_tokens (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	prefix TEXT NOT NULL DEFAULT '',
+	scope TEXT NOT NULL DEFAULT 'read',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	last_used_at TEXT NOT NULL DEFAULT '',
+	expires_at TEXT NOT NULL DEFAULT '',
+	revoked INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);

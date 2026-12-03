@@ -25,7 +25,11 @@ import (
 
 type ctxKey string
 
-const userKey ctxKey = "user"
+const (
+	userKey       ctxKey = "user"
+	tokenScopeKey ctxKey = "token_scope"
+	tokenIDKey    ctxKey = "token_id"
+)
 
 type Server struct {
 	cfg       *config.Config
@@ -147,6 +151,10 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/settings", s.auth(s.handleGetSettings))
 	m.HandleFunc("PUT /api/settings", s.auth(s.handleUpdateSettings))
 	m.HandleFunc("GET /api/tools", s.auth(s.handleTools))
+	m.HandleFunc("GET /api/tokens", s.admin(s.handleListTokens))
+	m.HandleFunc("POST /api/tokens", s.admin(s.handleCreateToken))
+	m.HandleFunc("POST /api/tokens/{id}/revoke", s.admin(s.handleRevokeToken))
+	m.HandleFunc("DELETE /api/tokens/{id}", s.admin(s.handleDeleteToken))
 
 	m.HandleFunc("GET /api/lab/scenarios", s.auth(s.handleListLab))
 	m.HandleFunc("POST /api/lab/scenarios/{id}/start", s.auth(s.handleStartLab))
@@ -185,6 +193,32 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		// Bearer API Token（供 CI/CD 与外部集成）；Cookie 会话保持原行为。
+		if authz := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(authz), "bearer ") {
+			plain := strings.TrimSpace(authz[7:])
+			tok, err := s.st.ResolveAPIToken(plain)
+			if err != nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "API Token 无效: " + err.Error()})
+				return
+			}
+			// Token 以创建者身份执行，但没有真人会话；role 以 token scope 约束。
+			role := "operator"
+			if tok.Scope == "admin" {
+				role = "admin"
+			}
+			// 只读 token 只能做安全的方法；写操作需要 write/admin scope。
+			if tok.Scope == "read" && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+				fail(w, http.StatusForbidden, "只读 Token 不能执行写操作")
+				return
+			}
+			user := &model.User{ID: tok.CreatedBy, Username: "token:" + tok.Prefix, Role: role}
+			ctx = context.WithValue(ctx, tokenScopeKey, tok.Scope)
+			ctx = context.WithValue(ctx, tokenIDKey, tok.ID)
+			ctx = context.WithValue(ctx, userKey, user)
+			next(w, r.WithContext(ctx))
+			return
+		}
 		cookie, err := r.Cookie("anqiong_session")
 		if err != nil || cookie.Value == "" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录"})
@@ -204,7 +238,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 				}
 			}
 		}
-		ctx := context.WithValue(r.Context(), userKey, user)
+		ctx = context.WithValue(ctx, userKey, user)
 		next(w, r.WithContext(ctx))
 	}
 }

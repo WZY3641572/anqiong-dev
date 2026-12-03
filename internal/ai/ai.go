@@ -111,7 +111,10 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 		{Role: "system", Content: system},
 		{Role: "user", Content: plannerPrompt},
 	}
-	if planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 1600}, logf); planErr != nil {
+	// 推理模型（glm-5.3-flash 等）会先用隐藏 reasoning 消耗预算；1600 会被
+	// 推理吃满导致 content 为空，4096 是实测可用下限。仍不足时 completeWithFallback
+	// 会自动用翻倍预算重试一次。
+	if planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 4096}, logf); planErr != nil {
 		logf("warn", "Planner 前置规划失败，退回单 Agent 流程：%v", planErr)
 	} else if plan := strings.TrimSpace(planResult.Message.Content); plan != "" {
 		plan = guardPlan(plan, caps)

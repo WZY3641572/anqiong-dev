@@ -34,6 +34,20 @@ type User struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
+// APIToken 是供 CI/CD 与外部集成使用的 scoped Bearer 令牌。
+// 明文只在创建时返回，持久化的只有哈希。
+type APIToken struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	Scope      string     `json:"scope"`
+	CreatedBy  string     `json:"created_by"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	Revoked    bool       `json:"revoked"`
+}
+
 type ScopeDenial struct {
 	ID        int64     `json:"id"`
 	TaskID    string    `json:"task_id"`

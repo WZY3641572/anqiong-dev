@@ -1,5 +1,36 @@
 # 更新日志
 
+## 2.8.0（2026-12-03）
+
+开源/闭源竞品对比 + GLM 官方 API 全功能测试驱动的能力升级：开放 API（解锁 CI/CD）。
+
+### 新增
+
+- **API Token（scoped Bearer）**：新增 `api_tokens` 表与 `POST/GET /api/tokens`、`POST /api/tokens/{id}/revoke`、`DELETE /api/tokens/{id}`（均仅管理员）。令牌格式 `anq_<64 hex>`，明文只在创建响应返回一次，库里只存 SHA-256 哈希（与会话同一算法），并记录 8 位前缀便于识别。
+- **三种 scope**：`read`（仅 GET/HEAD/OPTIONS，写操作返回 403）、`write`（可读写业务 API）、`admin`（可执行管理 API）。Token 以创建者身份注入请求上下文，审计日志可追溯。
+- **过期与撤销**：支持 RFC3339 `expires_at`，到期自动失效；`last_used_at` 每次调用落库，便于发现闲置/泄露令牌。
+- **CI/CD 集成**：外部系统可用 `Authorization: Bearer anq_xxx` 调用平台 API，无需 Cookie 会话；配合 `write` scope 可触发扫描、复核、生成报告。
+- **测试**：`TestAPITokenLifecycle`（创建/解析/过期/撤销/列表不含明文）、`TestBearerReadOnlyScopeBlocked`（只读 GET 放行、POST 403）、`TestBearerInvalidTokenRejected`、`TestCreateTokenReturnsPlainOnce`。
+
+### 说明
+
+- 只读 token 的越权拦截在鉴权中间件统一按 HTTP 方法执行，覆盖所有写接口，不依赖逐个路由标注。
+- Token 明文不可恢复，丢失后需撤销重建；建议为 CI 场景单独创建 write token 并设置过期时间。
+
+## 2.7.3（2026-12-03）
+
+GLM 官方 API 全功能端到端测试驱动的修复：推理模型下 Planner 稳定可用。
+
+### 修复
+
+- **推理模型预算耗尽导致 Planner 必然失败（P0）**：`glm-5.3-flash` 等推理模型会先用隐藏 `reasoning_content` 消耗输出预算；原 Planner 固定 `MaxTokens=1600`，实测 1600 全部被 reasoning 吃掉、`content` 为空，Planner 每次都退回单 Agent，意图闸门链路无法跑通。修复：① Planner 预算提到 4096（实测可用下限）；② `complete` 用 `ErrReasoningBudget` 哨兵错误标记空内容；③ `completeWithFallback` 对该错误自动用翻倍预算（最低 4096、上限 32768）重试同一端点一次。普通模型与非预算类错误行为不变。
+- 端到端实测：28 资产 / 27 漏洞 / 0 缺报文 / 报告 40KB、复核闸门 409→200、证据校验 valid、事实与能力 API 正常；GLM 推理模型 Planner 修复后可直接产出结构化计划。
+
+### 新增测试
+
+- `TestReasoningBudgetAutoRetry`：模拟首次预算耗尽、翻倍后返回内容。
+- `TestRetryBudgetFloor`：校验预算翻倍下限 4096 与上限 32768。
+
 ## 2.7.2（2026-12-03）
 
 把 2.7.1 的“计划级阻断”推进到持久化意图和工具执行前检查。

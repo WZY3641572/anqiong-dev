@@ -87,12 +87,31 @@ func (r *Runner) complete(ctx context.Context, p *model.ProviderSecret, opts Cha
 		return nil, fmt.Errorf("模型未返回结果")
 	}
 	// A reasoning model can burn the whole budget on hidden reasoning and
-	// return an empty content with no tool calls. Surface it instead of
-	// silently persisting an empty analysis.
+	// return an empty content with no tool calls. Surface a typed error so the
+	// fallback layer can retry once with a larger budget instead of silently
+	// persisting an empty analysis.
 	if strings.TrimSpace(res.Message.Content) == "" && len(res.Message.ToolCalls) == 0 && res.CompletionTokens > 0 {
-		return nil, fmt.Errorf("模型返回空内容（已消耗 %d 输出 tokens，可能被 max_tokens 截断；推理模型请提高输出上限）", res.CompletionTokens)
+		return nil, fmt.Errorf("%w: 已消耗 %d 输出 tokens（可能被 max_tokens 截断；推理模型请提高输出上限）", ErrReasoningBudget, res.CompletionTokens)
 	}
 	return res, nil
+}
+
+// ErrReasoningBudget marks a response where the output budget was consumed by
+// hidden reasoning and no visible content or tool call was produced.
+var ErrReasoningBudget = errors.New("推理预算耗尽，模型未返回可见内容")
+
+// retryBudget computes the enlarged output budget for a reasoning-model retry.
+// It at least doubles the original budget and never drops below 4096, which is
+// enough for glm-5.3-flash style models to finish reasoning and emit JSON.
+func retryBudget(current int) int {
+	next := current * 2
+	if next < 4096 {
+		next = 4096
+	}
+	if next > 32768 {
+		next = 32768
+	}
+	return next
 }
 
 // completeWithFallback 按启用顺序尝试模型端点。429/5xx/网络错误会切到下一个；
@@ -111,6 +130,17 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 			logf("warn", "模型切换到备用端点 %s（%s）", p.Name, p.Model)
 		}
 		res, err := r.complete(ctx, p, opts)
+		// 推理模型（如 glm-5.3-flash）会先用隐藏 reasoning 消耗预算，
+		// 小预算下 content 为空。自动用翻倍预算重试同一端点一次，
+		// 避免 Planner/Worker 因推理模型特性整体失败。
+		if errors.Is(err, ErrReasoningBudget) {
+			retryOpts := opts
+			retryOpts.MaxTokens = retryBudget(opts.MaxTokens)
+			if logf != nil {
+				logf("warn", "端点 %s 推理预算耗尽，用 %d tokens 重试", p.Name, retryOpts.MaxTokens)
+			}
+			res, err = r.complete(ctx, p, retryOpts)
+		}
 		if err == nil {
 			if i > 0 && logf != nil {
 				logf("ai", "备用端点 %s 调用成功", p.Name)

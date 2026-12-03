@@ -140,3 +140,70 @@ func TestGuardPlanBlocksExpiredCapability(t *testing.T) {
 		t.Fatalf("active-capability hypothesis should not be blocked: %+v", doc.Hypotheses[1])
 	}
 }
+
+func TestReasoningBudgetAutoRetry(t *testing.T) {
+	var mu sync.Mutex
+	var budgets []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		mu.Lock()
+		budgets = append(budgets, req.MaxTokens)
+		n := len(budgets)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			// 第一次：推理预算耗尽，content 为空，completion tokens 被 reasoning 吃满。
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"completion_tokens":1600,"total_tokens":1700,"completion_tokens_details":{"reasoning_tokens":1600}}}`)
+			return
+		}
+		// 第二次（更大预算）：正常返回内容。
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"规划结果"},"finish_reason":"stop"}],"usage":{"completion_tokens":50,"total_tokens":100}}`)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := &model.Provider{Name: "reasoning", Kind: "openai", BaseURL: server.URL, Model: "reasoning-model", Temperature: 0.2, Enabled: true}
+	if err := st.CreateProvider(p, "test-key"); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st, hub: events.NewHub()}
+	var logs []string
+	res, err := r.completeWithFallback(context.Background(), ChatOptions{
+		Messages: []ChatMessage{{Role: "user", Content: "测试"}}, MaxTokens: 1600,
+	}, func(level, format string, args ...any) { logs = append(logs, format) })
+	if err != nil {
+		t.Fatalf("auto retry failed: %v", err)
+	}
+	if strings.TrimSpace(res.Message.Content) != "规划结果" {
+		t.Fatalf("unexpected content: %q", res.Message.Content)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(budgets) != 2 {
+		t.Fatalf("expected 2 calls (initial + retry), got %d", len(budgets))
+	}
+	if budgets[0] != 1600 || budgets[1] < 4096 {
+		t.Fatalf("retry budget not enlarged: %v", budgets)
+	}
+}
+
+func TestRetryBudgetFloor(t *testing.T) {
+	if got := retryBudget(1600); got < 4096 {
+		t.Fatalf("retryBudget(1600) = %d, want >= 4096", got)
+	}
+	if got := retryBudget(4096); got != 8192 {
+		t.Fatalf("retryBudget(4096) = %d, want 8192", got)
+	}
+	if got := retryBudget(65536); got > 32768 {
+		t.Fatalf("retryBudget should cap at 32768, got %d", got)
+	}
+}
