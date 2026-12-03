@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"anqiong/internal/model"
+	"anqiong/internal/store"
 )
 
 func testProvider(kind, base string) *model.ProviderSecret {
@@ -103,6 +105,47 @@ func TestAnthropic(t *testing.T) {
 	}
 	if result.Message.Content != "ok" || len(result.Message.ToolCalls) != 1 || result.Message.ToolCalls[0].Function.Name != "get_findings" {
 		t.Fatalf("unexpected result %+v", result.Message)
+	}
+}
+
+func TestCompleteWithFallback(t *testing.T) {
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"message":"quota exceeded"}}`)
+	}))
+	defer bad.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"fallback ok"},"finish_reason":"stop"}],"usage":{"total_tokens":3}}`)
+	}))
+	defer good.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p1 := testProvider("openai", bad.URL)
+	p1.Name = "bad-429"
+	p1.Enabled = true
+	p2 := testProvider("openai", good.URL)
+	p2.Name = "good"
+	p2.Enabled = true
+	if err := st.CreateProvider(&p1.Provider, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if err := st.CreateProvider(&p2.Provider, "k2"); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st}
+	res, err := r.completeWithFallback(context.Background(), ChatOptions{Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Message.Content != "fallback ok" {
+		t.Fatalf("unexpected fallback result: %+v", res.Message)
 	}
 }
 

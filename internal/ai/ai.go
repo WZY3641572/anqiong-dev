@@ -80,8 +80,7 @@ func (r *Runner) TestProvider(ctx context.Context, p *model.ProviderSecret) erro
 }
 
 func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *model.Task, logf func(level, format string, args ...any)) (string, error) {
-	provider, err := r.st.FirstEnabledProvider()
-	if err != nil {
+	if _, err := r.st.EnabledProviders(); err != nil {
 		return "", fmt.Errorf("未配置可用模型，请在「设置 → 模型」添加 OpenAI 兼容端点")
 	}
 	scope, err := scan.NewScope(project)
@@ -101,6 +100,26 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 		{Role: "system", Content: system},
 		{Role: "user", Content: situation},
 	}
+	// Planner 前置规划：只读态势，不调用工具、不发请求；输出结构化假设交给 Worker 执行。
+	plannerPrompt := situation + "\n\n你现在是 Planner，只做规划，不调用工具、不发任何请求。请基于以上态势输出最多 5 个验证假设，严格输出 JSON：" +
+		`{"hypotheses":[{"priority":1,"goal":"要验证什么","precondition":"需要什么身份/状态/入口","action":"下一步具体动作","stop_condition":"什么情况下停止","negative_control":"用什么对照证明不是误报"}],"gaps":["缺少的证据"]}` +
+		"\n只输出 JSON，不要 Markdown 代码块。信息不足时把缺口写进 gaps，不要编造资产或漏洞。"
+	plannerMessages := []ChatMessage{
+		{Role: "system", Content: system},
+		{Role: "user", Content: plannerPrompt},
+	}
+	if planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 1400}, logf); planErr != nil {
+		logf("warn", "Planner 前置规划失败，退回单 Agent 流程：%v", planErr)
+	} else if plan := strings.TrimSpace(planResult.Message.Content); plan != "" {
+		logf("ai", "Planner 已生成前置计划（%d 字）", len(plan))
+		messages = append(messages, ChatMessage{
+			Role:    "user",
+			Content: "【Planner 前置计划（仅供执行参考，不是已验证事实；执行中发现与证据冲突时以证据为准）】\n" + plan,
+		})
+		r.hub.Publish(model.Event{Type: "ai", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{
+			"stage": "planner", "plan": truncate(plan, 2000),
+		}})
+	}
 	registry := r.tools(scope, project, task, logf)
 	var finalSummary string
 	turns := 0
@@ -112,12 +131,12 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 		}
 		turns++
 		logf("ai", "智能体第 %d 轮推理...", turns)
-		result, err := r.complete(ctx, provider, ChatOptions{
+		result, err := r.completeWithFallback(ctx, ChatOptions{
 			Messages:   messages,
 			Tools:      registry.Definitions(),
 			ToolChoice: "auto",
 			MaxTokens:  4096,
-		})
+		}, logf)
 		if err != nil {
 			return finalSummary, err
 		}
@@ -161,7 +180,7 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 			Role:    "user",
 			Content: "请立即停止调用工具，基于当前已经获得的信息直接输出最终中文研判结论，包含：攻击面摘要、关键风险、可形成的攻击链、人工验证建议、修复优先级。不要输出工具调用。",
 		})
-		if resp, err := r.complete(ctx, provider, ChatOptions{Messages: messages, MaxTokens: 1800}); err == nil {
+		if resp, err := r.completeWithFallback(ctx, ChatOptions{Messages: messages, MaxTokens: 1800}, logf); err == nil {
 			finalSummary = strings.TrimSpace(resp.Message.Content)
 		}
 	}

@@ -992,6 +992,38 @@ func (s *Store) FirstEnabledProvider() (*model.ProviderSecret, error) {
 	return s.GetProvider(pid)
 }
 
+// EnabledProviders 返回全部启用端点，供任务级模型池按顺序失败切换。
+func (s *Store) EnabledProviders() ([]*model.ProviderSecret, error) {
+	rows, err := s.db.Query("SELECT id FROM providers WHERE enabled=1 ORDER BY created_at ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]*model.ProviderSecret, 0, len(ids))
+	for _, id := range ids {
+		p, err := s.GetProvider(id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil, ErrNotFound
+	}
+	return out, nil
+}
+
 func (s *Store) DeleteProvider(id string) error {
 	return s.exec("DELETE FROM providers WHERE id=?", id)
 }

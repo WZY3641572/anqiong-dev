@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,32 @@ import (
 
 	"anqiong/internal/model"
 )
+
+// APIError 保留上游状态码，供多模型失败切换判断是否值得换端点。
+type APIError struct {
+	Provider string
+	Status   int
+	Message  string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("%s 返回 HTTP %d: %s", e.Provider, e.Status, e.Message)
+}
+
+func retryableModelError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status == 429 || apiErr.Status >= 500
+	}
+	// 网络错误、超时、响应解析失败都值得换下一个端点再试一次。
+	return true
+}
 
 type ChatOptions struct {
 	Messages    []ChatMessage
@@ -66,6 +93,38 @@ func (r *Runner) complete(ctx context.Context, p *model.ProviderSecret, opts Cha
 		return nil, fmt.Errorf("模型返回空内容（已消耗 %d 输出 tokens，可能被 max_tokens 截断；推理模型请提高输出上限）", res.CompletionTokens)
 	}
 	return res, nil
+}
+
+// completeWithFallback 按启用顺序尝试模型端点。429/5xx/网络错误会切到下一个；
+// 鉴权/参数错误也继续尝试，避免某个坏端点拖死整个任务。
+func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, logf func(level, format string, args ...any)) (*ChatResult, error) {
+	providers, err := r.st.EnabledProviders()
+	if err != nil {
+		return nil, fmt.Errorf("未配置可用模型，请在「设置 → 模型」添加 OpenAI 兼容端点")
+	}
+	var failures []string
+	for i, p := range providers {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if i > 0 && logf != nil {
+			logf("warn", "模型切换到备用端点 %s（%s）", p.Name, p.Model)
+		}
+		res, err := r.complete(ctx, p, opts)
+		if err == nil {
+			if i > 0 && logf != nil {
+				logf("ai", "备用端点 %s 调用成功", p.Name)
+			}
+			return res, nil
+		}
+		failures = append(failures, fmt.Sprintf("%s: %v", p.Name, err))
+		if !retryableModelError(err) {
+			if logf != nil {
+				logf("warn", "端点 %s 返回不可重试错误，继续尝试其他端点：%v", p.Name, err)
+			}
+		}
+	}
+	return nil, fmt.Errorf("所有模型端点均失败：%s", strings.Join(failures, " | "))
 }
 
 func normalizeKind(kind string) string {
@@ -123,7 +182,7 @@ func (r *Runner) openAI(ctx context.Context, p *model.ProviderSecret, opts ChatO
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-		return nil, fmt.Errorf("模型接口返回 HTTP %d: %s", resp.StatusCode, truncate(string(data), 500))
+		return nil, &APIError{Provider: p.Name, Status: resp.StatusCode, Message: truncate(string(data), 500)}
 	}
 	if req.Stream {
 		return parseOpenAIStream(resp.Body, opts.OnDelta)
@@ -303,7 +362,7 @@ func (r *Runner) anthropic(ctx context.Context, p *model.ProviderSecret, opts Ch
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Anthropic 返回 HTTP %d: %s", resp.StatusCode, truncate(string(data), 500))
+		return nil, &APIError{Provider: p.Name, Status: resp.StatusCode, Message: truncate(string(data), 500)}
 	}
 	var out anthropicResponse
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -493,7 +552,7 @@ func (r *Runner) gemini(ctx context.Context, p *model.ProviderSecret, opts ChatO
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Gemini 返回 HTTP %d: %s", resp.StatusCode, truncate(string(data), 500))
+		return nil, &APIError{Provider: p.Name, Status: resp.StatusCode, Message: truncate(string(data), 500)}
 	}
 	var out geminiResponse
 	if err := json.Unmarshal(data, &out); err != nil {
