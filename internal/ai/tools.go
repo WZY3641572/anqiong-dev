@@ -68,6 +68,28 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		}
 		return nil
 	}
+	// 工具级能力闸门：只要本任务由 Planner 登记过意图，动作工具就必须带上
+	// 已经 start_intent 且依赖能力仍 active 的 intent_id。
+	intentGate := func(rawID string) error {
+		intents, err := r.st.ListIntents(project.ID, task.ID, 50)
+		if err != nil {
+			return fmt.Errorf("读取意图失败: %w", err)
+		}
+		if len(intents) == 0 {
+			return nil
+		}
+		if strings.TrimSpace(rawID) == "" {
+			return fmt.Errorf("本任务已有 Planner 意图，执行动作前必须传入 intent_id；先调用 start_intent")
+		}
+		in, err := r.st.GetIntent(strings.TrimSpace(rawID))
+		if err != nil || in.ProjectID != project.ID || in.TaskID != task.ID {
+			return fmt.Errorf("意图不存在或不属于当前任务")
+		}
+		if in.Status != model.IntentRunning {
+			return fmt.Errorf("意图 %s 当前状态为 %s，先调用 start_intent", in.Title, in.Status)
+		}
+		return r.intentDependencyError(in)
+	}
 
 	getAssets := func(kind string, limit int) ([]*model.Asset, error) {
 		if limit <= 0 || limit > 100 {
@@ -129,6 +151,92 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		return toJSON(findings), false, ""
 	}
 
+	reg.defs = append(reg.defs, toolDef("list_intents", "查询本任务的 Planner 意图及其状态。执行动作前先找对应 intent_id。",
+		map[string]any{"limit": map[string]any{"type": "integer"}}, nil))
+	reg.handlers["list_intents"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Limit int `json:"limit"`
+		}
+		_ = json.Unmarshal(args, &in)
+		limit := in.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+		intents, err := r.st.ListIntents(project.ID, task.ID, limit)
+		if err != nil {
+			return "ERROR: " + err.Error(), false, ""
+		}
+		return toJSON(intents), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("start_intent", "开始一条 Planner 意图。会重新检查 requires 能力；blocked/expired 能力会让意图转为 blocked，动作不得执行。",
+		map[string]any{"id": map[string]any{"type": "string"}}, []string{"id"}))
+	reg.handlers["start_intent"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(args, &in)
+		it, err := r.st.GetIntent(strings.TrimSpace(in.ID))
+		if err != nil || it.ProjectID != project.ID || it.TaskID != task.ID {
+			return "ERROR: 意图不存在或不属于当前任务", false, ""
+		}
+		if it.Status == model.IntentDone || it.Status == model.IntentFailed || it.Status == model.IntentAbandoned {
+			return "ERROR: 意图已经结束（" + it.Status + "）", false, ""
+		}
+		if err := r.intentDependencyError(it); err != nil {
+			it.Status = model.IntentBlocked
+			it.BlockedReason = err.Error()
+			_ = r.st.UpdateIntent(it)
+			if r.hub != nil {
+				r.hub.Publish(model.Event{Type: "intent", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{"id": it.ID, "status": it.Status, "reason": err.Error()}})
+			}
+			return "ERROR: 意图被能力闸门阻断: " + err.Error(), false, ""
+		}
+		it.Status = model.IntentRunning
+		it.BlockedReason = ""
+		if err := r.st.UpdateIntent(it); err != nil {
+			return "ERROR: 更新意图失败: " + err.Error(), false, ""
+		}
+		if r.hub != nil {
+			r.hub.Publish(model.Event{Type: "intent", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{"id": it.ID, "status": it.Status}})
+		}
+		logf("ai", "开始意图: %s", it.Title)
+		return "已开始意图 " + it.ID + "；调用动作工具时传入该 intent_id", false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("finish_intent", "结束一条意图，记录 done/failed/abandoned 与结论备注。",
+		map[string]any{
+			"id":     map[string]any{"type": "string"},
+			"status": map[string]any{"type": "string", "enum": []string{"done", "failed", "abandoned"}},
+			"note":   map[string]any{"type": "string"},
+		}, []string{"id", "status"}))
+	reg.handlers["finish_intent"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Note   string `json:"note"`
+		}
+		_ = json.Unmarshal(args, &in)
+		it, err := r.st.GetIntent(strings.TrimSpace(in.ID))
+		if err != nil || it.ProjectID != project.ID || it.TaskID != task.ID {
+			return "ERROR: 意图不存在或不属于当前任务", false, ""
+		}
+		status := strings.ToLower(strings.TrimSpace(in.Status))
+		if status != model.IntentDone && status != model.IntentFailed && status != model.IntentAbandoned {
+			return "ERROR: 状态只能是 done/failed/abandoned", false, ""
+		}
+		it.Status = status
+		it.Note = strings.TrimSpace(in.Note)
+		if err := r.st.UpdateIntent(it); err != nil {
+			return "ERROR: 更新意图失败: " + err.Error(), false, ""
+		}
+		if r.hub != nil {
+			r.hub.Publish(model.Event{Type: "intent", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{"id": it.ID, "status": it.Status}})
+		}
+		logf("ai", "结束意图[%s]: %s", status, it.Title)
+		return "意图已更新为 " + status, false, ""
+	}
+
 	reg.defs = append(reg.defs, toolDef("list_research", "查询项目事实与能力状态。执行动作前先看这里；blocked/expired 能力不能作为前提。",
 		map[string]any{"limit": map[string]any{"type": "integer"}}, nil))
 	reg.handlers["list_research"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
@@ -150,7 +258,12 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if len(state.Capabilities) > limit {
 			state.Capabilities = state.Capabilities[:limit]
 		}
-		return toJSON(map[string]any{"facts": state.Facts, "capabilities": state.Capabilities, "counts": state.FactStatus, "blocked_capabilities": state.Blocked}), false, ""
+		if len(state.Intents) > limit {
+			state.Intents = state.Intents[:limit]
+		}
+		return toJSON(map[string]any{"facts": state.Facts, "capabilities": state.Capabilities, "intents": state.Intents,
+			"counts": state.FactStatus, "intent_status": state.IntentStatus, "blocked_capabilities": state.Blocked,
+			"blocked_intents": state.BlockedPlans}), false, ""
 	}
 
 	reg.defs = append(reg.defs, toolDef("record_fact", "记录一条观察到的事实（observed）或已被证据推翻的事实（refuted）。不能自证 verified；verified 由人工复核。",
@@ -277,20 +390,25 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 
 	reg.defs = append(reg.defs, toolDef("http_request", "对授权范围内 URL 发起低风险 HTTP 请求（仅 GET/HEAD/OPTIONS/POST），用于验证指纹、未授权访问与信息泄露。",
 		map[string]any{
-			"method":  map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST"}},
-			"url":     map[string]any{"type": "string"},
-			"headers": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
-			"body":    map[string]any{"type": "string", "description": "POST body，最大 8KB"},
+			"method":    map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST"}},
+			"url":       map[string]any{"type": "string"},
+			"headers":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+			"body":      map[string]any{"type": "string", "description": "POST body，最大 8KB"},
+			"intent_id": map[string]any{"type": "string", "description": "本任务已有 Planner 意图时必填；先 start_intent"},
 		}, []string{"method", "url"}))
 	reg.handlers["http_request"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
-			Method  string            `json:"method"`
-			URL     string            `json:"url"`
-			Headers map[string]string `json:"headers"`
-			Body    string            `json:"body"`
+			Method   string            `json:"method"`
+			URL      string            `json:"url"`
+			Headers  map[string]string `json:"headers"`
+			Body     string            `json:"body"`
+			IntentID string            `json:"intent_id"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "ERROR: 参数错误", false, ""
+		}
+		if err := intentGate(in.IntentID); err != nil {
+			return "ERROR: 能力闸门: " + err.Error(), false, ""
 		}
 		method := strings.ToUpper(in.Method)
 		switch method {
@@ -319,16 +437,21 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 
 	reg.defs = append(reg.defs, toolDef("port_scan", "对授权范围内主机做 TCP 连接扫描，最多 200 个端口。",
 		map[string]any{
-			"host":  map[string]any{"type": "string"},
-			"ports": map[string]any{"type": "string", "description": "如 80,443,8000-8100 或 top"},
+			"host":      map[string]any{"type": "string"},
+			"ports":     map[string]any{"type": "string", "description": "如 80,443,8000-8100 或 top"},
+			"intent_id": map[string]any{"type": "string", "description": "本任务已有 Planner 意图时必填；先 start_intent"},
 		}, []string{"host"}))
 	reg.handlers["port_scan"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
-			Host  string `json:"host"`
-			Ports string `json:"ports"`
+			Host     string `json:"host"`
+			Ports    string `json:"ports"`
+			IntentID string `json:"intent_id"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "ERROR: 参数错误", false, ""
+		}
+		if err := intentGate(in.IntentID); err != nil {
+			return "ERROR: 能力闸门: " + err.Error(), false, ""
 		}
 		if err := scope.CheckHost(in.Host); err != nil {
 			return "ERROR: 越界拒绝: " + err.Error(), false, ""
@@ -367,13 +490,20 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 	}
 
 	reg.defs = append(reg.defs, toolDef("path_scan", "对授权范围内 Web 根地址做内置敏感路径探测（约 90 条路径）。",
-		map[string]any{"url": map[string]any{"type": "string"}}, []string{"url"}))
+		map[string]any{
+			"url":       map[string]any{"type": "string"},
+			"intent_id": map[string]any{"type": "string", "description": "本任务已有 Planner 意图时必填；先 start_intent"},
+		}, []string{"url"}))
 	reg.handlers["path_scan"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
-			URL string `json:"url"`
+			URL      string `json:"url"`
+			IntentID string `json:"intent_id"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "ERROR: 参数错误", false, ""
+		}
+		if err := intentGate(in.IntentID); err != nil {
+			return "ERROR: 能力闸门: " + err.Error(), false, ""
 		}
 		if err := scope.CheckURL(in.URL); err != nil {
 			return "ERROR: 越界拒绝: " + err.Error(), false, ""
@@ -393,18 +523,23 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 
 	reg.defs = append(reg.defs, toolDef("run_checks", "对授权范围内 URL 执行平台内置漏洞检查。checks 可留空表示全部安全检查。",
 		map[string]any{
-			"url":     map[string]any{"type": "string"},
-			"checks":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"timeout": map[string]any{"type": "integer", "description": "请求超时秒数"},
+			"url":       map[string]any{"type": "string"},
+			"checks":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"timeout":   map[string]any{"type": "integer", "description": "请求超时秒数"},
+			"intent_id": map[string]any{"type": "string", "description": "本任务已有 Planner 意图时必填；先 start_intent"},
 		}, []string{"url"}))
 	reg.handlers["run_checks"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
-			URL     string   `json:"url"`
-			Checks  []string `json:"checks"`
-			Timeout int      `json:"timeout"`
+			URL      string   `json:"url"`
+			Checks   []string `json:"checks"`
+			Timeout  int      `json:"timeout"`
+			IntentID string   `json:"intent_id"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "ERROR: 参数错误", false, ""
+		}
+		if err := intentGate(in.IntentID); err != nil {
+			return "ERROR: 能力闸门: " + err.Error(), false, ""
 		}
 		if err := scope.CheckURL(in.URL); err != nil {
 			return "ERROR: 越界拒绝: " + err.Error(), false, ""
@@ -455,6 +590,7 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			"remediation": map[string]any{"type": "string"},
 			"next_step":   map[string]any{"type": "string"},
 			"cvss":        map[string]any{"type": "number"},
+			"intent_id":   map[string]any{"type": "string", "description": "本任务已有 Planner 意图时必填；先 start_intent"},
 		}, []string{"title", "severity", "url", "evidence"}))
 	reg.handlers["record_finding"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
@@ -466,9 +602,13 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			Remediation string  `json:"remediation"`
 			NextStep    string  `json:"next_step"`
 			CVSS        float64 `json:"cvss"`
+			IntentID    string  `json:"intent_id"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "ERROR: 参数错误", false, ""
+		}
+		if err := intentGate(in.IntentID); err != nil {
+			return "ERROR: 能力闸门: " + err.Error(), false, ""
 		}
 		if in.Title == "" {
 			return "ERROR: 标题不能为空", false, ""
@@ -528,6 +668,37 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 	}
 
 	return reg
+}
+
+func (r *Runner) intentDependencyError(in *model.Intent) error {
+	if len(in.Requires) == 0 {
+		return nil
+	}
+	caps, err := r.st.ListCapabilities(in.ProjectID, "", 200)
+	if err != nil {
+		return fmt.Errorf("读取能力失败: %w", err)
+	}
+	for _, req := range in.Requires {
+		req = strings.TrimSpace(req)
+		if req == "" {
+			continue
+		}
+		var found *model.Capability
+		for _, c := range caps {
+			if strings.EqualFold(req, c.ID) || strings.EqualFold(req, c.Name) ||
+				(len(c.Name) > 2 && strings.Contains(strings.ToLower(req), strings.ToLower(c.Name))) {
+				found = c
+				break
+			}
+		}
+		if found == nil {
+			return fmt.Errorf("依赖能力不存在：%s", req)
+		}
+		if !found.Active() {
+			return fmt.Errorf("依赖能力 %s 已 %s", found.Name, found.EffectiveStatus())
+		}
+	}
+	return nil
 }
 
 func parseToolExpiry(raw string) (*time.Time, error) {

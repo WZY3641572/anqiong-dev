@@ -12,7 +12,7 @@ import (
 
 var severityOrder = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
-var Version = "2.7.1"
+var Version = "2.7.2"
 
 func severityName(s string) string {
 	switch s {
@@ -288,8 +288,8 @@ func BuildReportDocument(project *model.Project, task *model.Task, reportID stri
 	b.WriteString("\n\n")
 
 	b.WriteString("## 八、研究状态与能力\n\n")
-	if researchState == nil || (len(researchState.Facts) == 0 && len(researchState.Capabilities) == 0) {
-		b.WriteString("本次任务未记录结构化研究事实或能力状态。\n\n")
+	if researchState == nil || (len(researchState.Facts) == 0 && len(researchState.Capabilities) == 0 && len(researchState.Intents) == 0) {
+		b.WriteString("本次任务未记录结构化研究事实、能力或意图。\n\n")
 	} else {
 		b.WriteString("### 研究事实\n\n")
 		if len(researchState.Facts) == 0 {
@@ -326,6 +326,20 @@ func BuildReportDocument(project *model.Project, task *model.Task, reportID stri
 				fmt.Fprintf(&b, "\n> 共有 %d 个 blocked/expired 能力；依赖它们的计划应标记为阻断，需先重新获取能力。\n\n", researchState.Blocked)
 			}
 		}
+		b.WriteString("### Planner 意图\n\n")
+		if len(researchState.Intents) == 0 {
+			b.WriteString("（未记录）\n\n")
+		} else {
+			b.WriteString("| 状态 | 意图 | 依赖能力 | 动作 | 阻断原因 |\n| --- | --- | --- | --- | --- |\n")
+			for _, it := range researchState.Intents {
+				fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", intentStatusText(it.Status),
+					escapeCell(truncateText(it.Title, 100)), escapeCell(truncateText(strings.Join(it.Requires, ", "), 80)),
+					escapeCell(truncateText(it.Action, 100)), escapeCell(truncateText(it.BlockedReason, 80)))
+			}
+			if researchState.BlockedPlans > 0 {
+				fmt.Fprintf(&b, "\n> 共有 %d 条意图被能力闸门阻断；需先重新获取对应能力，再 start_intent。\n\n", researchState.BlockedPlans)
+			}
+		}
 	}
 
 	b.WriteString("## 九、说明\n\n")
@@ -360,6 +374,25 @@ func capabilityStatusText(s string) string {
 		return "已过期"
 	default:
 		return "未知"
+	}
+}
+
+func intentStatusText(s string) string {
+	switch s {
+	case model.IntentPlanned:
+		return "计划"
+	case model.IntentRunning:
+		return "执行中"
+	case model.IntentDone:
+		return "完成"
+	case model.IntentFailed:
+		return "失败"
+	case model.IntentAbandoned:
+		return "已放弃"
+	case model.IntentBlocked:
+		return "已阻断"
+	default:
+		return s
 	}
 }
 

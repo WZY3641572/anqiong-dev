@@ -339,14 +339,15 @@ async function loadProjectTab(project, stats) {
     } else if (tab === 'research') {
       const data = await api('/projects/' + project.id + '/research');
       if (!document.getElementById('project-tab-content')) return;
-      const facts = data.facts || [], caps = data.capabilities || [];
+      const facts = data.facts || [], caps = data.capabilities || [], intents = data.intents || [];
       const verified = facts.filter(function (f) { return f.status === 'verified'; }).length;
       const active = caps.filter(function (c) { return c.status === 'active'; }).length;
       const blocked = caps.filter(function (c) { return c.status !== 'active'; }).length;
+      const blockedIntents = intents.filter(function (i) { return i.status === 'blocked'; }).length;
       box.innerHTML = '<div class="stat-grid">' + statCard('spark', '研究事实', facts.length, '已复核 ' + verified, '', '') +
         statCard('key', '可用能力', active, '身份、会话与访问', 'green', '') +
         statCard('alert', '失效能力', blocked, 'blocked / expired', blocked ? 'red' : '', '') +
-        statCard('clock', '版本', facts.length ? (facts[0].version || 1) : 0, '事实修订计数', '', '') + '</div>' +
+        statCard('route', 'Planner 意图', intents.length, '阻断 ' + blockedIntents, blockedIntents ? 'red' : '', '') + '</div>' +
         '<div class="info-note mt-16"><b>能力纪律：</b>只有 active 的能力可以作为动作前提；blocked/expired 能力会被 Planner 标记为阻断。事实 verified 只能由人工复核，AI 只能记录 observed/refuted。</div>' +
         '<div class="toolbar mt-16"><span class="muted small">研究状态只记录结论与证据摘要，不保存明文口令或 token。</span><span class="spacer"></span><button class="btn btn-sm" id="res-fact-new">' + icon('plus') + ' 记录事实</button><button class="btn btn-sm btn-primary" id="res-cap-new">' + icon('key') + ' 记录能力</button></div>' +
         '<div class="card mt-12"><div class="card-head"><div class="card-title">' + icon('spark') + ' 研究事实</div><span class="tiny muted">v = 修订版本</span></div><div class="card-body tight">' +
@@ -370,7 +371,16 @@ async function loadProjectTab(project, stats) {
               [['active', '可用'], ['blocked', '阻断']].map(function (s) { return '<option value="' + s[0] + '"' + (c.status === s[0] ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
               (c.status === 'expired' ? '<option value="expired" selected>已过期</option>' : '') +
               '</select> <button class="btn btn-xs" data-cap-del="' + esc(c.id) + '">删除</button></td></tr>';
-          }).join('') + '</tbody></table></div>' : emptyBlock('还没有能力记录', '登录成功后记录身份/会话，Planner 才能给出依赖能力的验证顺序。', 'key')) + '</div></div>';
+          }).join('') + '</tbody></table></div>' : emptyBlock('还没有能力记录', '登录成功后记录身份/会话，Planner 才能给出依赖能力的验证顺序。', 'key')) + '</div></div>' +
+        '<div class="card mt-16"><div class="card-head"><div class="card-title">' + icon('route') + ' Planner 意图</div><span class="tiny muted">动作执行前必须 start_intent</span></div><div class="card-body tight">' +
+        (intents.length ? '<div class="table-wrap"><table class="table"><thead><tr><th>意图</th><th>状态</th><th>依赖能力</th><th>动作</th><th>更新</th></tr></thead><tbody>' +
+          intents.map(function (it) {
+            return '<tr><td><div class="cell-title">' + esc(it.title) + '</div><div class="cell-sub mono">' + esc(it.id) + '</div>' +
+              (it.blocked_reason ? '<div class="cell-sub" style="color:#fb7185">' + esc(it.blocked_reason) + '</div>' : '') +
+              (it.note ? '<div class="cell-sub">' + esc(it.note) + '</div>' : '') + '</td>' +
+              '<td>' + researchBadge(it.status) + '</td><td class="small">' + esc((it.requires || []).join(' / ') || '无') + '</td>' +
+              '<td class="small">' + esc(it.action || '—') + '</td><td class="muted small nowrap">' + fmtTime(it.updated_at) + '</td></tr>';
+          }).join('') + '</tbody></table></div>' : emptyBlock('还没有 Planner 意图', 'AI 任务规划后会自动登记；这里可以看到阻断原因与执行状态。', 'route')) + '</div></div>';
       const fn = document.getElementById('res-fact-new'); if (fn) fn.addEventListener('click', function () { openFactModal(project); });
       const cn = document.getElementById('res-cap-new'); if (cn) cn.addEventListener('click', function () { openCapabilityModal(project); });
       box.querySelectorAll('[data-fact-status]').forEach(function (sel) {
@@ -417,7 +427,8 @@ async function loadProjectTab(project, stats) {
 function researchBadge(status) {
   const map = {
     verified: ['已复核', '#34d399'], observed: ['观察', '#fbbf24'], refuted: ['已推翻', '#fb7185'], stale: ['已过期', '#94a3b8'],
-    active: ['可用', '#34d399'], blocked: ['已阻断', '#fb7185'], expired: ['已过期', '#94a3b8']
+    active: ['可用', '#34d399'], blocked: ['已阻断', '#fb7185'], expired: ['已过期', '#94a3b8'],
+    planned: ['计划', '#22d3ee'], running: ['执行中', '#3b82f6'], done: ['完成', '#34d399'], failed: ['失败', '#fb7185'], abandoned: ['已放弃', '#94a3b8']
   };
   const item = map[status] || [status || '未知', '#94a3b8'];
   return '<span class="badge" style="color:' + item[1] + ';border-color:' + item[1] + '55;background:' + item[1] + '18">' + item[0] + '</span>';

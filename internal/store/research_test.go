@@ -64,6 +64,37 @@ func TestResearchFactsAndCapabilities(t *testing.T) {
 		t.Fatalf("unexpected research counts: %+v", state)
 	}
 
+	in := &model.Intent{ProjectID: "p1", TaskID: "t1", Title: "验证越权", Action: "读取 /admin", Requires: []string{"后台管理员会话"}, Status: model.IntentBlocked, BlockedReason: "能力已过期"}
+	if err := st.InsertIntent(in); err != nil {
+		t.Fatal(err)
+	}
+	intents, err := st.ListIntents("p1", "t1", 20)
+	if err != nil || len(intents) != 1 || len(intents[0].Requires) != 1 {
+		t.Fatalf("intents=%d err=%v", len(intents), err)
+	}
+	in.Status = model.IntentRunning
+	if err := st.UpdateIntent(in); err != nil {
+		t.Fatal(err)
+	}
+	gotIntent, err := st.GetIntent(in.ID)
+	if err != nil || gotIntent.Status != model.IntentRunning {
+		t.Fatalf("intent update failed: %+v err=%v", gotIntent, err)
+	}
+	state, err = st.GetResearch("p1", "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.IntentStatus[model.IntentRunning] != 1 {
+		t.Fatalf("unexpected intent counts: %+v", state.IntentStatus)
+	}
+
+	if err := st.DeleteIntentsByTask("t1"); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := st.ListIntents("p1", "t1", 20); len(list) != 0 {
+		t.Fatalf("intents not deleted: %d", len(list))
+	}
+
 	if err := st.DeleteFact(f.ID); err != nil {
 		t.Fatal(err)
 	}

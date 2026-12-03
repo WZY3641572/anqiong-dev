@@ -13,6 +13,7 @@ import (
 
 	"anqiong/internal/events"
 	"anqiong/internal/model"
+	"anqiong/internal/scan"
 	"anqiong/internal/store"
 )
 
@@ -71,6 +72,46 @@ func TestPlannerPrePlanning(t *testing.T) {
 	}
 	if !strings.Contains(joined, "Planner 前置计划") || !strings.Contains(joined, "验证入口") {
 		t.Fatalf("worker did not receive planner context: %s", joined)
+	}
+	intents, err := st.ListIntents("p1", "t1", 20)
+	if err != nil || len(intents) != 1 {
+		t.Fatalf("intents=%d err=%v", len(intents), err)
+	}
+	if !strings.Contains(joined, "intent_id") || intents[0].Status != model.IntentPlanned {
+		t.Fatalf("intent not injected: %+v", intents[0])
+	}
+}
+
+func TestIntentGateBlocksActionTool(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	project := &model.Project{ID: "p1", Name: "工具闸门", Authorized: true, Targets: []string{"http://127.0.0.1"}, MandateStrength: "active", AuthorizationBasis: "LAB"}
+	task := &model.Task{ID: "t1", Name: "AI 验证", Mode: "ai"}
+	in := &model.Intent{ProjectID: "p1", TaskID: "t1", Title: "读取首页", Action: "GET /", Status: model.IntentPlanned}
+	if err := st.InsertIntent(in); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := scan.NewScope(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st, hub: events.NewHub()}
+	reg := r.tools(scope, project, task, func(level, format string, args ...any) {})
+	out, _, _ := reg.Execute(context.Background(), "http_request", `{"method":"GET","url":"http://127.0.0.1:9/"}`)
+	if !strings.Contains(out, "intent_id") {
+		t.Fatalf("action tool should require intent_id: %s", out)
+	}
+	out, _, _ = reg.Execute(context.Background(), "start_intent", `{"id":"`+in.ID+`"}`)
+	if strings.Contains(out, "ERROR") {
+		t.Fatalf("start_intent failed: %s", out)
+	}
+	out, _, _ = reg.Execute(context.Background(), "http_request", `{"method":"GET","url":"http://127.0.0.1:9/","intent_id":"`+in.ID+`"}`)
+	if strings.Contains(out, "能力闸门") {
+		t.Fatalf("running intent should pass gate: %s", out)
 	}
 }
 

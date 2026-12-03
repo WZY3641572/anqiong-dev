@@ -194,9 +194,13 @@ func (s *Store) GetResearch(projectID, taskID string) (*model.ResearchState, err
 	if err != nil {
 		return nil, err
 	}
+	intents, err := s.ListIntents(projectID, taskID, 200)
+	if err != nil {
+		return nil, err
+	}
 	state := &model.ResearchState{
-		Facts: facts, Capabilities: caps,
-		FactStatus: map[string]int{}, CapStatus: map[string]int{},
+		Facts: facts, Capabilities: caps, Intents: intents,
+		FactStatus: map[string]int{}, CapStatus: map[string]int{}, IntentStatus: map[string]int{},
 	}
 	for _, f := range facts {
 		state.FactStatus[f.Status]++
@@ -205,6 +209,12 @@ func (s *Store) GetResearch(projectID, taskID string) (*model.ResearchState, err
 		state.CapStatus[c.Status]++
 		if c.Status != model.CapabilityActive {
 			state.Blocked++
+		}
+	}
+	for _, in := range intents {
+		state.IntentStatus[in.Status]++
+		if in.Status == model.IntentBlocked {
+			state.BlockedPlans++
 		}
 	}
 	return state, nil

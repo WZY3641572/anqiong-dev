@@ -24,8 +24,8 @@
 - **零外部依赖部署**：单二进制、内嵌前端、SQLite（纯 Go 驱动），`scp` 上 Linux 就能跑；也可 Docker / systemd 托管。
 - **授权边界是硬约束**：任务启动前校验目标必须落在项目授权范围内；重定向、DNS 解析、AI 工具调用同样受范围校验；云元数据地址永久封禁。
 - **真实可用的检测链**：TCP 端口扫描 / 服务指纹 / HTTP 指纹与 TLS / 敏感路径 / Web 爬虫与 JS 密钥提取 / 子域枚举 / 28 个内置检查 / 可选 Nuclei。
-- **AI 不是聊天框**：OpenAI 兼容的函数调用智能体，多端点顺序失败切换（429/5xx/网络错误自动换模型）；执行前先由 Planner 只读规划验证假设，再由 Worker 通过受控工具读取资产、补充探测、记录漏洞并输出攻击链结论，不提供任意命令执行。
-- **研究状态**：事实（observed/verified/refuted/stale）与能力（身份/会话/访问/凭据）分层记录；能力到期自动失效，Planner 依赖失效能力的假设会被标记 `blocked`；AI 不能自证 `verified`。
+- **AI 不是聊天框**：OpenAI 兼容的函数调用智能体，多端点顺序失败切换（429/5xx/网络错误自动换模型）；执行前先由 Planner 只读规划验证假设并落库为意图，再由 Worker 通过受控工具执行；动作工具必须带 `intent_id`，未启动或依赖失效会被工具级能力闸门拒绝。
+- **研究状态**：事实（observed/verified/refuted/stale）、能力（身份/会话/访问/凭据）与 Planner 意图（planned/running/done/blocked）分层记录；能力到期自动失效，依赖失效能力的假设被标记 `blocked`；AI 不能自证 `verified`。
 - **实时作战视图**：SSE 推送阶段进度、扫描日志、漏洞与报告事件；任务详情可边跑边看。
 - **双图视角**：资产图谱（项目 → 主机 → 端口 → Web → 路径 → 漏洞）与实时攻击链研判。
 - **靶场编排**：内置 Docker 竞赛网络（DMZ / 运维区 / 核心区）与 DC-1..DC-9 VMware 靶场导入脚本。
@@ -43,8 +43,8 @@
 | 漏洞检测 | 28 个内置检查：源码/配置/备份泄露、目录浏览、Actuator、Swagger、Druid、pprof、Docker API、Elasticsearch、CORS、安全响应头、Cookie 属性、GraphQL、Basic/表单弱口令、Shiro/ThinkPHP 指纹、管理入口、TLS、敏感构建文件、反射 XSS、报错 SQLi、路径穿越、开放重定向、WAF 识别 |
 | 漏洞复核 | 独立复核状态（未复核 / 已独立验证 / 本轮未复现 / 待补证）、复核说明与复核人/时间留痕；高危确认闸门、复核请求/响应/负对照副本、待复核队列；报告输出复核计数与逐条结论 |
 | 外部模板 | Nuclei JSONL 适配器（安装后可选启用） |
-| AI 智能体 | OpenAI 兼容接口；多模型顺序失败切换；Planner 只读前置规划 + Worker 工具执行；工具：资产/漏洞查询、HTTP 请求、端口/路径扫描、内置检查、记录漏洞、笔记、提交结论 |
-| 研究状态 | `facts` 事实版本（observed/verified/refuted/stale）与 `capabilities` 能力（active/blocked/expired）；失效能力自动阻断 Planner 依赖假设；项目「研究状态」页可人工复核/阻断；见 `docs/USER-GUIDE.md` |
+| AI 智能体 | OpenAI 兼容接口；多模型顺序失败切换；Planner 只读前置规划并落库 `intents` + Worker 工具执行；动作工具 `http_request/port_scan/path_scan/run_checks/record_finding` 带 `intent_id`，工具级能力闸门强制启动意图；工具：资产/漏洞查询、HTTP 请求、端口/路径扫描、内置检查、记录漏洞、笔记、提交结论 |
+| 研究状态 | `facts` 事实版本（observed/verified/refuted/stale）、`capabilities` 能力（active/blocked/expired）与 `intents` 意图（planned/blocked/running/done/failed/abandoned）；失效能力自动阻断 Planner 假设，动作工具拒绝未启动意图；项目「研究状态」页展示事实/能力/意图；见 `docs/USER-GUIDE.md` |
 | 实时协同 | SSE 日志、进度、漏洞、报告事件；任务停止 / 复测 / 重新研判 |
 | 利用链闭环 | 中高危确认自动开链，0→6 深度记录 payload/证据/结论；blocked 需 ≥3 变体，open 链阻断交付，连续无打穿提示止损；见 `docs/CHAIN.md` |
 | 作战手册 | 通用黑盒方法论：侦察 → 验证 → 立足 → 提权 → 横向 → 证据；附 10 场赛事战例索引，不绑定单一题目 |

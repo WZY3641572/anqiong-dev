@@ -308,3 +308,24 @@ CREATE TABLE IF NOT EXISTS capabilities (
 
 CREATE INDEX IF NOT EXISTS idx_capabilities_project ON capabilities(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_capabilities_task ON capabilities(task_id);
+
+CREATE TABLE IF NOT EXISTS intents (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	task_id TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	action TEXT NOT NULL DEFAULT '',
+	precondition TEXT NOT NULL DEFAULT '',
+	stop_condition TEXT NOT NULL DEFAULT '',
+	negative_control TEXT NOT NULL DEFAULT '',
+	requires_json TEXT NOT NULL DEFAULT '[]',
+	status TEXT NOT NULL DEFAULT 'planned',
+	blocked_reason TEXT NOT NULL DEFAULT '',
+	note TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_intents_project ON intents(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_intents_task ON intents(task_id);

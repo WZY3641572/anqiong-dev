@@ -1,5 +1,25 @@
 # 更新日志
 
+## 2.7.2（2026-12-03）
+
+把 2.7.1 的“计划级阻断”推进到持久化意图和工具执行前检查。
+
+### 新增
+
+- **意图持久化**：新增 `intents` 表；Planner 的假设自动落库，记录标题、动作、前提、停止条件、负对照、依赖能力、状态与阻断原因；每次重新规划会清理本任务旧意图，避免重复。
+- **意图状态机**：`planned/blocked/running/done/failed/abandoned`；`start_intent` 会重新检查 `requires` 能力，依赖 `blocked/expired` 能力时把意图转为 blocked 并拒绝执行。
+- **工具级能力闸门**：`http_request`、`port_scan`、`path_scan`、`run_checks`、`record_finding` 新增 `intent_id`；本任务存在 Planner 意图时，未启动或依赖失效的意图会被工具直接拒绝，不再只是提示词约束。
+- **AI 工具**：新增 `list_intents`、`start_intent`、`finish_intent`；Worker 必须按计划启动意图、执行动作、回写结果。
+- **界面**：研究状态页新增「Planner 意图」表，展示状态、依赖能力、动作、更新时间和阻断原因；统计卡增加“Planner 意图/阻断”计数。
+- **报告**：研究状态附录新增“Planner 意图”表与阻断计数。
+- **测试**：新增 `TestIntentGateBlocksActionTool`（未带 intent_id 的动作被拒、启动后可执行）；`TestPlannerPrePlanning` 断言 Planner 计划自动生成意图并注入 Worker；存储层覆盖意图 CRUD 与状态统计。
+
+### 说明
+
+- 工具闸门只在“本任务已登记 Planner 意图”时强制要求 `intent_id`；没有 Planner 计划的历史任务仍按原行为执行，避免破坏旧流程。
+- 意图依赖能力按 ID/名称匹配；能力重新获取后可以再次 `start_intent`。
+- 模型健康检查、失败端点冷却、token 统计仍未做，放到后续版本。
+
 ## 2.7.1（2026-12-03）
 
 2.7.0 第二步：把“研究状态”最小化落地为事实与能力，并让失效能力真正阻断 Planner 假设。

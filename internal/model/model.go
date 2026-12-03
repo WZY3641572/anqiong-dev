@@ -170,6 +170,33 @@ const (
 	CapabilityKindOther      = "other"
 )
 
+const (
+	IntentPlanned   = "planned"
+	IntentBlocked   = "blocked"
+	IntentRunning   = "running"
+	IntentDone      = "done"
+	IntentFailed    = "failed"
+	IntentAbandoned = "abandoned"
+)
+
+type Intent struct {
+	ID              string    `json:"id"`
+	ProjectID       string    `json:"project_id"`
+	TaskID          string    `json:"task_id"`
+	Title           string    `json:"title"`
+	Action          string    `json:"action"`
+	Precondition    string    `json:"precondition,omitempty"`
+	StopCondition   string    `json:"stop_condition,omitempty"`
+	NegativeControl string    `json:"negative_control,omitempty"`
+	Requires        []string  `json:"requires,omitempty"`
+	Status          string    `json:"status"`
+	BlockedReason   string    `json:"blocked_reason,omitempty"`
+	Note            string    `json:"note,omitempty"`
+	CreatedBy       string    `json:"created_by"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
 type Fact struct {
 	ID         string    `json:"id"`
 	ProjectID  string    `json:"project_id"`
@@ -217,9 +244,12 @@ func (c *Capability) Active() bool { return c.EffectiveStatus() == CapabilityAct
 type ResearchState struct {
 	Facts        []*Fact        `json:"facts"`
 	Capabilities []*Capability  `json:"capabilities"`
+	Intents      []*Intent      `json:"intents"`
 	FactStatus   map[string]int `json:"fact_status"`
 	CapStatus    map[string]int `json:"capability_status"`
+	IntentStatus map[string]int `json:"intent_status"`
 	Blocked      int            `json:"blocked_capabilities"`
+	BlockedPlans int            `json:"blocked_intents"`
 }
 
 type Finding struct {

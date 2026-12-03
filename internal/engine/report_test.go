@@ -38,10 +38,12 @@ func TestReportResearchAppendix(t *testing.T) {
 	state := &model.ResearchState{
 		Facts:        []*model.Fact{{Statement: "后台使用默认口令", Source: "manual", Confidence: "high", Status: model.FactVerified, Version: 2}},
 		Capabilities: []*model.Capability{{Name: "后台管理员会话", Kind: model.CapabilityKindSession, Identity: "admin", Status: model.CapabilityActive, ExpiresAt: &exp}},
+		Intents:      []*model.Intent{{Title: "验证越权", Action: "读取 /admin", Requires: []string{"后台管理员会话"}, Status: model.IntentBlocked, BlockedReason: "能力已过期"}},
 		Blocked:      1,
+		BlockedPlans: 1,
 	}
 	report := BuildReportDocument(project, task, "rep-3", nil, nil, nil, model.DeliveryGate{Deliverable: true}, nil, state)
-	for _, needle := range []string{"研究状态与能力", "后台使用默认口令", "已复核", "后台管理员会话", "已过期", "blocked/expired"} {
+	for _, needle := range []string{"研究状态与能力", "后台使用默认口令", "已复核", "后台管理员会话", "已过期", "Planner 意图", "验证越权", "已阻断", "blocked/expired"} {
 		if !strings.Contains(report, needle) {
 			t.Errorf("research appendix missing %q", needle)
 		}

@@ -229,19 +229,22 @@ Supervisor 自动巡检：
 - DeepSeek / 通义千问 / OpenAI / Ollama
 - API Key 使用 AES-GCM 加密存储，接口不回显
 - 可配置多个启用端点：按启用顺序尝试，429/5xx/网络错误自动切换，全部失败才报错
-- AI 任务先由 Planner 只读规划验证假设，再交给 Worker 执行；计划仅供参考，不替代证据
+- AI 任务先由 Planner 只读规划验证假设，再交给 Worker 执行；计划会落库为 `intents`，仅供参考，不替代证据
+- 动作工具 `http_request/port_scan/path_scan/run_checks/record_finding` 带 `intent_id`；Worker 必须先 `start_intent`，未启动或依赖失效会被工具级能力闸门拒绝
 - AI 只拥有受控工具，不提供任意 shell
 - 所有 URL/主机操作仍经过范围校验
 
 ### 研究状态与能力
 
-项目详情页的「研究状态」标签把“结论”和“能力”分开记录：
+项目详情页的「研究状态」标签把“结论”“能力”和“计划”分开记录：
 
 - **事实**：`observed` 是 AI/人工观察到的结论；`verified` 只能由人工复核后设置；`refuted` 表示被证据推翻，`stale` 表示过期。每次修订 `version` 自动加 1。
 - **能力**：记录身份、会话、访问、凭据、网络五类能力，只写名称、身份描述、入口和证据摘要，**不要粘贴明文口令或 token**。`expires_at` 到期后自动显示为 `expired`，也可以人工设为 `blocked`。
 - **阻断规则**：Planner 的假设如果依赖 `blocked/expired` 能力，会自动标记 `blocked=true`；Worker 不会把失效能力当作动作前提。
-- **AI 工具**：Worker 可用 `record_fact` / `record_capability` / `block_capability` 记录执行中发现的事实与能力，但不能自证 `verified`。
-- **报告**：生成报告时会附加「研究状态与能力」章节，包含事实状态、能力状态和阻断数量。
+- **意图**：Planner 的每个假设会落库为一条意图，状态 `planned/blocked/running/done/failed/abandoned`。Worker 执行前必须 `start_intent`，动作结束后 `finish_intent` 回写结果；依赖能力失效时 `start_intent` 会直接拒绝。
+- **工具级闸门**：本任务存在 Planner 意图时，动作工具没有 `intent_id`、意图未启动或意图处于 blocked，都会在执行前被拒绝；这是程序约束，不是提示词建议。
+- **AI 工具**：Worker 可用 `list_intents` / `start_intent` / `finish_intent` 推进计划，用 `record_fact` / `record_capability` / `block_capability` 记录执行中发现的事实与能力，但不能自证 `verified`。
+- **报告**：生成报告时会附加「研究状态与能力」章节，包含事实状态、能力状态、Planner 意图和阻断数量。
 
 ## 13. 安全与合规
 
