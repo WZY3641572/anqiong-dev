@@ -45,7 +45,13 @@ CREATE TABLE IF NOT EXISTS tasks (
 	created_by TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	started_at TEXT,
-	finished_at TEXT
+	finished_at TEXT,
+	tokens_prompt INTEGER NOT NULL DEFAULT 0,
+	tokens_completion INTEGER NOT NULL DEFAULT 0,
+	tokens_total INTEGER NOT NULL DEFAULT 0,
+	ai_turns INTEGER NOT NULL DEFAULT 0,
+	ai_tool_calls INTEGER NOT NULL DEFAULT 0,
+	resume_cursor TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id, created_at DESC);
@@ -60,6 +66,19 @@ CREATE TABLE IF NOT EXISTS task_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_logs_task ON task_logs(task_id, id);
+
+CREATE TABLE IF NOT EXISTS task_attempts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	project_id TEXT NOT NULL,
+	task_id TEXT NOT NULL,
+	tool TEXT NOT NULL,
+	args TEXT NOT NULL DEFAULT '',
+	result TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_task ON task_attempts(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_attempts_project ON task_attempts(project_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS assets (
 	id TEXT PRIMARY KEY,

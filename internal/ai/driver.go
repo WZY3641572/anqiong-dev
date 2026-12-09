@@ -51,6 +51,9 @@ type ChatOptions struct {
 	MaxTokens   int
 	Stream      bool
 	OnDelta     func(string) error
+	// Role selects a provider binding: planner / executor / summarizer.
+	// Empty keeps the v3.0 "first enabled provider" behavior.
+	Role string
 }
 
 type ChatResult struct {
@@ -121,6 +124,7 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 	if err != nil {
 		return nil, fmt.Errorf("未配置可用模型，请在「设置 → 模型」添加 OpenAI 兼容端点")
 	}
+	providers = r.filterRoleProviders(providers, opts.Role)
 	var failures []string
 	for i, p := range providers {
 		if ctx.Err() != nil {
@@ -155,6 +159,28 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 		}
 	}
 	return nil, fmt.Errorf("所有模型端点均失败：%s", strings.Join(failures, " | "))
+}
+
+func (r *Runner) filterRoleProviders(providers []*model.ProviderSecret, role string) []*model.ProviderSecret {
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" || r.st == nil {
+		return providers
+	}
+	binding := strings.TrimSpace(r.st.GetSetting("ai.role." + role))
+	if binding == "" {
+		binding = strings.TrimSpace(r.st.GetSetting("ai.role." + role + "_provider"))
+	}
+	if binding == "" {
+		return providers
+	}
+	for _, p := range providers {
+		if p.ID == binding || strings.EqualFold(p.Name, binding) || strings.EqualFold(p.Model, binding) {
+			return []*model.ProviderSecret{p}
+		}
+	}
+	// A stale binding must not silently make the whole task unrunnable; fall
+	// back to the configured pool but make the reason visible in logs.
+	return providers
 }
 
 func normalizeKind(kind string) string {

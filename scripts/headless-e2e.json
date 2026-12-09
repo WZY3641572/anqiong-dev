@@ -1,0 +1,32 @@
+{
+  "name": "Headless E2E",
+  "authorization_basis": "本地模拟授权，仅用于验证无头入口，不对应真实比赛",
+  "competition": {
+    "name": "Headless E2E",
+    "platform": "generic",
+    "authorization_basis": "本地模拟授权，仅用于验证无头入口，不对应真实比赛",
+    "challenges": [
+      {
+        "external_id": "e2e-1",
+        "title": "Headless 闭环验证",
+        "category": "web",
+        "difficulty": "easy",
+        "points": 100,
+        "description": "本地 mock 目标，验证 Planner、意图、HTTP PUT 与 exec_command。",
+        "target": "http://127.0.0.1:18080",
+        "flag_format": "flag{...}"
+      }
+    ]
+  },
+  "provider": {
+    "name": "mock-headless",
+    "kind": "openai",
+    "base_url": "http://127.0.0.1:18080",
+    "model": "mock-headless",
+    "api_key": "test-key",
+    "enabled": true
+  },
+  "time_budget_seconds": 600,
+  "token_budget": 100000,
+  "poll_seconds": 2
+}

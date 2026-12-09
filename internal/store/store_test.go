@@ -61,6 +61,13 @@ func TestStoreCRUD(t *testing.T) {
 	if err != nil || len(logs) != 1 || logs[0].Message != "hello" {
 		t.Fatalf("list logs: %v %+v", err, logs)
 	}
+	if err := st.RecordAttempt(project.ID, task.ID, "http_request", `{"method":"GET"}`, "HTTP 404"); err != nil {
+		t.Fatalf("record attempt: %v", err)
+	}
+	attempts, err := st.ListAttempts(task.ID, 10)
+	if err != nil || len(attempts) != 1 || attempts[0].Tool != "http_request" || attempts[0].Result != "HTTP 404" {
+		t.Fatalf("list attempts: %v %+v", err, attempts)
+	}
 
 	a1 := &model.Asset{ProjectID: project.ID, TaskID: task.ID, Kind: "host", Value: "127.0.0.1", Host: "127.0.0.1", Meta: "{}"}
 	id1, err := st.UpsertAsset(a1)

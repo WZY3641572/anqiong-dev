@@ -1,9 +1,12 @@
 package ai
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"mime/multipart"
 	"net/url"
 	"sort"
 	"strconv"
@@ -388,21 +391,43 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		return "已阻断能力 " + c.Name, false, ""
 	}
 
-	reg.defs = append(reg.defs, toolDef("http_request", "对授权范围内 URL 发起低风险 HTTP 请求（仅 GET/HEAD/OPTIONS/POST），用于验证指纹、未授权访问与信息泄露。",
+	reg.defs = append(reg.defs, toolDef("http_request", "对授权范围内 URL 发起 HTTP 请求。支持全方法（GET/HEAD/OPTIONS/POST/PUT/PATCH/DELETE）、自定义头、原始 body、base64 body 与 multipart 文件上传；Cookie 由会话 jar 自动保持。",
 		map[string]any{
-			"method":    map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST"}},
-			"url":       map[string]any{"type": "string"},
-			"headers":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
-			"body":      map[string]any{"type": "string", "description": "POST body，最大 8KB"},
-			"intent_id": map[string]any{"type": "string", "description": "本任务已有 Planner 意图时必填；先 start_intent"},
+			"method":       map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}},
+			"url":          map[string]any{"type": "string"},
+			"headers":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+			"body":         map[string]any{"type": "string", "description": "请求 body，最大 64KB"},
+			"body_base64":  map[string]any{"type": "string", "description": "二进制 body 的 base64；与 body 二选一"},
+			"content_type": map[string]any{"type": "string", "description": "Content-Type，可留空"},
+			"form":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "multipart 文本字段"},
+			"files": map[string]any{"type": "array", "items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"field":          map[string]any{"type": "string"},
+					"filename":       map[string]any{"type": "string"},
+					"content_base64": map[string]any{"type": "string"},
+				},
+				"required": []string{"field", "filename", "content_base64"},
+			}},
+			"follow_redirects": map[string]any{"type": "boolean", "description": "默认 true；设为 false 可保存 3xx 原始响应"},
+			"intent_id":        map[string]any{"type": "string", "description": "本任务已有 Planner 意图时必填；先 start_intent"},
 		}, []string{"method", "url"}))
 	reg.handlers["http_request"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
-			Method   string            `json:"method"`
-			URL      string            `json:"url"`
-			Headers  map[string]string `json:"headers"`
-			Body     string            `json:"body"`
-			IntentID string            `json:"intent_id"`
+			Method      string            `json:"method"`
+			URL         string            `json:"url"`
+			Headers     map[string]string `json:"headers"`
+			Body        string            `json:"body"`
+			BodyBase64  string            `json:"body_base64"`
+			ContentType string            `json:"content_type"`
+			Form        map[string]string `json:"form"`
+			Files       []struct {
+				Field         string `json:"field"`
+				Filename      string `json:"filename"`
+				ContentBase64 string `json:"content_base64"`
+			} `json:"files"`
+			FollowRedirects *bool  `json:"follow_redirects"`
+			IntentID        string `json:"intent_id"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "ERROR: 参数错误", false, ""
@@ -410,14 +435,11 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if err := intentGate(in.IntentID); err != nil {
 			return "ERROR: 能力闸门: " + err.Error(), false, ""
 		}
-		method := strings.ToUpper(in.Method)
+		method := strings.ToUpper(strings.TrimSpace(in.Method))
 		switch method {
-		case "GET", "HEAD", "OPTIONS", "POST":
+		case "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE":
 		default:
 			return "ERROR: 不允许的 HTTP 方法", false, ""
-		}
-		if len(in.Body) > 8192 {
-			in.Body = in.Body[:8192]
 		}
 		if err := scope.CheckURL(in.URL); err != nil {
 			return "ERROR: 越界拒绝: " + err.Error(), false, ""
@@ -425,14 +447,135 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if err := portAllowed(in.URL); err != nil {
 			return "ERROR: 越界拒绝: " + err.Error(), false, ""
 		}
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		headers := map[string]string{}
+		for k, v := range in.Headers {
+			headers[k] = v
+		}
+		if strings.TrimSpace(in.ContentType) != "" {
+			headers["Content-Type"] = in.ContentType
+		}
+		var body []byte
+		if len(in.Form) > 0 || len(in.Files) > 0 {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			for k, v := range in.Form {
+				_ = mw.WriteField(k, v)
+			}
+			for _, f := range in.Files {
+				data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(f.ContentBase64))
+				if err != nil {
+					return "ERROR: 文件 base64 解码失败: " + err.Error(), false, ""
+				}
+				if len(data) > 1024*1024 {
+					return "ERROR: 单个上传文件超过 1MB", false, ""
+				}
+				part, err := mw.CreateFormFile(f.Field, f.Filename)
+				if err != nil {
+					return "ERROR: multipart 构造失败: " + err.Error(), false, ""
+				}
+				_, _ = part.Write(data)
+			}
+			_ = mw.Close()
+			body = buf.Bytes()
+			headers["Content-Type"] = mw.FormDataContentType()
+		} else if strings.TrimSpace(in.BodyBase64) != "" {
+			var err error
+			body, err = base64.StdEncoding.DecodeString(strings.TrimSpace(in.BodyBase64))
+			if err != nil {
+				return "ERROR: body_base64 解码失败: " + err.Error(), false, ""
+			}
+		} else if in.Body != "" {
+			body = []byte(in.Body)
+		}
+		if len(body) > 64*1024 {
+			return "ERROR: 请求 body 超过 64KB", false, ""
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		resp, err := fetcher.Do(ctx, method, in.URL, in.Headers, []byte(in.Body), 256*1024)
+		follow := true
+		if in.FollowRedirects != nil {
+			follow = *in.FollowRedirects
+		}
+		var resp *scan.Response
+		var err error
+		if follow {
+			resp, err = fetcher.Do(ctx, method, in.URL, headers, body, 512*1024)
+		} else {
+			resp, err = fetcher.DoNoRedirect(ctx, method, in.URL, headers, body, 512*1024)
+		}
 		if err != nil {
 			return "ERROR: " + err.Error(), false, ""
 		}
 		header := scan.HeaderBlock(resp.Headers)
-		return fmt.Sprintf("HTTP %d\n%s\n\n%s", resp.Status, header, truncate(string(resp.Body), 6000)), false, ""
+		cookies := fetcher.Cookies(resp.URL)
+		cookieText := ""
+		if len(cookies) > 0 {
+			var lines []string
+			for _, c := range cookies {
+				lines = append(lines, c.Name+"="+c.Value)
+			}
+			cookieText = "\n[cookie jar] " + strings.Join(lines, "; ")
+		}
+		return fmt.Sprintf("HTTP %d（%s）\n%s%s\n\n%s", resp.Status, resp.Duration.Round(time.Millisecond), header, cookieText, truncate(string(resp.Body), 12000)), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("http_raw",
+		"重放一段原始 HTTP/1.1 请求报文（首行 + headers + body）。用于保留手工构造的分段、畸形 header、特殊编码。url 只提供 scheme/host；报文中的路径与 Host 会按原样发送。",
+		map[string]any{
+			"url":       map[string]any{"type": "string", "description": "目标基地址，例如 http://10.0.0.5"},
+			"raw":       map[string]any{"type": "string", "description": "完整原始请求，例如 POST /login HTTP/1.1\\r\\nHost: ...\\r\\n\\r\\n..."},
+			"intent_id": map[string]any{"type": "string", "description": "本任务已有 Planner 意图时必填"},
+		}, []string{"url", "raw"}))
+	reg.handlers["http_raw"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			URL      string `json:"url"`
+			Raw      string `json:"raw"`
+			IntentID string `json:"intent_id"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "ERROR: 参数错误", false, ""
+		}
+		if err := intentGate(in.IntentID); err != nil {
+			return "ERROR: 能力闸门: " + err.Error(), false, ""
+		}
+		_, target, _, _, err := parseRawRequest(in.URL, in.Raw)
+		if err != nil {
+			return "ERROR: " + err.Error(), false, ""
+		}
+		if err := scope.CheckURL(target); err != nil {
+			return "ERROR: 越界拒绝: " + err.Error(), false, ""
+		}
+		if err := portAllowed(target); err != nil {
+			return "ERROR: 越界拒绝: " + err.Error(), false, ""
+		}
+		raw := normalizeRawRequest(in.Raw)
+		if host := rawHost(raw); host != "" {
+			if err := scope.CheckHost(host); err != nil {
+				return "ERROR: Host 越界拒绝: " + err.Error(), false, ""
+			}
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		resp, err := fetcher.DoRaw(ctx, target, raw, 512*1024)
+		if err != nil {
+			return "ERROR: " + err.Error(), false, ""
+		}
+		return fmt.Sprintf("HTTP %d（%s）\n%s\n\n%s", resp.Status, resp.Duration.Round(time.Millisecond), scan.HeaderBlock(resp.Headers), truncate(string(resp.Body), 12000)), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("cookie_jar", "查看当前任务 HTTP 会话中某个 URL 的 Cookie（不发送请求）。",
+		map[string]any{"url": map[string]any{"type": "string"}}, []string{"url"}))
+	reg.handlers["cookie_jar"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			URL string `json:"url"`
+		}
+		_ = json.Unmarshal(args, &in)
+		cookies := fetcher.Cookies(in.URL)
+		if len(cookies) == 0 {
+			return "（空）", false, ""
+		}
+		payload, _ := json.Marshal(cookies)
+		return string(payload), false, ""
 	}
 
 	reg.defs = append(reg.defs, toolDef("port_scan", "对授权范围内主机做 TCP 连接扫描，最多 200 个端口。",
@@ -691,7 +834,105 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		}
 	}
 
+	r.registerExecTools(reg, scope, task, intentGate, logf)
 	return reg
+}
+
+func parseRawRequest(baseURL, raw string) (method, target string, headers map[string]string, body string, err error) {
+	base, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return "", "", nil, "", fmt.Errorf("url 必须是 http(s)://host[:port] 形式")
+	}
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	headBody := strings.SplitN(raw, "\n\n", 2)
+	lines := strings.Split(headBody[0], "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		return "", "", nil, "", fmt.Errorf("原始请求为空")
+	}
+	first := strings.Fields(lines[0])
+	if len(first) < 2 {
+		return "", "", nil, "", fmt.Errorf("首行格式必须是 METHOD PATH HTTP/1.1")
+	}
+	method = strings.ToUpper(first[0])
+	pathPart := first[1]
+	switch method {
+	case "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE":
+	default:
+		return "", "", nil, "", fmt.Errorf("不支持的 HTTP 方法 %s", method)
+	}
+	if strings.HasPrefix(pathPart, "http://") || strings.HasPrefix(pathPart, "https://") {
+		target = pathPart
+	} else {
+		target = base.Scheme + "://" + base.Host + pathPart
+	}
+	headers = map[string]string{}
+	for _, line := range lines[1:] {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		idx := strings.Index(line, ":")
+		if idx <= 0 {
+			return "", "", nil, "", fmt.Errorf("非法 header 行: %s", line)
+		}
+		k := strings.TrimSpace(line[:idx])
+		v := strings.TrimSpace(line[idx+1:])
+		switch strings.ToLower(k) {
+		case "host", "content-length", "connection":
+			// Let net/http frame the request; keeping stale values would
+			// create a second, conflicting framing layer.
+			continue
+		}
+		headers[k] = v
+	}
+	if len(headBody) == 2 {
+		body = headBody[1]
+	}
+	return method, target, headers, body, nil
+}
+
+// normalizeRawRequest makes the header block CRLF-safe while preserving the
+// body bytes exactly. Model JSON often contains LF-only headers; Go's
+// http.ReadResponse expects a proper request line and headers.
+func normalizeRawRequest(raw string) string {
+	idx := strings.Index(raw, "\r\n\r\n")
+	sep := "\r\n\r\n"
+	if idx < 0 {
+		idx = strings.Index(raw, "\n\n")
+		sep = "\n\n"
+	}
+	if idx < 0 {
+		head := strings.ReplaceAll(raw, "\r\n", "\n")
+		head = strings.ReplaceAll(head, "\n", "\r\n")
+		return head + "\r\n\r\n"
+	}
+	head := raw[:idx]
+	body := raw[idx+len(sep):]
+	head = strings.ReplaceAll(head, "\r\n", "\n")
+	head = strings.ReplaceAll(head, "\n", "\r\n")
+	return head + "\r\n\r\n" + body
+}
+
+// rawHost returns the Host header of a raw request; an empty value means
+// "use the URL host". It deliberately does not rewrite the request.
+func rawHost(raw string) string {
+	idx := strings.Index(raw, "\r\n\r\n")
+	if idx < 0 {
+		idx = strings.Index(raw, "\n\n")
+	}
+	if idx >= 0 {
+		raw = raw[:idx]
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		idx := strings.Index(line, ":")
+		if idx <= 0 {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(line[:idx]), "host") {
+			return strings.TrimSpace(line[idx+1:])
+		}
+	}
+	return ""
 }
 
 func (r *Runner) intentDependencyError(in *model.Intent) error {

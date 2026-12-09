@@ -3,8 +3,8 @@ services:
     build:
       context: .
       args:
-        VERSION: "3.0.0"
-    image: anqiong:3.0.0
+        VERSION: "3.1.0"
+    image: anqiong:3.1.0
     cap_add:
       - NET_ADMIN
     devices:
@@ -14,3 +14,5 @@ services:
       ANQIONG_BIND: "0.0.0.0:8787"
       ANQIONG_DATA_DIR: "/app/data"
       ANQIONG_OPENVPN_BIN: "/usr/sbin/openvpn"
+      ANQIONG_EXEC_ENABLED: "true"
+      ANQIONG_EXEC_ALLOW: "sh,bash,curl,wget,python3,python,nmap,nc,ncat,ping,cat,ls,find,grep,sed,awk,base64,xxd,file,strings,objdump,readelf,openssl,jq,ffuf,sqlmap,nuclei,go,git,unzip,tar"

@@ -1,11 +1,13 @@
 package scan
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -93,8 +95,131 @@ func (f *Fetcher) Do(ctx context.Context, method, rawURL string, headers map[str
 	return f.do(ctx, method, rawURL, headers, body, limit, true)
 }
 
+// DoNoRedirect sends one request and returns the first response without
+// following Location. It is used for raw replay and upload-style flows where
+// the intermediate 3xx response itself is the evidence.
+func (f *Fetcher) DoNoRedirect(ctx context.Context, method, rawURL string, headers map[string]string, body []byte, limit int64) (*Response, error) {
+	return f.do(ctx, method, rawURL, headers, body, limit, false)
+}
+
+// Cookies returns the cookies the jar currently holds for rawURL. It lets the
+// model inspect a session without adding any new network primitive.
+func (f *Fetcher) Cookies(rawURL string) []*http.Cookie {
+	if f == nil || f.client == nil || f.client.Jar == nil {
+		return nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	return f.client.Jar.Cookies(u)
+}
+
+// AddCookie writes one cookie into the shared jar. This is the primitive
+// behind "reuse a token captured in one request for the next request".
+func (f *Fetcher) AddCookie(rawURL string, cookie *http.Cookie) error {
+	if f == nil || f.client == nil || f.client.Jar == nil || cookie == nil {
+		return fmt.Errorf("cookie jar 不可用")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return err
+	}
+	f.client.Jar.SetCookies(u, []*http.Cookie{cookie})
+	return nil
+}
+
+// GetNoRedirect sends a GET and returns the first response, leaving 3xx
+// responses un-followed for raw evidence capture.
 func (f *Fetcher) GetNoRedirect(ctx context.Context, rawURL string) (*Response, error) {
 	return f.do(ctx, http.MethodGet, rawURL, nil, nil, 0, false)
+}
+
+// DoRaw sends the exact HTTP/1.x bytes supplied by the caller over a fresh
+// TCP/TLS connection. Unlike net/http, it does not rewrite Host, drop
+// Content-Length, normalize requests, or add a second framing layer; this is
+// what makes virtual-host and malformed-request replay meaningful.
+func (f *Fetcher) DoRaw(ctx context.Context, rawURL, raw string, limit int64) (*Response, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("url 必须是 http(s)://host[:port] 形式")
+	}
+	method := rawMethod(raw)
+	if f.scope != nil {
+		if err := f.scope.CheckRequest(method, rawURL); err != nil {
+			return nil, err
+		}
+	}
+	if limit <= 0 {
+		limit = 512 * 1024
+	}
+	f.paceRequest()
+	addr := u.Host
+	if u.Port() == "" {
+		if u.Scheme == "https" {
+			addr += ":443"
+		} else {
+			addr += ":80"
+		}
+	}
+	dialer := &net.Dialer{Timeout: f.timeout}
+	var conn net.Conn
+	if u.Scheme == "https" {
+		conn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
+			ServerName:         u.Hostname(),
+			InsecureSkipVerify: true,
+		})
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(f.timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	start := time.Now()
+	if _, err := io.WriteString(conn, raw); err != nil {
+		return nil, err
+	}
+	req := &http.Request{Method: method}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	var state *tls.ConnectionState
+	if tc, ok := conn.(*tls.Conn); ok {
+		s := tc.ConnectionState()
+		state = &s
+	}
+	f.recordExchange(raw, dumpResponse(resp, data), rawURL)
+	return &Response{
+		URL:      rawURL,
+		Status:   resp.StatusCode,
+		Headers:  resp.Header,
+		Body:     data,
+		Duration: time.Since(start),
+		TLS:      state,
+	}, nil
+}
+
+func rawMethod(raw string) string {
+	head := raw
+	if i := strings.Index(head, "\r\n"); i >= 0 {
+		head = head[:i]
+	} else if i := strings.Index(head, "\n"); i >= 0 {
+		head = head[:i]
+	}
+	fields := strings.Fields(head)
+	if len(fields) == 0 {
+		return http.MethodGet
+	}
+	return strings.ToUpper(fields[0])
 }
 
 func (f *Fetcher) do(ctx context.Context, method, rawURL string, headers map[string]string, body []byte, limit int64, follow bool) (*Response, error) {

@@ -78,6 +78,18 @@ func Open(dataDir, dbPath string) (*Store, error) {
 			return nil, fmt.Errorf("migrate projects.%s: %w", c.name, err)
 		}
 	}
+	for _, c := range []struct{ name, ddl string }{
+		{"tokens_prompt", "INTEGER NOT NULL DEFAULT 0"},
+		{"tokens_completion", "INTEGER NOT NULL DEFAULT 0"},
+		{"tokens_total", "INTEGER NOT NULL DEFAULT 0"},
+		{"ai_turns", "INTEGER NOT NULL DEFAULT 0"},
+		{"ai_tool_calls", "INTEGER NOT NULL DEFAULT 0"},
+		{"resume_cursor", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := s.ensureColumn("tasks", c.name, c.ddl); err != nil {
+			return nil, fmt.Errorf("migrate tasks.%s: %w", c.name, err)
+		}
+	}
 	_ = s.cleanupSessions()
 	return s, nil
 }
@@ -399,7 +411,8 @@ func scanTask(rows *sql.Rows) (*model.Task, error) {
 	var opts, counts, created string
 	var started, finished sql.NullString
 	if err := rows.Scan(&t.ID, &t.ProjectID, &t.ProjectName, &t.Name, &t.Mode, &t.Status, &t.Stage, &t.Progress,
-		&opts, &t.Summary, &t.AISummary, &t.Error, &counts, &t.CreatedBy, &created, &started, &finished); err != nil {
+		&opts, &t.Summary, &t.AISummary, &t.Error, &counts, &t.CreatedBy, &created, &started, &finished,
+		&t.TokensPrompt, &t.TokensCompletion, &t.TokensTotal, &t.AITurns, &t.AIToolCalls, &t.ResumeCursor); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(opts), &t.Options)
@@ -411,7 +424,8 @@ func scanTask(rows *sql.Rows) (*model.Task, error) {
 }
 
 const taskSelect = `SELECT t.id,t.project_id,COALESCE(p.name,''),t.name,t.mode,t.status,t.stage,t.progress,
-	t.options_json,t.summary,t.ai_summary,t.error,t.counts_json,t.created_by,t.created_at,t.started_at,t.finished_at
+	t.options_json,t.summary,t.ai_summary,t.error,t.counts_json,t.created_by,t.created_at,t.started_at,t.finished_at,
+	t.tokens_prompt,t.tokens_completion,t.tokens_total,t.ai_turns,t.ai_tool_calls,t.resume_cursor
 	FROM tasks t LEFT JOIN projects p ON p.id=t.project_id`
 
 func (s *Store) ListTasks(projectID string, limit int) ([]*model.Task, error) {
@@ -480,6 +494,24 @@ func (s *Store) SetTaskAISummary(taskID, summary string) error {
 	return s.exec("UPDATE tasks SET ai_summary=? WHERE id=?", summary, taskID)
 }
 
+func (s *Store) SetTaskUsage(taskID string, prompt, completion, total, turns, toolCalls int) error {
+	return s.exec(`UPDATE tasks SET tokens_prompt=?,tokens_completion=?,tokens_total=?,ai_turns=?,ai_tool_calls=?
+		WHERE id=?`, prompt, completion, total, turns, toolCalls, taskID)
+}
+
+func (s *Store) SetResumeCursor(taskID, cursor string) error {
+	return s.exec("UPDATE tasks SET resume_cursor=? WHERE id=?", cursor, taskID)
+}
+
+// RequeueTask makes a task explicitly resumable after a service kill. The
+// engine reruns the task from its coarse-grained resume cursor (scan stages
+// are idempotent; findings and assets use stable IDs, so a replay does not
+// duplicate evidence).
+func (s *Store) RequeueTask(taskID string) error {
+	return s.exec(`UPDATE tasks SET status=?,stage=?,progress=0,error='',finished_at=NULL WHERE id=?`,
+		model.TaskQueued, "resume", taskID)
+}
+
 func (s *Store) SetTaskCounts(taskID string, counts model.TaskCounts) error {
 	b, _ := json.Marshal(counts)
 	return s.exec("UPDATE tasks SET counts_json=? WHERE id=?", string(b), taskID)
@@ -495,6 +527,7 @@ func (s *Store) DeleteTask(taskID string) error {
 		"DELETE FROM chain_attempts WHERE chain_id IN (SELECT id FROM chains WHERE task_id=?)",
 		"DELETE FROM chains WHERE task_id=?",
 		"DELETE FROM task_logs WHERE task_id=?",
+		"DELETE FROM task_attempts WHERE task_id=?",
 		"DELETE FROM findings WHERE task_id=?",
 		"DELETE FROM reports WHERE task_id=?",
 		"DELETE FROM tasks WHERE id=?",
@@ -538,6 +571,48 @@ func (s *Store) ListLogs(taskID string, afterID int64, limit int) ([]*model.Task
 		out = append(out, &l)
 	}
 	return out, rows.Err()
+}
+
+// RecordAttempt stores a bounded action/result pair. This is the durable
+// counterpart to the in-memory repeat detector in the agent loop.
+func (s *Store) RecordAttempt(projectID, taskID, tool, args, result string) error {
+	args = clipText(args, 1200)
+	result = clipText(result, 1600)
+	_, err := s.db.Exec("INSERT INTO task_attempts(project_id,task_id,tool,args,result,created_at) VALUES(?,?,?,?,?,?)",
+		projectID, taskID, tool, args, result, now())
+	return err
+}
+
+func (s *Store) ListAttempts(taskID string, limit int) ([]*model.TaskAttempt, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 40
+	}
+	rows, err := s.db.Query("SELECT id,project_id,task_id,tool,args,result,created_at FROM task_attempts WHERE task_id=? ORDER BY id DESC LIMIT ?", taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.TaskAttempt{}
+	for rows.Next() {
+		var a model.TaskAttempt
+		var stamp string
+		if err := rows.Scan(&a.ID, &a.ProjectID, &a.TaskID, &a.Tool, &a.Args, &a.Result, &stamp); err != nil {
+			return nil, err
+		}
+		a.CreatedAt = ts(stamp)
+		out = append(out, &a)
+	}
+	return out, rows.Err()
+}
+
+func clipText(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	if max <= 0 {
+		return ""
+	}
+	return s[:max] + "…"
 }
 
 func (s *Store) UpsertAsset(a *model.Asset) (string, error) {

@@ -129,23 +129,27 @@ type CompetitionSubmission struct {
 // CompetitionDraft 是 AI 从准考证/指南中抽取出的候选配置。
 // 不直接落库，先由用户确认或服务端校验。
 type CompetitionDraft struct {
-	Name               string                      `json:"name"`
-	Platform           string                      `json:"platform"`
-	APIBase            string                      `json:"api_base"`
-	APIToken           string                      `json:"api_token"`
-	TokenHeader        string                      `json:"token_header"`
-	TokenPrefix        string                      `json:"token_prefix"`
-	ListPath           string                      `json:"list_path"`
-	StartPath          string                      `json:"start_path"`
-	SubmitPath         string                      `json:"submit_path"`
-	SubmitMethod       string                      `json:"submit_method"`
-	SubmitContentType  string                      `json:"submit_content_type"`
-	SubmitBody         string                      `json:"submit_body"`
-	SubmitSuccessField string                      `json:"submit_success_field"`
-	SubmitSuccessValue string                      `json:"submit_success_value"`
-	FlagFormat         string                      `json:"flag_format"`
-	CIDR               string                      `json:"cidr"`
-	GuideText          string                      `json:"guide_text"`
+	Name               string `json:"name"`
+	Platform           string `json:"platform"`
+	APIBase            string `json:"api_base"`
+	APIToken           string `json:"api_token"`
+	TokenHeader        string `json:"token_header"`
+	TokenPrefix        string `json:"token_prefix"`
+	ListPath           string `json:"list_path"`
+	StartPath          string `json:"start_path"`
+	SubmitPath         string `json:"submit_path"`
+	SubmitMethod       string `json:"submit_method"`
+	SubmitContentType  string `json:"submit_content_type"`
+	SubmitBody         string `json:"submit_body"`
+	SubmitSuccessField string `json:"submit_success_field"`
+	SubmitSuccessValue string `json:"submit_success_value"`
+	FlagFormat         string `json:"flag_format"`
+	CIDR               string `json:"cidr"`
+	GuideText          string `json:"guide_text"`
+	// Targets 是无头任务文件直接提供的初始目标；有 challenges 时仍会和
+	// challenge target 合并去重。
+	Targets            []string                    `json:"targets,omitempty"`
+	AuthorizationBasis string                      `json:"authorization_basis,omitempty"`
 	Challenges         []CompetitionChallengeDraft `json:"challenges"`
 }
 

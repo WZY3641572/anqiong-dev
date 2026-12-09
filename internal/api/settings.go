@@ -159,6 +159,7 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 var settingKeys = map[string]bool{
 	"nuclei_path": true, "nmap_path": true, "httpx_path": true, "ffuf_path": true,
 	"default_intensity": true, "default_ports": true, "ai_note": true,
+	"ai.role.planner": true, "ai.role.executor": true, "ai.role.summarizer": true,
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {

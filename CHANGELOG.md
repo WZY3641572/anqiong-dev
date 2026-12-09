@@ -1,5 +1,40 @@
 # 更新日志
 
+## 3.1.0（2026-12-09）
+
+把 3.0 的「赛事接入 + 单题 AI」推进到「无头自主运行 + 可执行 + 可判题 + 可续跑」。这一版的重点不是再加页面，而是给智能体补上手脚和计时器，同时保留原有平台入口。
+
+### 新增
+
+- **无头 autopilot**：`anqiong autopilot --task-file <json> [--data <dir>]`，不需要 UI、登录和浏览器；读取 task-file 里的赛事/目标/VPN/Provider/预算，自动建赛事、导入目标、连接 VPN、同步题目、建 AI 任务并轮询到终态。输出 JSON Lines，最终 `event:result` 带 score/solved/tokens。
+- **判题适配层**：`internal/judge` 抽象 `Adapter`；CTFd 默认 `POST /api/v1/challenges/attempt`、`{"challenge_id":...,"submission":...}`、`data.status=correct`；其他赛事继续走 3.0 的通用 REST 模板。`SubmitFlag` 先由 adapter 生成 path/body，再交给 manager 执行。
+- **预算调度**：`TaskOptions.time_budget_seconds` 与 `token_budget`；赛事任务默认 8 小时 / 2,000,000 token，按实际剩余预算停止，不再固定 14 轮 / 36 次调用。AI 轮次上限提高到 200 / 400（仍受预算约束）。
+- **用量与断点落库**：`tasks` 新增 `tokens_prompt/tokens_completion/tokens_total/ai_turns/ai_tool_calls/resume_cursor`；`SetResumeCursor` 在每个阶段更新；`Recover` 对 `Options.Resume=true` 的赛事任务执行 `RequeueTask`，重启后按任务级断点重跑。
+- **动态 scope**：`POST /api/competitions/{id}/targets`，支持文件/API 批量导入、去重、`replace`，赛事中心 UI 增加「导入目标」按钮；AI 每次 `analyze` 重新读取项目目标，启动后的任务能看到新目标。
+- **受控执行原语**：`exec_command`（赛事任务 + `ANQIONG_EXEC_ENABLED`，首词白名单、超时/输出截断、审计日志）、`read_file`/`write_file`（限制在任务工作区，防 `..` 越界）、`scope_check`（发包前只读校验）。
+- **HTTP 深度**：`http_request` 放开 `GET/HEAD/OPTIONS/POST/PUT/PATCH/DELETE`，支持 `body_base64`、`form`、`files` multipart、`follow_redirects`；`cookie_jar` 查看会话；`http_raw` 改为**原样 TCP/TLS 发送**，保留原始 `Host`、`Content-Length` 与分段 body，不再被 net/http 重写。原始请求会先做 scope 与 Host 校验。
+- **Planner / Executor / Summarizer 角色路由**：`ChatOptions.Role` + `ai.role.planner/executor/summarizer` 设置；绑定可匹配 provider ID、名称或模型名；未匹配时回退全部启用端点。工具设置页增加三个绑定输入。
+- **持久尝试记忆**：新增 `task_attempts` 表，记录每次工具名、参数和结果（截断）；`analyze` 启动时把最近尝试注入 Planner/Worker 上下文，进程重启或跨天续跑不会重复打同一个失败路径；连续 3 次相同动作仍会止损。
+- **Docker 工具链**：运行镜像预装 `nmap/nuclei/ffuf/sqlmap/python3+pwntools/jq/curl/openvpn/git`；`nuclei` 与 `ffuf` 在独立 tools stage 编译，sqlmap 从 PyPI 安装，避开 Alpine 无包与 GitHub 443 被拒的问题。compose 增加 `ANQIONG_EXEC_ENABLED` / `ANQIONG_EXEC_ALLOW`。
+
+### 测试与实测
+
+- `go build ./...`、`go vet ./...`、`gofmt` 通过；`internal/ai`、`internal/judge`、`internal/autopilot`、`internal/store`、`internal/competition`、`internal/engine`、`internal/scan` 测试通过。
+- `node --check internal/web/dist/pages.js`、`node --check internal/web/dist/app.js` 通过。
+- `internal/api` 在 Windows 仍用 `go test -c` 后显式运行，`TestCompetitionAPIListAndCreate` 通过。
+- Docker `anqiong:3.1.0-test` 构建成功；镜像内 `/app/anqiong -version` 输出 `3.1.0`，`nmap/ffuf/nuclei/sqlmap/python3/jq/curl` 均可执行，`python3 import pwn` 通过。
+- Windows 无头 E2E（本地 mock 目标 + mock OpenAI 兼容端点）：Planner 1 条意图 → `list_intents` → `start_intent` → `PUT /probe` 返回 200 → `exec_command echo HEADLESS_OK` 34ms → 最终研判；任务 `done`，5 轮 / 4 次工具 / 720 token，`ai_summary` 明确写出 `uvicorn` 且未误判 Apache；`task_attempts` 落库 4 条，`exec` 审计日志落库。
+
+### 已知边界
+
+- 28 个内置检查仍以指纹/配置级为主，尚未扩到报错注入取数、布尔盲注、SSTI 回显、反序列化利用等可利用级；WebSocket 未实现。
+- `exec_command` 的白名单是命令首词级，允许 `sh/bash` 时仍可在 shell 内访问任意地址；真正的网络级 scope 强制需要容器网络策略/代理，当前依赖隔离容器与人工配置。反弹 shell、SOCKS、端口转发尚未封装成专用工具。
+- `resume_cursor` 是任务级粗粒度续跑：重启后会重新跑扫描阶段，不跳过已完成的扫描。
+- 角色绑定目前是设置页文本输入，没有 provider 下拉；实际 planner/executor/summarizer 路由尚未用真实多模型端点验证。
+- 真实 TSecBench/CTFd 协议、真实 `.ovpn`、真实 token、真实 flag 提交仍未拿到；本轮只验证了 mock 与单测。CTFd 只实现提交，不实现题目列表/启动同步。
+- Docker 运行镜像的 `sqlmap` 来自 PyPI，版本显示 `1.10.12#pip`；如果比赛要求官方 git 版本，需要额外离线包。
+- 动态 scope 对**运行中**任务只在下一次 `analyze` 生效，工具持有的旧 Scope 不会热替换。
+
 ## 3.0.0（2026-12-09）
 
 赛事域落地：从「授权作业平台」补上「外部赛事接入 → VPN 适配 → 单题 AI 解题 → 判题接口提交」的闭环，原有项目、任务、扫描、复核、报告、靶场、远程控制台全部保留。

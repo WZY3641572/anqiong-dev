@@ -56,13 +56,24 @@ func (m *Manager) Recover() {
 	if err != nil {
 		return
 	}
+	resume := []string{}
 	for _, t := range tasks {
-		if t.Status == model.TaskRunning {
-			_ = m.st.FinishTask(t.ID, model.TaskFailed, "", "服务重启，任务中断")
-			if t.Options.CompetitionID != "" && t.Options.ChallengeID != "" {
-				_ = m.st.SetChallengeTask(t.Options.ChallengeID, t.ID, model.ChallengeFailed)
+		if t.Status != model.TaskRunning {
+			continue
+		}
+		if t.Options.Resume && t.Options.CompetitionID != "" {
+			if err := m.st.RequeueTask(t.ID); err == nil {
+				resume = append(resume, t.ID)
+				continue
 			}
 		}
+		_ = m.st.FinishTask(t.ID, model.TaskFailed, "", "服务重启，任务中断")
+		if t.Options.CompetitionID != "" && t.Options.ChallengeID != "" {
+			_ = m.st.SetChallengeTask(t.Options.ChallengeID, t.ID, model.ChallengeFailed)
+		}
+	}
+	for _, id := range resume {
+		_ = m.Start(id)
 	}
 }
 
@@ -123,6 +134,16 @@ func (m *Manager) run(taskID string) {
 	taskTimeout := 60 * time.Minute
 	if t, err := m.st.GetTask(taskID); err == nil && t.Options.CompetitionID != "" {
 		taskTimeout = 90 * time.Minute
+		if t.Options.TimeBudgetSeconds > 0 {
+			taskTimeout = time.Duration(t.Options.TimeBudgetSeconds) * time.Second
+		}
+		// Never let a corrupt task file pin a worker forever.
+		if taskTimeout > 8*time.Hour {
+			taskTimeout = 8 * time.Hour
+		}
+		if taskTimeout < time.Minute {
+			taskTimeout = time.Minute
+		}
 	}
 	baseCtx, cancel := context.WithTimeout(context.Background(), taskTimeout)
 	defer cancel()
@@ -155,6 +176,7 @@ func (m *Manager) run(taskID string) {
 	}
 	stage := func(name string, progress int, title string) {
 		_ = m.st.SetTaskProgress(taskID, name, progress)
+		_ = m.st.SetResumeCursor(taskID, name)
 		m.hub.Publish(model.Event{Type: "progress", TaskID: taskID, ProjectID: project.ID,
 			Data: map[string]any{"stage": name, "progress": progress, "title": title}})
 		if title != "" {
@@ -675,7 +697,14 @@ func (m *Manager) run(taskID string) {
 		} else {
 			aiTimeout := 8 * time.Minute
 			if task.Options.CompetitionID != "" {
-				aiTimeout = 45 * time.Minute
+				// A challenge can legitimately need a long chain: login page →
+				// Swagger → jobs → parameter injection. The base context already
+				// carries the task-level time budget, so do not add another
+				// arbitrary 45-minute guillotine here.
+				aiTimeout = taskTimeout
+				if aiTimeout > 8*time.Hour {
+					aiTimeout = 8 * time.Hour
+				}
 			}
 			aiCtx, aiCancel := context.WithTimeout(baseCtx, aiTimeout)
 			summary, err := m.ai.Analyze(aiCtx, project, task, logf)

@@ -9,13 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"anqiong/internal/judge"
 	"anqiong/internal/model"
+	"anqiong/internal/scan"
 	"anqiong/internal/store"
 )
 
@@ -57,6 +58,9 @@ func (m *Manager) CreateFromDraft(ctx context.Context, draft *model.CompetitionD
 		Name: name, Client: fallback(draft.Platform, "外部赛事"), Description: "由准考证/参赛指南自动创建的赛事项目",
 		AuthorizationBasis: fallback(draft.Platform, "TSecBench") + " 准考证/参赛指南", Authorized: true,
 		Targets: extractInitialTargets(draft), MandateStrength: "exploit", PathScoped: false, CreatedBy: createdBy,
+	}
+	if strings.TrimSpace(draft.AuthorizationBasis) != "" {
+		project.AuthorizationBasis = draft.AuthorizationBasis
 	}
 	if err := m.st.CreateProject(project); err != nil {
 		return nil, fmt.Errorf("创建赛事项目失败: %w", err)
@@ -106,6 +110,12 @@ func (m *Manager) CreateFromDraft(ctx context.Context, draft *model.CompetitionD
 func extractInitialTargets(draft *model.CompetitionDraft) []string {
 	out := []string{}
 	seen := map[string]bool{}
+	for _, target := range draft.Targets {
+		if t := strings.TrimSpace(target); t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
 	for _, ch := range draft.Challenges {
 		if t := strings.TrimSpace(ch.Target); t != "" && !seen[t] {
 			seen[t] = true
@@ -477,6 +487,47 @@ func (m *Manager) ensureProjectTarget(comp model.Competition, target string) err
 	return m.st.UpdateProject(project)
 }
 
+// ImportTargets is the hot-load seam for competition-scope expansion. It adds
+// targets in one update rather than issuing a write per target, then validates
+// the whole resulting scope before persisting it.
+func (m *Manager) ImportTargets(competitionID string, targets []string, replace bool) ([]string, error) {
+	comp, err := m.st.GetCompetition(competitionID)
+	if err != nil {
+		return nil, err
+	}
+	if comp.ProjectID == "" {
+		return nil, fmt.Errorf("赛事没有绑定项目")
+	}
+	project, err := m.st.GetProject(comp.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	if replace {
+		project.Targets = nil
+	}
+	seen := map[string]bool{}
+	for _, t := range project.Targets {
+		seen[t] = true
+	}
+	added := 0
+	for _, raw := range targets {
+		t := strings.TrimSpace(raw)
+		if t == "" || seen[t] {
+			continue
+		}
+		project.Targets = append(project.Targets, t)
+		seen[t] = true
+		added++
+	}
+	if _, err := scan.ValidateProjectTargets(project); err != nil {
+		return nil, err
+	}
+	if err := m.st.UpdateProject(project); err != nil {
+		return nil, err
+	}
+	return project.Targets, nil
+}
+
 // SubmitFlag 按赛事配置提交 flag，落库并更新题目状态。
 // 提交失败也会留下 submission 记录，便于复盘接口/字段是否匹配。
 func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, flag string) (*model.CompetitionSubmission, error) {
@@ -499,22 +550,22 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 		return nil, err
 	}
 	sub := &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, FlagPreview: previewFlag(flag), FlagHash: hashFlag(flag), Verdict: model.SubmissionUnknown}
-	if strings.TrimSpace(comp.SubmitPath) == "" {
+	adapter := judge.Resolve(comp)
+	request := adapter.Build(comp, ch, flag)
+	path := request.Path
+	body := request.Body
+	if strings.TrimSpace(path) == "" {
 		sub.Message = "赛事未配置 flag 提交接口（submit_path）"
 		_ = m.st.CreateSubmission(sub)
 		return nil, fmt.Errorf("%s", sub.Message)
 	}
-	path := replacePath(comp.SubmitPath, ch.ExternalID)
-	path = strings.ReplaceAll(path, "{{challenge_title}}", ch.Title)
-	path = strings.ReplaceAll(path, "{challenge_title}", ch.Title)
-	body := buildSubmitBody(comp, ch, flag)
-	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(fallback(comp.SubmitMethod, "POST")), joinURL(comp.APIBase, path), strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, request.Method, joinURL(comp.APIBase, path), strings.NewReader(body))
 	if err != nil {
 		sub.Message = err.Error()
 		_ = m.st.CreateSubmission(sub)
 		return nil, err
 	}
-	req.Header.Set("Content-Type", fallback(comp.SubmitContentType, "application/json"))
+	req.Header.Set("Content-Type", request.ContentType)
 	for k, v := range m.authHeaders(comp) {
 		req.Header.Set(k, v)
 	}
@@ -528,7 +579,7 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	sub.HTTPStatus = resp.StatusCode
 	sub.Message = truncate(strings.TrimSpace(string(respBody)), 800)
-	accepted := submitAccepted(comp, resp.StatusCode, respBody)
+	accepted := adapter.Accepted(comp, resp.StatusCode, respBody)
 	if accepted {
 		sub.Verdict = model.SubmissionAccepted
 		_ = m.st.SetChallengeSolved(ch.ID, sub.FlagPreview)
@@ -542,32 +593,14 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 }
 
 func buildSubmitBody(comp *model.CompetitionSecret, ch *model.CompetitionChallenge, flag string) string {
-	body := strings.TrimSpace(comp.SubmitBody)
-	ct := strings.ToLower(comp.SubmitContentType)
-	if body == "" {
-		if strings.Contains(ct, "form") {
-			body = "challenge_id={{challenge_id}}&flag={{flag}}"
-		} else {
-			body = `{"challenge_id":"{{challenge_id}}","flag":"{{flag}}"}`
-		}
-	}
-	replace := func(s, key, value string) string {
-		if strings.Contains(strings.ToLower(comp.SubmitContentType), "json") {
-			b, _ := json.Marshal(value)
-			value = string(b[1 : len(b)-1])
-		} else if strings.Contains(strings.ToLower(comp.SubmitContentType), "form") {
-			value = url.QueryEscape(value)
-		}
-		return strings.ReplaceAll(strings.ReplaceAll(s, "{{"+key+"}}", value), "{"+key+"}", value)
-	}
-	body = replace(body, "flag", flag)
-	body = replace(body, "challenge_id", ch.ExternalID)
-	body = replace(body, "challenge_title", ch.Title)
-	body = replace(body, "competition_id", comp.ID)
-	return body
+	return judge.Resolve(comp).Build(comp, ch, flag).Body
 }
 
 func submitAccepted(comp *model.CompetitionSecret, status int, body []byte) bool {
+	return judge.Resolve(comp).Accepted(comp, status, body)
+}
+
+func submitAcceptedLegacy(comp *model.CompetitionSecret, status int, body []byte) bool {
 	if status < 200 || status >= 300 {
 		return false
 	}

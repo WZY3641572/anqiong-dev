@@ -620,7 +620,8 @@ async function loadTaskTab(tab) {
       const t = await api('/tasks/' + task.id);
       state.task = t;
       if (!document.getElementById('task-tab-content')) return;
-      box.innerHTML = '<div class="card"><div class="card-head"><div class="card-title">' + icon('spark') + ' AI 智能研判</div><button class="btn btn-sm" id="ai-run">' + icon('play') + ' 启动研判</button></div><div class="card-body">' +
+      box.innerHTML = '<div class="card"><div class="card-head"><div class="card-title">' + icon('spark') + ' AI 智能研判</div><div class="flex"><span class="badge badge-cyan">' + (t.tokens_total || 0) + ' tokens</span><span class="badge">' + (t.ai_turns || 0) + ' 轮 / ' + (t.ai_tool_calls || 0) + ' 次工具</span><button class="btn btn-sm" id="ai-run">' + icon('play') + ' 启动研判</button></div></div><div class="card-body">' +
+        (t.resume_cursor ? '<div class="muted small" style="margin-bottom:8px">断点：' + esc(t.resume_cursor) + '</div>' : '') +
         (t.ai_summary ? '<div class="md">' + mdRender(t.ai_summary) + '</div>' : '<div class="info-note">尚未生成 AI 分析。点击右上角「启动研判」，智能体将读取当前资产与漏洞，给出攻击链与下一步建议。需要在「模型与设置」中配置 OpenAI 兼容模型。</div>') + '</div></div>';
       const run = document.getElementById('ai-run'); if (run) run.addEventListener('click', async function () {
         try { await api('/tasks/' + task.id + '/analyze', { method: 'POST' }); toast('AI 研判已启动', 'ok'); } catch (e) { toast(e.message, 'err'); }
@@ -950,7 +951,7 @@ function renderCompetitionShell(current, challenges, vpn) {
             '<div class="kv"><span class="k">Token</span><span class="v">' + (comp.api_token_set ? '已配置' : '未配置') + '</span></div>' +
             '<div class="kv"><span class="k">提交</span><span class="v mono">' + esc(comp.submit_path || '未配置') + '</span></div>' +
             '<div class="kv"><span class="k">flag</span><span class="v mono">' + esc(comp.flag_format || '—') + '</span></div>' +
-            '<div style="display:flex;gap:8px" style="margin-top:12px"><button class="btn btn-sm" id="comp-sync">同步题目</button><button class="btn btn-sm" id="add-challenge">手动加题</button></div></div></div>' +
+            '<div style="display:flex;gap:8px" style="margin-top:12px"><button class="btn btn-sm" id="comp-sync">同步题目</button><button class="btn btn-sm" id="comp-targets">导入目标</button><button class="btn btn-sm" id="add-challenge">手动加题</button></div></div></div>' +
         '</div>' +
         '<div class="card" style="margin-top:16px"><div class="card-head"><div class="card-title">' + icon('layers') + ' 题目</div><div class="flex"><span class="tiny muted" id="comp-auto-status"></span><button class="btn btn-sm" id="comp-auto">' + icon('spark') + ' 自动解题</button><button class="btn btn-sm" id="comp-auto-stop" style="display:none">停止</button><span class="tiny muted">' + challenges.length + ' 道</span></div></div><div class="card-body tight">' + challengeHTML + '</div></div>' : emptyBlock('还没有赛事', '在 AI 助手对话里上传准考证、参赛指南和 .ovpn，平台会自动建赛；也可以手动建赛。', 'flag')) +
       '</div></div></div>';
@@ -984,6 +985,19 @@ function bindCompetitionPage(comp) {
   if (sync) sync.addEventListener('click', async function () {
     sync.disabled = true;
     try { const res = await api('/competitions/' + comp.id + '/sync', { method: 'POST', body: {} }); toast('同步完成：' + (res.count || 0) + ' 道题', 'ok'); route(); } catch (e) { toast(e.message, 'err'); sync.disabled = false; }
+  });
+  const targets = document.getElementById('comp-targets');
+  if (targets) targets.addEventListener('click', async function () {
+    const raw = prompt('导入到当前赛事授权范围的目标，每行一个（URL / IP / CIDR）：');
+    if (!raw) return;
+    const list = raw.split(/\n+/).map(function (x) { return x.trim(); }).filter(Boolean);
+    if (!list.length) return;
+    targets.disabled = true;
+    try {
+      const res = await api('/competitions/' + comp.id + '/targets', { method: 'POST', body: { targets: list } });
+      toast('已更新授权范围：' + (res.targets || []).length + ' 个目标', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+    targets.disabled = false;
   });
   const addCh = document.getElementById('add-challenge');
   if (addCh) addCh.addEventListener('click', function () { openChallengeModal(comp); });
@@ -1678,6 +1692,9 @@ async function settingsTools() {
       '<div class="field"><label>ffuf 路径</label><input class="input mono" id="s-ffuf" value="' + esc(settings.ffuf_path || '') + '" placeholder="/usr/local/bin/ffuf"></div>' +
       '<div class="field"><label>默认强度</label><select class="select" id="s-intensity"><option value="quiet" ' + (settings.default_intensity === 'quiet' ? 'selected' : '') + '>安静</option><option value="normal" ' + (!settings.default_intensity || settings.default_intensity === 'normal' ? 'selected' : '') + '>标准</option><option value="aggressive" ' + (settings.default_intensity === 'aggressive' ? 'selected' : '') + '>激进</option></select></div>' +
       '<div class="field"><label>默认端口策略</label><input class="input mono" id="s-ports" value="' + esc(settings.default_ports || 'top') + '" placeholder="top / 80,443,8000-8100"></div>' +
+      '<div class="field"><label>Planner 绑定</label><input class="input mono" id="s-role-planner" value="' + esc(settings['ai.role.planner'] || '') + '" placeholder="模型名称或端点 ID，留空=全部"></div>' +
+      '<div class="field"><label>Executor 绑定</label><input class="input mono" id="s-role-executor" value="' + esc(settings['ai.role.executor'] || '') + '" placeholder="便宜模型，留空=全部"></div>' +
+      '<div class="field"><label>Summarizer 绑定</label><input class="input mono" id="s-role-summarizer" value="' + esc(settings['ai.role.summarizer'] || '') + '" placeholder="摘要模型，留空=全部"></div>' +
     '</div><div class="mt-16"><button class="btn btn-primary" id="s-save">保存设置</button></div></div></div></div>' +
     '<div class="info-note mt-16">Nuclei 为可选增强：安装后平台会自动调用官方模板；未安装时仍可使用内置 28 个检查项。当前端口 / HTTP / 路径扫描由内置引擎完成，Nmap / httpx / ffuf 字段为后续适配预留；工具路径留空时自动从 PATH 查找。</div>';
   document.getElementById('s-save').addEventListener('click', async function () {
@@ -1687,7 +1704,10 @@ async function settingsTools() {
       httpx_path: document.getElementById('s-httpx').value.trim(),
       ffuf_path: document.getElementById('s-ffuf').value.trim(),
       default_intensity: document.getElementById('s-intensity').value,
-      default_ports: document.getElementById('s-ports').value.trim()
+      default_ports: document.getElementById('s-ports').value.trim(),
+      'ai.role.planner': document.getElementById('s-role-planner').value.trim(),
+      'ai.role.executor': document.getElementById('s-role-executor').value.trim(),
+      'ai.role.summarizer': document.getElementById('s-role-summarizer').value.trim()
     };
     this.disabled = true;
     try { await api('/settings', { method: 'PUT', body: body }); toast('设置已保存', 'ok'); } catch (e) { toast(e.message, 'err'); }

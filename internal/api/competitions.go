@@ -349,6 +349,32 @@ func (s *Server) handleCreateChallenge(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, ch)
 }
 
+func (s *Server) handleImportTargets(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Targets []string `json:"targets"`
+		Replace bool     `json:"replace"`
+	}
+	if err := decode(r, &in); err != nil {
+		fail(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if len(in.Targets) == 0 {
+		fail(w, http.StatusBadRequest, "targets 不能为空")
+		return
+	}
+	targets, err := s.comp.ImportTargets(r.PathValue("id"), in.Targets, in.Replace)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	uid := ""
+	if u := currentUser(r); u != nil {
+		uid = u.ID
+	}
+	s.st.AddAudit(uid, "competition.targets", r.PathValue("id"), strings.Join(in.Targets, ","), r.RemoteAddr)
+	writeJSON(w, http.StatusOK, map[string]any{"targets": targets})
+}
+
 func (s *Server) handleSyncChallenges(w http.ResponseWriter, r *http.Request) {
 	items, err := s.comp.SyncChallenges(r.Context(), r.PathValue("id"))
 	if err != nil {

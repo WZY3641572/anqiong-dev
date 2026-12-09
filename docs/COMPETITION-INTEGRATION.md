@@ -1,4 +1,4 @@
-# 赛事接入与解题闭环（v3.0.0）
+# 赛事接入与解题闭环（v3.1.0）
 
 黯穹 v3.0.0 在原有「项目授权 → 侦察 → 验证 → AI 研判 → 报告」主线上，增加了一个独立的**赛事域**。它不替代原来的作业平台，也不把平台改成第二个 CTF 平台；它解决的是：
 
@@ -216,22 +216,36 @@ curl -X POST .../api/challenges/{id}/start
 curl -X POST .../api/challenges/{id}/submit -d '{"flag":"flag{...}"}'
 ```
 
-## 9. 已验证与未验证
+## 9. 无头运行（3.1.0）
 
-已通过：
+无图形环境、CI 或比赛容器里不需要打开浏览器，直接：
 
-- `go build ./...`；
-- `go vet ./...`；
+```bash
+anqiong autopilot --task-file /data/task.json --data /data
+```
+
+task-file 的字段、预算、退出码和已知边界见 [`AUTOPILOT.md`](AUTOPILOT.md)。平台仍保留原有 HTTP/UI 入口，二者共用同一个 SQLite 数据目录，但不要同时对同一数据目录启动两个进程。
+
+## 10. 已验证与未验证
+
+已通过（3.1.0）：
+
+- `go build ./...`、`go vet ./...`、`gofmt`；
 - `internal/competition`：VPN 配置重写、flag 接受/拒绝、列表包装解析、启动容器解析；
-- `internal/store`：赛事 CRUD、加密字段、重启清理；
-- `internal/ai`：赛事 `submit_flag` 工具；
-- `internal/api`：赛事创建/列表接口（因 Windows 测试二进制执行限制，使用显式测试二进制运行通过）；
-- 前端 `node --check pages.js/app.js`。
+- `internal/store`：赛事 CRUD、加密字段、重启清理、`task_attempts` 持久化；
+- `internal/ai`：赛事 `submit_flag`、`exec_command`、原始 HTTP 解析、重复动作止损；
+- `internal/judge`：CTFd 与通用适配器；
+- `internal/scan`：`DoRaw` 保留原始 Host 与 body；
+- `internal/api`：赛事创建/列表接口（Windows 测试二进制用 `go test -c` 后显式运行）；
+- 前端 `node --check pages.js/app.js`；
+- Docker `anqiong:3.1.0-test`：`/app/anqiong -version` 为 3.1.0，`nmap/ffuf/nuclei/sqlmap/python3+pwntools` 可用；
+- Windows 无头 E2E：mock Provider + mock 目标，Planner → 意图 → `PUT /probe` 200 → `exec_command` 成功，任务 `done`，720 token / 5 轮 / 4 工具，尝试记录落库。
 
-尚未在真实 TSecBench API 和真实 `.ovpn` 上跑通：
+尚未在真实环境验证：
 
-- 真实题目列表/启动/提交字段需要准考证或抓包确认；
-- 本机 Windows 没有 `openvpn`，VPN 真实连通未测；
-- 真实模型端到端受 GLM 限流影响未完成。
+- 真实 TSecBench API、真实 `.ovpn`、真实 token 与真实 flag 提交；
+- CTFd 的题目列表/启动同步（当前只有提交适配）；
+- 真实多模型 planner/executor/summarizer 路由；
+- 8 小时连续运行、kill -9 后续跑、真实比赛规模下的 token 成本。
 
-这些不影响代码交付，但上线前必须用真实指南做一次预检。
+上线前必须用真实指南做一次预检；mock 通过不等于真实赛事通过。

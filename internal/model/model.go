@@ -115,6 +115,13 @@ type Task struct {
 	CreatedAt   time.Time   `json:"created_at"`
 	StartedAt   *time.Time  `json:"started_at,omitempty"`
 	FinishedAt  *time.Time  `json:"finished_at,omitempty"`
+	// AI 用量与断点信息用于成本核算和重启续跑，不影响原有任务字段。
+	TokensPrompt     int    `json:"tokens_prompt"`
+	TokensCompletion int    `json:"tokens_completion"`
+	TokensTotal      int    `json:"tokens_total"`
+	AITurns          int    `json:"ai_turns"`
+	AIToolCalls      int    `json:"ai_tool_calls"`
+	ResumeCursor     string `json:"resume_cursor,omitempty"`
 }
 
 type TaskOptions struct {
@@ -137,6 +144,11 @@ type TaskOptions struct {
 	// 并可调用 submit_flag 将验证通过的 flag 回传赛事平台。
 	CompetitionID string `json:"competition_id,omitempty"`
 	ChallengeID   string `json:"challenge_id,omitempty"`
+	// TimeBudgetSeconds / TokenBudget 由无头 autopilot 或赛事队列设置。
+	// 0 表示沿用平台既有的固定上限，保持旧任务行为不变。
+	TimeBudgetSeconds int  `json:"time_budget_seconds,omitempty"`
+	TokenBudget       int  `json:"token_budget,omitempty"`
+	Resume            bool `json:"resume,omitempty"`
 }
 
 type TaskLog struct {
@@ -146,6 +158,19 @@ type TaskLog struct {
 	Source  string    `json:"source"`
 	Message string    `json:"message"`
 	TS      time.Time `json:"ts"`
+}
+
+// TaskAttempt is the durable "what did we already try" record. It survives a
+// process restart, so an autopilot task resumed tomorrow can see yesterday's
+// failed paths instead of replaying the same request forever.
+type TaskAttempt struct {
+	ID        int64     `json:"id"`
+	ProjectID string    `json:"project_id"`
+	TaskID    string    `json:"task_id"`
+	Tool      string    `json:"tool"`
+	Args      string    `json:"args"`
+	Result    string    `json:"result"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type Asset struct {

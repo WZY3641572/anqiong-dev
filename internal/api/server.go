@@ -114,6 +114,7 @@ func (s *Server) routes() {
 	m.HandleFunc("DELETE /api/competitions/{id}", s.auth(s.handleDeleteCompetition))
 	m.HandleFunc("GET /api/competitions/{id}/challenges", s.auth(s.handleListChallenges))
 	m.HandleFunc("POST /api/competitions/{id}/challenges", s.auth(s.handleCreateChallenge))
+	m.HandleFunc("POST /api/competitions/{id}/targets", s.auth(s.handleImportTargets))
 	m.HandleFunc("POST /api/competitions/{id}/sync", s.auth(s.handleSyncChallenges))
 	m.HandleFunc("GET /api/competitions/{id}/autopilot", s.auth(s.handleAutopilotStatus))
 	m.HandleFunc("POST /api/competitions/{id}/autopilot", s.auth(s.handleStartAutopilot))
