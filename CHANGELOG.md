@@ -1,5 +1,39 @@
 # 更新日志
 
+## 3.0.0（2026-12-09）
+
+赛事域落地：从「授权作业平台」补上「外部赛事接入 → VPN 适配 → 单题 AI 解题 → 判题接口提交」的闭环，原有项目、任务、扫描、复核、报告、靶场、远程控制台全部保留。
+
+### 新增
+
+- **赛事数据模型**：新增 `competitions`、`vpn_profiles`、`competition_challenges`、`competition_submissions`、`chat_attachments` 五张表；赛事 Token、VPN 配置、VPN 账号密码继续用 AES-GCM 加密落库。
+- **平台内 OpenVPN**：`internal/competition/vpn.go` 解析 `.ovpn` 的 remote/协议/网段；重写时删除 `redirect-gateway` 与原 `route`，统一 `route-nopull`，只加一条赛事网段路由；支持 `auth-user-pass` 临时凭据文件（0600）；`ANQIONG_OPENVPN_BIN` 可指定二进制。
+- **赛事适配层**：通用 REST 适配，不硬编码 TSecBench 协议；支持数组/`data`/`challenges`/`items`/`list`/`results` 包装解析，题目字段兼容 `challenge_id/uuid/slug`、`container_addr/address/target/url` 等。
+- **flag 提交**：`submit_path`、`submit_method`、`submit_content_type`、`submit_body` 模板可配置；支持 `{{flag}}`、`{{challenge_id}}`、`{{challenge_title}}`、`{{competition_id}}`；成功字段/值、`success/correct/accepted/ok`、`status`、`code` 多级判定；flag 只存 SHA-256 哈希与脱敏 preview。
+- **AI 赛事上下文**：任务选项新增 `CompetitionID`/`ChallengeID`；赛事任务注入题面、目标、flag 格式、指南摘录和赛事系统提示；AI 上限从 14 轮 / 36 次工具提高到 48 轮 / 160 次；引擎总超时 90 分钟、AI 阶段 45 分钟。
+- **`submit_flag` 工具**：只有真实拿到 flag 才允许调用；accepted 时提前结束任务并把题目置 `solved`；SSE 事件中的 flag 参数替换为 `***`。
+- **AI 对话导入**：聊天附件支持 `.ovpn/.txt/.md/.json/.pdf` 文本；消息或附件命中赛事关键词时异步走赛事导入；AI 抽取 + 正则兜底；自动建赛事、建项目、保存 VPN、尝试同步题目。
+- **赛事中心**：新增导航与 `#/competition` 页面：赛事列表、解题进度/得分/VPN/提交接口统计、VPN 导入/连接/断开/日志、赛事接口设置、题目表、启动/AI 解题/提交/任务跳转、手动加题、AI 导入赛事。
+- **自动批量解题**：新增 `POST /api/competitions/{id}/autopilot`、状态查询与停止接口；有 VPN 档案时要求先连接，按分值顺序逐题启动容器、创建赛事任务、等待完成；队列最长 8 小时，支持手动停止，状态在赛事中心题目卡显示。
+- **原有功能保留**：项目授权、硬范围校验、Planner 意图、工具能力闸门、复核、报告、靶场、远程控制台、任务守护等入口与行为不变；赛事项目只是多了一个自动创建的项目来源。
+- **Docker**：镜像加入 `openvpn` 与 `iproute2`；新增 `docker-compose.competition.yml`（`NET_ADMIN`、`/dev/net/tun`、root 运行）用于 Linux 主机上的 VPN 场景。
+
+### 测试
+
+- `internal/competition`：`TestParseVPNKeepsOnlyCompetitionRoute`、`TestParseVPNRejectsMissingRemote`、`TestRewriteAuthUserPass`、`TestVPNRuntimeProfileNotStarted`、`TestSubmitFlagMarksChallengeSolved`、`TestSubmitFlagRejected`、`TestSubmitAcceptedDoesNotTreatIncorrectAsCorrect`、`TestSyncAndStartChallengeWithWrappedResponse`。
+- `internal/store`：`TestCompetitionStoreLifecycle`。
+- `internal/ai`：`TestCompetitionSubmitFlagTool`、`TestSanitizeVPNForModelRedactsInlineSecrets`。
+- `internal/api`：`TestCompetitionAPIListAndCreate`。
+- `go build ./...`、`go vet ./...`、`node --check internal/web/dist/pages.js`、`node --check internal/web/dist/app.js` 通过；`docker build -t anqiong:3.0.0-test .` 成功，镜像内 `anqiong -version` 输出 3.0.0。
+
+### 已知边界
+
+- 真实 TSecBench 的列表/启动/提交协议尚未拿到官方字段，当前是通用 REST + 可配置路径/模板；接入真实指南后需要在赛事中心核对字段。
+- 本机 Windows 已检测到 `C:\Program Files\OpenVPN\bin\openvpn.exe`，但没有本次比赛的真实 `.ovpn`，只验证到“无效配置返回 502 + VPN 状态 error”的错误路径；真实 VPN 连通与 `10.0.100.58` 预检未完成。
+- 聊天 PDF 附件仍按文本处理，PDF 需要先转文本；未内置 PDF 文本抽取。
+- 启动容器当前固定 POST；如真实 API 使用 GET/不同 body，需要补配置或改适配层。
+- `internal/api` 测试在 Windows 直接 `go test` 会被测试二进制执行策略拦截，本轮用 `go test -c` + 显式二进制运行通过，不是代码失败。
+
 ## 2.8.0（2026-12-03）
 
 开源/闭源竞品对比 + GLM 官方 API 全功能测试驱动的能力升级：开放 API（解锁 CI/CD）。

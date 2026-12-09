@@ -1,0 +1,177 @@
+package competition
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"anqiong/internal/model"
+	"anqiong/internal/store"
+)
+
+func TestSubmitFlagMarksChallengeSolved(t *testing.T) {
+	var gotAuth, gotBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "flag 正确"})
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "mock", APIBase: server.URL, SubmitPath: "/submit", TokenHeader: "Authorization", TokenPrefix: "Bearer"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "xben-001", Title: "测试题", Status: model.ChallengeRunning}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	sub, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, "flag{real}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Verdict != model.SubmissionAccepted {
+		t.Fatalf("verdict = %s body=%s", sub.Verdict, sub.Message)
+	}
+	if gotAuth != "Bearer secret" {
+		t.Fatalf("auth header = %q", gotAuth)
+	}
+	if !strings.Contains(gotBody, `"flag":"flag{real}"`) || !strings.Contains(gotBody, `"challenge_id":"xben-001"`) {
+		t.Fatalf("body = %s", gotBody)
+	}
+	if sub.FlagPreview == "flag{real}" {
+		t.Fatalf("flag should be masked: %s", sub.FlagPreview)
+	}
+	got, _ := st.GetChallenge(ch.ID)
+	if got.Status != model.ChallengeSolved {
+		t.Fatalf("challenge status = %s", got.Status)
+	}
+	// 已 solved 后再次提交不应重复请求，直接返回 accepted。
+	gotAuth = ""
+	sub2, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, "flag{real}")
+	if err != nil || sub2.Verdict != model.SubmissionAccepted || gotAuth != "" {
+		t.Fatalf("second submit = %+v err=%v auth=%q", sub2, err, gotAuth)
+	}
+}
+
+func TestSubmitFlagRejected(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "flag 错误"})
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "mock", APIBase: server.URL, SubmitPath: "/submit"}
+	if err := st.CreateCompetition(comp, ""); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "xben-002", Title: "测试题", Status: model.ChallengeRunning}
+	_ = st.UpsertChallenge(ch)
+	m := NewManager(st, dir)
+	sub, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, "flag{wrong}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Verdict != model.SubmissionRejected {
+		t.Fatalf("verdict = %s", sub.Verdict)
+	}
+	got, _ := st.GetChallenge(ch.ID)
+	if got.Status == model.ChallengeSolved {
+		t.Fatal("rejected flag should not mark solved")
+	}
+}
+
+func TestSyncAndStartChallengeWithWrappedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/challenges":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"list": []any{
+				map[string]any{"challenge_id": "xben-104-24", "name": "Wrapped", "score": 500, "difficulty": "hard", "container_addr": "10.0.100.58"},
+			}}})
+		case "/api/challenges/xben-104-24/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"container_addr": "http://10.0.100.58:8080", "instance_id": "c-1"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	project := &model.Project{Name: "p", Authorized: true, Targets: []string{"10.0.100.58"}}
+	if err := st.CreateProject(project); err != nil {
+		t.Fatal(err)
+	}
+	comp := &model.Competition{Name: "mock", ProjectID: project.ID, APIBase: server.URL,
+		ListPath: "/api/challenges", StartPath: "/api/challenges/{challenge_id}/start"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	items, err := m.SyncChallenges(context.Background(), comp.ID)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("sync items=%d err=%v", len(items), err)
+	}
+	if items[0].ExternalID != "xben-104-24" || items[0].Points != 500 || items[0].Target != "10.0.100.58" {
+		t.Fatalf("parsed challenge = %+v", items[0])
+	}
+	got, err := m.StartChallenge(context.Background(), items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Target != "http://10.0.100.58:8080" || got.Status != model.ChallengeRunning || got.ContainerID != "c-1" {
+		t.Fatalf("started = %+v", got)
+	}
+}
+
+func TestDraftFromTextExtractsCommonEndpoints(t *testing.T) {
+	guide := "赛事平台 https://tsecbench.example\nPOST /api/challenges/{challenge_id}/start\nPOST /api/challenges/{challenge_id}/submit\ntoken: abcdefghijklmnopqrstuvwxyz"
+	d := DraftFromText(guide, "", "")
+	if d.StartPath != "/api/challenges/{challenge_id}/start" {
+		t.Fatalf("start=%q", d.StartPath)
+	}
+	if d.SubmitPath != "/api/challenges/{challenge_id}/submit" {
+		t.Fatalf("submit=%q", d.SubmitPath)
+	}
+	if d.APIToken == "" || d.APIBase != "https://tsecbench.example" {
+		t.Fatalf("base=%q token=%q", d.APIBase, d.APIToken)
+	}
+}
+
+func TestSubmitAcceptedDoesNotTreatIncorrectAsCorrect(t *testing.T) {
+	comp := &model.CompetitionSecret{SubmitSuccessField: "", SubmitSuccessValue: "true"}
+	if submitAccepted(comp, 200, []byte(`{"success":false,"message":"flag incorrect"}`)) {
+		t.Fatal("incorrect flag must be rejected")
+	}
+	if submitAccepted(comp, 200, []byte(`{"success":true}`)) == false {
+		t.Fatal("explicit success must be accepted")
+	}
+	if submitAccepted(comp, 200, []byte(`{"message":"flag 正确"}`)) == false {
+		t.Fatal("Chinese accepted message must be accepted")
+	}
+	if submitAccepted(comp, 200, []byte(`{"code":0,"message":"flag incorrect"}`)) {
+		t.Fatal("code=0 must not hide an incorrect flag")
+	}
+}

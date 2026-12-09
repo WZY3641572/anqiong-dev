@@ -1,0 +1,60 @@
+package competition
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestParseVPNKeepsOnlyCompetitionRoute(t *testing.T) {
+	raw := `client
+dev tun
+proto udp
+remote 10.0.100.1 1194
+redirect-gateway def1
+route 10.0.0.0 255.0.0.0
+auth-user-pass
+`
+	profile, cfg, err := ParseVPN(raw, "10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.RemoteHost != "10.0.100.1" || profile.RemotePort != 1194 || profile.Protocol != "udp" {
+		t.Fatalf("profile = %+v", profile)
+	}
+	if profile.CIDR != "10.0.0.0/8" {
+		t.Fatalf("cidr = %s", profile.CIDR)
+	}
+	if strings.Contains(cfg, "redirect-gateway") {
+		t.Fatalf("default route was preserved:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "route-nopull") || !strings.Contains(cfg, "route 10.0.0.0 255.0.0.0") {
+		t.Fatalf("competition route missing:\n%s", cfg)
+	}
+	if strings.Contains(cfg, "route 10.0.0.0 255.0.0.0\nroute 10.0.0.0") {
+		t.Fatalf("duplicate route:\n%s", cfg)
+	}
+}
+
+func TestParseVPNRejectsMissingRemote(t *testing.T) {
+	if _, _, err := ParseVPN("client\ndev tun\n", "10.0.0.0/8"); err == nil {
+		t.Fatal("expected missing remote error")
+	}
+}
+
+func TestRewriteAuthUserPass(t *testing.T) {
+	cfg := "client\nauth-user-pass\nauth-user-pass /old/path\n"
+	out := rewriteAuthUserPass(cfg, "/tmp/new.auth")
+	if strings.Count(out, "auth-user-pass /tmp/new.auth") != 2 {
+		t.Fatalf("auth rewrite failed:\n%s", out)
+	}
+}
+
+func TestVPNRuntimeProfileNotStarted(t *testing.T) {
+	v := NewVPNManager(t.TempDir())
+	if v.Running() {
+		t.Fatal("new manager should be stopped")
+	}
+	if v.Current() != "" {
+		t.Fatal("new manager should have no profile")
+	}
+}

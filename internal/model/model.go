@@ -133,6 +133,10 @@ type TaskOptions struct {
 	Subdomain        *bool    `json:"subdomain,omitempty"`
 	PassiveSubdomain *bool    `json:"passive_subdomain,omitempty"`
 	ActiveChecks     *bool    `json:"active_checks,omitempty"`
+	// 赛事上下文：任务从哪个赛事/题目发起。存在时 AI 会拿到题面、目标和 flag 格式，
+	// 并可调用 submit_flag 将验证通过的 flag 回传赛事平台。
+	CompetitionID string `json:"competition_id,omitempty"`
+	ChallengeID   string `json:"challenge_id,omitempty"`
 }
 
 type TaskLog struct {

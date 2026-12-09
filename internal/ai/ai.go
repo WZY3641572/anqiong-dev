@@ -15,14 +15,22 @@ import (
 )
 
 type Runner struct {
-	cfg *config.Config
-	st  *store.Store
-	hub *events.Hub
+	cfg   *config.Config
+	st    *store.Store
+	hub   *events.Hub
+	flags FlagSubmitter
+}
+
+// FlagSubmitter 由赛事域实现，避免 ai 包反向依赖 competition 包。
+type FlagSubmitter interface {
+	SubmitFlag(ctx context.Context, competitionID, challengeID, flag string) (*model.CompetitionSubmission, error)
 }
 
 func NewRunner(cfg *config.Config, st *store.Store, hub *events.Hub) *Runner {
 	return &Runner{cfg: cfg, st: st, hub: hub}
 }
+
+func (r *Runner) SetFlagSubmitter(f FlagSubmitter) { r.flags = f }
 
 type ChatMessage struct {
 	Role       string     `json:"role"`
@@ -97,8 +105,22 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 	facts, _ := r.st.ListFacts(project.ID, "", 120)
 	caps, _ := r.st.ListCapabilities(project.ID, "", 120)
 	situation := buildSituation(project, task, assets, findings, facts, caps)
+	var comp *model.Competition
+	var challenge *model.CompetitionChallenge
+	if task.Options.CompetitionID != "" {
+		comp, _ = r.st.GetCompetition(task.Options.CompetitionID)
+		if task.Options.ChallengeID != "" {
+			challenge, _ = r.st.GetChallenge(task.Options.ChallengeID)
+		}
+	}
+	if challenge != nil {
+		situation += "\n\n" + competitionSituation(comp, challenge)
+	}
 
 	system := systemPrompt(project, task)
+	if challenge != nil {
+		system += competitionSystemPrompt(comp, challenge)
+	}
 	messages := []ChatMessage{
 		{Role: "system", Content: system},
 		{Role: "user", Content: situation},
@@ -136,6 +158,11 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 	var finalSummary string
 	turns := 0
 	maxTurns := 14
+	maxToolCalls := 36
+	if challenge != nil {
+		maxTurns = 48
+		maxToolCalls = 160
+	}
 	toolCalls := 0
 	for turns < maxTurns {
 		if ctx.Err() != nil {
@@ -160,7 +187,7 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 		}
 		for _, call := range msg.ToolCalls {
 			toolCalls++
-			if toolCalls > 36 {
+			if toolCalls > maxToolCalls {
 				finalSummary = "已达到工具调用上限，停止自主分析。"
 				break
 			}
@@ -171,12 +198,16 @@ func (r *Runner) Analyze(ctx context.Context, project *model.Project, task *mode
 			if done {
 				finalSummary = summary
 			}
+			eventArgs := args
+			if name == "submit_flag" {
+				eventArgs = `{"flag":"***"}`
+			}
 			messages = append(messages, ChatMessage{
 				Role: "tool", ToolCallID: call.ID, Name: name,
 				Content: wrapUntrusted(result),
 			})
 			r.hub.Publish(model.Event{Type: "ai", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{
-				"tool": name, "args": truncate(args, 800), "result": truncate(result, 1600),
+				"tool": name, "args": truncate(eventArgs, 800), "result": truncate(result, 1600),
 			}})
 			logf("ai", "工具 %s 返回 %d 字节", name, len(result))
 			if done {
@@ -436,6 +467,41 @@ func jsonStrings(v any) []string {
 	default:
 		return nil
 	}
+}
+
+func competitionSituation(comp *model.Competition, ch *model.CompetitionChallenge) string {
+	var b strings.Builder
+	b.WriteString("【赛事上下文】\n")
+	if comp != nil {
+		fmt.Fprintf(&b, "赛事：%s（%s）\nVPN：%s / %s\n", comp.Name, comp.Platform, comp.VPNStatus, fallback(comp.VPNCIDR, "未配置"))
+	}
+	fmt.Fprintf(&b, "题目：%s\n分类：%s / %s / %d 分\n目标：%s\n", ch.Title, ch.Category, ch.Difficulty, ch.Points, fallback(ch.Target, "未下发"))
+	if ch.Description != "" {
+		b.WriteString("题面：\n" + truncate(ch.Description, 4000) + "\n")
+	}
+	if ch.FlagFormat != "" {
+		b.WriteString("flag 格式：" + ch.FlagFormat + "\n")
+	}
+	if comp != nil && comp.GuideText != "" {
+		b.WriteString("参赛指南摘录：\n" + truncate(comp.GuideText, 2500) + "\n")
+	}
+	return b.String()
+}
+
+func competitionSystemPrompt(comp *model.Competition, ch *model.CompetitionChallenge) string {
+	event := "赛事"
+	if comp != nil && comp.Name != "" {
+		event = comp.Name
+	}
+	return fmt.Sprintf(`
+
+赛事模式（在授权边界内执行）：
+- 当前赛事：%s；这是赛事靶场，不是真实业务系统；授权来自赛事准考证/参赛指南。仍然只允许访问题目目标：%s。
+- 你的目标不是写渗透报告，而是拿到该题 flag。围绕题面、目标地址和 flag 格式自主验证，优先形成可复现的利用链。
+- 只有确实从响应、文件、回显或题目服务中拿到 flag 时才调用 submit_flag；禁止猜测 flag、禁止把示例 flag 提交。
+- 提交被拒绝时，读取返回信息并调整利用；提交被接受后立即停止该题。
+- 若题目需要当前工具面覆盖不到的能力，明确写出缺口和下一步，不要假装成功。
+`, event, fallback(ch.Target, "未下发"))
 }
 
 func systemPrompt(project *model.Project, task *model.Task) string {

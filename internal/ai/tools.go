@@ -667,6 +667,30 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		return "已提交", true, in.Summary
 	}
 
+	if task.Options.CompetitionID != "" && task.Options.ChallengeID != "" && r.flags != nil {
+		reg.defs = append(reg.defs, toolDef("submit_flag", "将本题拿到的 flag 提交到赛事平台。只有从题目响应/文件/回显中真实取得 flag 才能调用；禁止猜测。",
+			map[string]any{"flag": map[string]any{"type": "string", "description": "完整 flag 字符串"}}, []string{"flag"}))
+		reg.handlers["submit_flag"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+			var in struct {
+				Flag string `json:"flag"`
+			}
+			_ = json.Unmarshal(args, &in)
+			in.Flag = strings.TrimSpace(in.Flag)
+			if in.Flag == "" {
+				return "ERROR: flag 不能为空", false, ""
+			}
+			sub, err := r.flags.SubmitFlag(ctx, task.Options.CompetitionID, task.Options.ChallengeID, in.Flag)
+			if err != nil {
+				return "ERROR: 提交失败: " + err.Error(), false, ""
+			}
+			payload, _ := json.Marshal(map[string]any{"verdict": sub.Verdict, "message": sub.Message, "flag_preview": sub.FlagPreview})
+			if sub.Verdict == model.SubmissionAccepted {
+				return string(payload), true, "flag 已提交并被赛事平台接受。"
+			}
+			return string(payload), false, ""
+		}
+	}
+
 	return reg
 }
 

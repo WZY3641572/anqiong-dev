@@ -1,0 +1,739 @@
+package competition
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"anqiong/internal/model"
+	"anqiong/internal/store"
+)
+
+type Manager struct {
+	st   *store.Store
+	vpn  *VPNManager
+	http *http.Client
+}
+
+func NewManager(st *store.Store, dataDir string) *Manager {
+	return &Manager{
+		st: st, vpn: NewVPNManager(dataDir),
+		http: &http.Client{Timeout: 20 * time.Second},
+	}
+}
+
+func (m *Manager) VPN() *VPNManager { return m.vpn }
+
+// CreateFromDraft 从 AI/正则抽取的草案创建赛事与项目。
+// 项目授权范围只包含准考证中明确出现的资产；题目容器启动后再按题目地址追加。
+func (m *Manager) CreateFromDraft(ctx context.Context, draft *model.CompetitionDraft, vpnRaw, vpnUser, vpnPass, createdBy string) (*model.Competition, error) {
+	if draft == nil {
+		return nil, fmt.Errorf("赛事草案为空")
+	}
+	name := strings.TrimSpace(draft.Name)
+	if name == "" {
+		name = "赛事 " + time.Now().Format("01-02 15:04")
+	}
+	var vpnProfile *model.VPNProfile
+	var vpnConfig string
+	if strings.TrimSpace(vpnRaw) != "" {
+		profile, cfg, err := ParseVPN(vpnRaw, draft.CIDR)
+		if err != nil {
+			return nil, fmt.Errorf("VPN 配置解析失败: %w", err)
+		}
+		vpnProfile, vpnConfig = profile, cfg
+	}
+	project := &model.Project{
+		Name: name, Client: fallback(draft.Platform, "外部赛事"), Description: "由准考证/参赛指南自动创建的赛事项目",
+		AuthorizationBasis: fallback(draft.Platform, "TSecBench") + " 准考证/参赛指南", Authorized: true,
+		Targets: extractInitialTargets(draft), MandateStrength: "exploit", PathScoped: false, CreatedBy: createdBy,
+	}
+	if err := m.st.CreateProject(project); err != nil {
+		return nil, fmt.Errorf("创建赛事项目失败: %w", err)
+	}
+	comp := &model.Competition{
+		Name: name, Platform: fallback(draft.Platform, "TSecBench"), ProjectID: project.ID,
+		APIBase: strings.TrimSpace(draft.APIBase), TokenHeader: fallback(draft.TokenHeader, "Authorization"),
+		TokenPrefix: fallback(draft.TokenPrefix, "Bearer"), ListPath: strings.TrimSpace(draft.ListPath),
+		StartPath: strings.TrimSpace(draft.StartPath), SubmitPath: strings.TrimSpace(draft.SubmitPath),
+		SubmitMethod: fallback(draft.SubmitMethod, "POST"), SubmitContentType: fallback(draft.SubmitContentType, "application/json"),
+		SubmitBody: strings.TrimSpace(draft.SubmitBody), SubmitSuccessField: draft.SubmitSuccessField,
+		SubmitSuccessValue: draft.SubmitSuccessValue, FlagFormat: strings.TrimSpace(draft.FlagFormat),
+		GuideText: truncate(draft.GuideText, 20000), Status: model.CompetitionReady, CreatedBy: createdBy,
+	}
+	if comp.APIBase == "" {
+		comp.APIBase = firstURL(draft.GuideText)
+	}
+	if err := m.st.CreateCompetition(comp, strings.TrimSpace(draft.APIToken)); err != nil {
+		_ = m.st.DeleteProject(project.ID)
+		return nil, fmt.Errorf("创建赛事失败: %w", err)
+	}
+	if vpnProfile != nil {
+		vpnProfile.CompetitionID = comp.ID
+		if err := m.st.CreateVPNProfile(vpnProfile, vpnConfig, vpnUser, vpnPass); err != nil {
+			return comp, fmt.Errorf("保存 VPN 配置失败: %w", err)
+		}
+		comp.VPNProfileID = vpnProfile.ID
+		comp.VPNStatus = model.VPNStopped
+		comp.VPNRemote = vpnProfile.RemoteHost + ":" + strconv.Itoa(vpnProfile.RemotePort)
+		comp.VPNCIDR = vpnProfile.CIDR
+		_ = m.st.UpdateCompetition(comp)
+	}
+	for _, ch := range draft.Challenges {
+		if strings.TrimSpace(ch.Title) == "" {
+			continue
+		}
+		item := &model.CompetitionChallenge{
+			CompetitionID: comp.ID, ExternalID: ch.ExternalID, Title: strings.TrimSpace(ch.Title),
+			Category: ch.Category, Difficulty: ch.Difficulty, Points: ch.Points, Description: ch.Description,
+			Target: ch.Target, FlagFormat: fallback(ch.FlagFormat, comp.FlagFormat), Status: model.ChallengeImported,
+		}
+		_ = m.st.UpsertChallenge(item)
+	}
+	return comp, nil
+}
+
+func extractInitialTargets(draft *model.CompetitionDraft) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, ch := range draft.Challenges {
+		if t := strings.TrimSpace(ch.Target); t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	for _, match := range ipv4RE.FindAllString(draft.GuideText, -1) {
+		if !seen[match] {
+			seen[match] = true
+			out = append(out, match)
+		}
+	}
+	return out
+}
+
+func fallback(v, def string) string {
+	if strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "\n...[truncated]"
+}
+
+func firstURL(text string) string {
+	for _, match := range urlRE.FindAllString(text, -1) {
+		if !strings.Contains(match, "openvpn") {
+			return strings.TrimRight(match, ".,);")
+		}
+	}
+	return ""
+}
+
+var (
+	urlRE      = regexp.MustCompile(`https?://[^\s<>"']+`)
+	ipv4RE     = regexp.MustCompile(`\b(?:10|172|192)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`)
+	tokenRE    = regexp.MustCompile(`(?i)(?:api[_-]?token|token|api[_-]?key|authorization)\s*[:=]\s*(?:bearer\s+)?([A-Za-z0-9._\-]{16,})`)
+	cidrRE     = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}\b`)
+	flagFmtRE  = regexp.MustCompile(`(?i)(?:flag|ctf|actf)\{[^}\s]{0,64}\}`)
+	endpointRE = regexp.MustCompile(`(?i)(?:GET|POST|PUT|PATCH)\s+(/[A-Za-z0-9_./{}:\-]+)`)
+)
+
+// DraftFromText 是不依赖模型的兜底抽取：URL、token、网段、flag 前缀和行内题目。
+func DraftFromText(guide, ticket, vpnRaw string) *model.CompetitionDraft {
+	text := guide + "\n" + ticket
+	d := &model.CompetitionDraft{Name: "TSecBench 赛事", Platform: "TSecBench", GuideText: truncate(text, 20000)}
+	if u := firstURL(text); u != "" {
+		d.APIBase = u
+	}
+	if tok := tokenRE.FindStringSubmatch(text); len(tok) > 1 {
+		d.APIToken = tok[1]
+	}
+	if cidr := cidrRE.FindString(text); cidr != "" {
+		d.CIDR = cidr
+	}
+	// 指南里常见的 "POST /api/.../start" 行；按关键词归到列表/启动/提交。
+	for _, m := range endpointRE.FindAllStringSubmatch(text, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		path := strings.TrimRight(m[1], ".,;")
+		low := strings.ToLower(path)
+		switch {
+		case strings.Contains(low, "submit") || strings.Contains(low, "flag"):
+			if d.SubmitPath == "" {
+				d.SubmitPath = path
+			}
+		case strings.Contains(low, "start") || strings.Contains(low, "launch") || strings.Contains(low, "instance"):
+			if d.StartPath == "" {
+				d.StartPath = path
+			}
+		case strings.Contains(low, "challenge") || strings.Contains(low, "list") || strings.Contains(low, "question"):
+			if d.ListPath == "" {
+				d.ListPath = path
+			}
+		}
+	}
+	if ff := flagFmtRE.FindString(text); ff != "" {
+		d.FlagFormat = strings.ReplaceAll(ff, "}", "{...}")
+	}
+	if d.CIDR == "" {
+		d.CIDR = "10.0.0.0/8"
+	}
+	// 支持“题目名 | 地址”或“题目名：http://...”的简单清单。
+	for _, line := range strings.Split(guide, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || len(line) > 300 {
+			continue
+		}
+		fields := strings.FieldsFunc(line, func(r rune) bool { return r == '|' || r == '\t' })
+		if len(fields) < 2 {
+			continue
+		}
+		title := strings.TrimSpace(fields[0])
+		addr := strings.TrimSpace(fields[1])
+		if title == "" || (!strings.HasPrefix(addr, "http") && !ipv4RE.MatchString(addr)) {
+			continue
+		}
+		d.Challenges = append(d.Challenges, model.CompetitionChallengeDraft{Title: title, Target: addr})
+	}
+	return d
+}
+
+// ---------------- 赛事平台适配 ----------------
+
+func (m *Manager) authHeaders(comp *model.CompetitionSecret) map[string]string {
+	h := map[string]string{"Accept": "application/json"}
+	if comp.APIToken != "" {
+		key := fallback(comp.TokenHeader, "Authorization")
+		prefix := strings.TrimSpace(comp.TokenPrefix)
+		if prefix != "" {
+			h[key] = prefix + " " + comp.APIToken
+		} else {
+			h[key] = comp.APIToken
+		}
+	}
+	return h
+}
+
+func joinURL(base, path string) string {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	path = strings.TrimSpace(path)
+	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+		return path
+	}
+	if path == "" {
+		return base
+	}
+	return base + "/" + strings.TrimLeft(path, "/")
+}
+
+func replacePath(path, externalID string) string {
+	path = strings.ReplaceAll(path, "{{challenge_id}}", externalID)
+	path = strings.ReplaceAll(path, "{challenge_id}", externalID)
+	path = strings.ReplaceAll(path, "{{id}}", externalID)
+	path = strings.ReplaceAll(path, "{id}", externalID)
+	return path
+}
+
+func (m *Manager) SyncChallenges(ctx context.Context, competitionID string) ([]*model.CompetitionChallenge, error) {
+	comp, err := m.st.GetCompetitionSecret(competitionID)
+	if err != nil {
+		return nil, err
+	}
+	path := fallback(comp.ListPath, "/api/challenges")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(comp.APIBase, path), nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range m.authHeaders(comp) {
+		req.Header.Set(k, v)
+	}
+	resp, err := m.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求赛事题目列表失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("题目列表返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
+	}
+	items := extractItems(body)
+	created := []*model.CompetitionChallenge{}
+	for _, item := range items {
+		ext := str(field(item, "external_id", "challenge_id", "id", "uuid", "slug"))
+		title := str(field(item, "title", "name"))
+		if title == "" {
+			continue
+		}
+		if ext == "" {
+			ext = title
+		}
+		ch := &model.CompetitionChallenge{
+			CompetitionID: competitionID, ExternalID: ext, Title: title,
+			Category:    str(field(item, "category", "type", "kind")),
+			Difficulty:  str(field(item, "difficulty", "level")),
+			Points:      intField(item, "points", "score", "value"),
+			Description: str(field(item, "description", "desc", "content")),
+			Target:      str(field(item, "container_addr", "address", "target", "url", "host", "endpoint")),
+			FlagFormat:  fallback(str(field(item, "flag_format", "flag_type")), comp.FlagFormat),
+			Status:      model.ChallengeImported,
+		}
+		if err := m.st.UpsertChallenge(ch); err != nil {
+			continue
+		}
+		created = append(created, ch)
+	}
+	if len(created) > 0 {
+		comp.Status = model.CompetitionReady
+		_ = m.st.UpdateCompetition(&comp.Competition)
+	}
+	return created, nil
+}
+
+func extractItems(body []byte) []map[string]any {
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return nil
+	}
+	if arr, ok := v.([]any); ok {
+		return maps(arr)
+	}
+	if obj, ok := v.(map[string]any); ok {
+		for _, key := range []string{"data", "challenges", "items", "list", "results", "rows"} {
+			if arr, ok := obj[key].([]any); ok {
+				return maps(arr)
+			}
+			if child, ok := obj[key].(map[string]any); ok {
+				if arr, ok := child["list"].([]any); ok {
+					return maps(arr)
+				}
+				if arr, ok := child["items"].([]any); ok {
+					return maps(arr)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func maps(arr []any) []map[string]any {
+	out := []map[string]any{}
+	for _, item := range arr {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func field(m map[string]any, keys ...string) any {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func str(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case json.Number:
+		return x.String()
+	case float64:
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	}
+	return ""
+}
+
+func intField(m map[string]any, keys ...string) int {
+	v := field(m, keys...)
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return int(n)
+	case string:
+		n, _ := strconv.Atoi(x)
+		return n
+	}
+	return 0
+}
+
+func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*model.CompetitionChallenge, error) {
+	ch, err := m.st.GetChallenge(challengeID)
+	if err != nil {
+		return nil, err
+	}
+	comp, err := m.st.GetCompetitionSecret(ch.CompetitionID)
+	if err != nil {
+		return nil, err
+	}
+	startPath := strings.TrimSpace(comp.StartPath)
+	if startPath == "" {
+		if ch.Target == "" {
+			return nil, fmt.Errorf("未配置 start_path，且题目没有 target；请手动填写容器地址")
+		}
+		if err := m.ensureProjectTarget(comp.Competition, ch.Target); err != nil {
+			return nil, err
+		}
+		if err := m.st.SetChallengeTarget(ch.ID, ch.Target, "", model.ChallengeRunning, ""); err != nil {
+			return nil, err
+		}
+		ch.Status = model.ChallengeRunning
+		return ch, nil
+	}
+	path := replacePath(startPath, ch.ExternalID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL(comp.APIBase, path), bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range m.authHeaders(comp) {
+		req.Header.Set(k, v)
+	}
+	resp, err := m.http.Do(req)
+	if err != nil {
+		_ = m.st.SetChallengeTarget(ch.ID, ch.Target, "", model.ChallengeFailed, err.Error())
+		return nil, fmt.Errorf("启动题目容器失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = m.st.SetChallengeTarget(ch.ID, ch.Target, "", model.ChallengeFailed, truncate(string(body), 300))
+		return nil, fmt.Errorf("启动题目容器返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
+	}
+	var obj map[string]any
+	_ = json.Unmarshal(body, &obj)
+	target := str(field(obj, "container_addr", "address", "target", "url", "host", "endpoint"))
+	containerID := str(field(obj, "container_id", "instance_id", "id"))
+	if target == "" {
+		// 兼容 {data:{...}} 包装。
+		if data, ok := obj["data"].(map[string]any); ok {
+			target = str(field(data, "container_addr", "address", "target", "url", "host", "endpoint"))
+			containerID = str(field(data, "container_id", "instance_id", "id"))
+		}
+	}
+	if target == "" && ch.Target != "" {
+		target = ch.Target
+	}
+	if target == "" {
+		_ = m.st.SetChallengeTarget(ch.ID, ch.Target, containerID, model.ChallengeFailed, "赛事平台未返回 container_addr")
+		return nil, fmt.Errorf("赛事平台未返回 container_addr")
+	}
+	if err := m.st.SetChallengeTarget(ch.ID, target, containerID, model.ChallengeRunning, ""); err != nil {
+		return nil, err
+	}
+	ch.Target, ch.ContainerID, ch.Status = target, containerID, model.ChallengeRunning
+	if err := m.ensureProjectTarget(comp.Competition, target); err != nil {
+		_ = m.st.SetChallengeTarget(ch.ID, target, containerID, model.ChallengeFailed, err.Error())
+		return nil, err
+	}
+	return ch, nil
+}
+
+func (m *Manager) EnsureTarget(competitionID, target string) error {
+	comp, err := m.st.GetCompetition(competitionID)
+	if err != nil {
+		return err
+	}
+	return m.ensureProjectTarget(*comp, target)
+}
+
+func (m *Manager) ensureProjectTarget(comp model.Competition, target string) error {
+	if strings.TrimSpace(target) == "" || comp.ProjectID == "" {
+		return nil
+	}
+	project, err := m.st.GetProject(comp.ProjectID)
+	if err != nil {
+		return err
+	}
+	for _, existing := range project.Targets {
+		if existing == target {
+			return nil
+		}
+	}
+	project.Targets = append(project.Targets, target)
+	return m.st.UpdateProject(project)
+}
+
+// SubmitFlag 按赛事配置提交 flag，落库并更新题目状态。
+// 提交失败也会留下 submission 记录，便于复盘接口/字段是否匹配。
+func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, flag string) (*model.CompetitionSubmission, error) {
+	flag = strings.TrimSpace(flag)
+	if flag == "" {
+		return nil, fmt.Errorf("flag 为空")
+	}
+	ch, err := m.st.GetChallenge(challengeID)
+	if err != nil {
+		return nil, err
+	}
+	if ch.CompetitionID != competitionID {
+		return nil, fmt.Errorf("题目不属于该赛事")
+	}
+	if ch.Status == model.ChallengeSolved {
+		return &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, Verdict: model.SubmissionAccepted, Message: "该题已标记为 solved", FlagPreview: ch.FlagPreview}, nil
+	}
+	comp, err := m.st.GetCompetitionSecret(competitionID)
+	if err != nil {
+		return nil, err
+	}
+	sub := &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, FlagPreview: previewFlag(flag), FlagHash: hashFlag(flag), Verdict: model.SubmissionUnknown}
+	if strings.TrimSpace(comp.SubmitPath) == "" {
+		sub.Message = "赛事未配置 flag 提交接口（submit_path）"
+		_ = m.st.CreateSubmission(sub)
+		return nil, fmt.Errorf("%s", sub.Message)
+	}
+	path := replacePath(comp.SubmitPath, ch.ExternalID)
+	path = strings.ReplaceAll(path, "{{challenge_title}}", ch.Title)
+	path = strings.ReplaceAll(path, "{challenge_title}", ch.Title)
+	body := buildSubmitBody(comp, ch, flag)
+	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(fallback(comp.SubmitMethod, "POST")), joinURL(comp.APIBase, path), strings.NewReader(body))
+	if err != nil {
+		sub.Message = err.Error()
+		_ = m.st.CreateSubmission(sub)
+		return nil, err
+	}
+	req.Header.Set("Content-Type", fallback(comp.SubmitContentType, "application/json"))
+	for k, v := range m.authHeaders(comp) {
+		req.Header.Set(k, v)
+	}
+	resp, err := m.http.Do(req)
+	if err != nil {
+		sub.Message = "提交请求失败: " + err.Error()
+		_ = m.st.CreateSubmission(sub)
+		return nil, err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	sub.HTTPStatus = resp.StatusCode
+	sub.Message = truncate(strings.TrimSpace(string(respBody)), 800)
+	accepted := submitAccepted(comp, resp.StatusCode, respBody)
+	if accepted {
+		sub.Verdict = model.SubmissionAccepted
+		_ = m.st.SetChallengeSolved(ch.ID, sub.FlagPreview)
+	} else {
+		sub.Verdict = model.SubmissionRejected
+	}
+	if err := m.st.CreateSubmission(sub); err != nil {
+		return nil, err
+	}
+	return sub, nil
+}
+
+func buildSubmitBody(comp *model.CompetitionSecret, ch *model.CompetitionChallenge, flag string) string {
+	body := strings.TrimSpace(comp.SubmitBody)
+	ct := strings.ToLower(comp.SubmitContentType)
+	if body == "" {
+		if strings.Contains(ct, "form") {
+			body = "challenge_id={{challenge_id}}&flag={{flag}}"
+		} else {
+			body = `{"challenge_id":"{{challenge_id}}","flag":"{{flag}}"}`
+		}
+	}
+	replace := func(s, key, value string) string {
+		if strings.Contains(strings.ToLower(comp.SubmitContentType), "json") {
+			b, _ := json.Marshal(value)
+			value = string(b[1 : len(b)-1])
+		} else if strings.Contains(strings.ToLower(comp.SubmitContentType), "form") {
+			value = url.QueryEscape(value)
+		}
+		return strings.ReplaceAll(strings.ReplaceAll(s, "{{"+key+"}}", value), "{"+key+"}", value)
+	}
+	body = replace(body, "flag", flag)
+	body = replace(body, "challenge_id", ch.ExternalID)
+	body = replace(body, "challenge_title", ch.Title)
+	body = replace(body, "competition_id", comp.ID)
+	return body
+}
+
+func submitAccepted(comp *model.CompetitionSecret, status int, body []byte) bool {
+	if status < 200 || status >= 300 {
+		return false
+	}
+	if looksRejected(body) {
+		return false
+	}
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) == nil {
+		if comp.SubmitSuccessField != "" {
+			if v, ok := dotValue(obj, comp.SubmitSuccessField); ok {
+				return fmt.Sprintf("%v", v) == fallback(comp.SubmitSuccessValue, "true")
+			}
+		}
+		for _, key := range []string{"success", "correct", "accepted", "ok"} {
+			if v, ok := obj[key].(bool); ok {
+				return v
+			}
+		}
+		if v, ok := obj["status"]; ok {
+			s := strings.ToLower(fmt.Sprintf("%v", v))
+			if s == "ok" || s == "success" || s == "accepted" || s == "correct" {
+				return true
+			}
+		}
+		if v, ok := obj["code"]; ok {
+			if fmt.Sprintf("%v", v) == "0" || fmt.Sprintf("%v", v) == "200" {
+				return true
+			}
+		}
+	}
+	text := strings.ToLower(string(body))
+	return strings.Contains(text, "correct") || strings.Contains(text, "accepted") || strings.Contains(text, `"success":true`) || strings.Contains(text, "flag 正确")
+}
+
+func looksRejected(body []byte) bool {
+	text := strings.ToLower(string(body))
+	return strings.Contains(text, "incorrect") || strings.Contains(text, "not correct") ||
+		strings.Contains(text, "not accepted") || strings.Contains(text, "rejected") ||
+		strings.Contains(text, "wrong") || strings.Contains(text, "invalid")
+}
+
+func dotValue(obj map[string]any, path string) (any, bool) {
+	parts := strings.Split(path, ".")
+	var cur any = obj
+	for _, part := range parts {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		cur, ok = m[part]
+		if !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func previewFlag(flag string) string {
+	if len(flag) <= 8 {
+		return "****"
+	}
+	return flag[:4] + "****" + flag[len(flag)-4:]
+}
+
+func hashFlag(flag string) string {
+	h := sha256.Sum256([]byte(flag))
+	return hex.EncodeToString(h[:])
+}
+
+// ---------------- VPN ----------------
+
+func (m *Manager) ImportVPN(competitionID, name, raw, cidr, username, password string) (*model.VPNProfile, error) {
+	profile, cfg, err := ParseVPN(raw, cidr)
+	if err != nil {
+		return nil, err
+	}
+	profile.CompetitionID = competitionID
+	if strings.TrimSpace(name) != "" {
+		profile.Name = strings.TrimSpace(name)
+	}
+	if err := m.st.CreateVPNProfile(profile, cfg, username, password); err != nil {
+		return nil, err
+	}
+	comp, err := m.st.GetCompetition(competitionID)
+	if err != nil {
+		return nil, err
+	}
+	comp.VPNProfileID = profile.ID
+	comp.VPNStatus = model.VPNStopped
+	comp.VPNRemote = profile.RemoteHost + ":" + strconv.Itoa(profile.RemotePort)
+	comp.VPNCIDR = profile.CIDR
+	_ = m.st.UpdateCompetition(comp)
+	return profile, nil
+}
+
+func (m *Manager) ConnectVPN(ctx context.Context, competitionID string) error {
+	comp, err := m.st.GetCompetition(competitionID)
+	if err != nil {
+		return err
+	}
+	profile, err := m.st.GetVPNProfileByCompetition(competitionID)
+	if err != nil {
+		return fmt.Errorf("赛事还没有 VPN 配置")
+	}
+	if m.vpn.Current() != "" && m.vpn.Current() != profile.ID {
+		return fmt.Errorf("已有其它赛事的 VPN 连接，请先断开")
+	}
+	if m.vpn.Running() && m.vpn.Current() == profile.ID {
+		nowT := time.Now().UTC()
+		_ = m.st.UpdateVPNStatus(profile.ID, model.VPNRunning, "", &nowT)
+		_ = m.st.SetCompetitionVPNStatus(competitionID, model.VPNRunning, comp.VPNRemote, profile.CIDR, "", &nowT)
+		return nil
+	}
+	raw, user, pass := m.st.GetVPNConfig(profile.ID)
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("VPN 配置为空")
+	}
+	_ = m.st.UpdateVPNStatus(profile.ID, model.VPNStarting, "", nil)
+	_ = m.st.SetCompetitionVPNStatus(competitionID, model.VPNStarting, comp.VPNRemote, profile.CIDR, "", nil)
+	if err := m.vpn.Start(profile, raw, user, pass); err != nil {
+		_ = m.vpn.Stop()
+		_ = m.st.UpdateVPNStatus(profile.ID, model.VPNError, err.Error(), nil)
+		_ = m.st.SetCompetitionVPNStatus(competitionID, model.VPNError, comp.VPNRemote, profile.CIDR, err.Error(), nil)
+		return err
+	}
+	nowT := time.Now().UTC()
+	_ = m.st.UpdateVPNStatus(profile.ID, model.VPNRunning, "", &nowT)
+	_ = m.st.SetCompetitionVPNStatus(competitionID, model.VPNRunning, profile.RemoteHost+":"+strconv.Itoa(profile.RemotePort), profile.CIDR, "", &nowT)
+	comp.VPNStatus, comp.VPNProfileID, comp.VPNRemote, comp.VPNCIDR, comp.VPNConnectedAt = model.VPNRunning, profile.ID, profile.RemoteHost+":"+strconv.Itoa(profile.RemotePort), profile.CIDR, &nowT
+	comp.Status = model.CompetitionRunning
+	_ = m.st.UpdateCompetition(comp)
+	return nil
+}
+
+func (m *Manager) DisconnectVPN(competitionID string) error {
+	if err := m.vpn.Stop(); err != nil {
+		return err
+	}
+	comp, err := m.st.GetCompetition(competitionID)
+	if err != nil {
+		return err
+	}
+	_ = m.st.UpdateVPNStatus(comp.VPNProfileID, model.VPNStopped, "", nil)
+	_ = m.st.SetCompetitionVPNStatus(competitionID, model.VPNStopped, comp.VPNRemote, comp.VPNCIDR, "", nil)
+	comp.VPNStatus = model.VPNStopped
+	comp.VPNConnectedAt = nil
+	_ = m.st.UpdateCompetition(comp)
+	return nil
+}
+
+func (m *Manager) VPNRuntime(competitionID string) (string, string, string) {
+	status := model.VPNStopped
+	lastErr := ""
+	comp, err := m.st.GetCompetition(competitionID)
+	if err == nil && comp.VPNProfileID != "" {
+		if m.vpn.Running() && m.vpn.Current() == comp.VPNProfileID {
+			status = model.VPNRunning
+		} else if comp.VPNStatus == model.VPNError {
+			status, lastErr = model.VPNError, comp.VPNLastError
+		}
+		if profile, perr := m.st.GetVPNProfileByCompetition(competitionID); perr == nil && profile != nil && profile.Status == model.VPNError {
+			status, lastErr = model.VPNError, profile.LastError
+		}
+	}
+	if lastErr == "" && comp != nil && comp.VPNProfileID != "" {
+		lastErr = m.vpn.LastError()
+	}
+	return status, lastErr, m.vpn.Tail(12)
+}

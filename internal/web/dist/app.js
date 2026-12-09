@@ -38,7 +38,10 @@ const ICONS = {
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>',
-  route: '<circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H14a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.5"/>'
+  route: '<circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H14a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.5"/>',
+  flag: '<path d="M5 21V3"/><path d="M5 4h12l-2 4 2 4H5"/>',
+  lock: '<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  trophy: '<path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M8 5H4v2a4 4 0 0 0 4 4"/><path d="M16 5h4v2a4 4 0 0 1-4 4"/><path d="M12 13v5"/><path d="M8 21h8"/>'
 };
 
 function icon(name, cls = '') {
@@ -286,6 +289,7 @@ function renderSetup(message) {
 const NAV = [
   { page: 'dashboard', label: '作战总览', icon: 'grid' },
   { page: 'chat', label: 'AI 助手', icon: 'spark' },
+  { page: 'competition', label: '赛事中心', icon: 'target' },
   { page: 'projects', label: '项目空间', icon: 'folder' },
   { page: 'tasks', label: '扫描任务', icon: 'activity' },
   { page: 'supervisor', label: '任务守护', icon: 'shield' },
@@ -413,6 +417,7 @@ async function route() {
     const r = state.route;
     if (r.page === 'dashboard') await pageDashboard();
     else if (r.page === 'chat') await pageChat(r.id);
+    else if (r.page === 'competition') await pageCompetition(r.id);
     else if (r.page === 'projects') await pageProjects();
     else if (r.page === 'project') await pageProject(r.id);
     else if (r.page === 'tasks') await pageTasks();

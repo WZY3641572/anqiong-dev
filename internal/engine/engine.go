@@ -59,6 +59,9 @@ func (m *Manager) Recover() {
 	for _, t := range tasks {
 		if t.Status == model.TaskRunning {
 			_ = m.st.FinishTask(t.ID, model.TaskFailed, "", "服务重启，任务中断")
+			if t.Options.CompetitionID != "" && t.Options.ChallengeID != "" {
+				_ = m.st.SetChallengeTask(t.Options.ChallengeID, t.ID, model.ChallengeFailed)
+			}
 		}
 	}
 }
@@ -117,7 +120,11 @@ func (m *Manager) IsRunning(taskID string) bool {
 }
 
 func (m *Manager) run(taskID string) {
-	baseCtx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
+	taskTimeout := 60 * time.Minute
+	if t, err := m.st.GetTask(taskID); err == nil && t.Options.CompetitionID != "" {
+		taskTimeout = 90 * time.Minute
+	}
+	baseCtx, cancel := context.WithTimeout(context.Background(), taskTimeout)
 	defer cancel()
 	m.mu.Lock()
 	m.running[taskID] = cancel
@@ -159,6 +166,11 @@ func (m *Manager) run(taskID string) {
 		counts, _ := m.st.Counts(project.ID, taskID)
 		_ = m.st.SetTaskCounts(taskID, counts)
 		_ = m.st.FinishTask(taskID, status, summary, errMsg)
+		if task.Options.CompetitionID != "" && task.Options.ChallengeID != "" {
+			if ch, err := m.st.GetChallenge(task.Options.ChallengeID); err == nil && ch.Status != model.ChallengeSolved {
+				_ = m.st.SetChallengeTask(ch.ID, taskID, model.ChallengeFailed)
+			}
+		}
 		latest, _ := m.st.GetTask(taskID)
 		if latest != nil {
 			m.hub.Publish(model.Event{Type: "task", TaskID: taskID, ProjectID: project.ID, Data: latest})
@@ -661,7 +673,11 @@ func (m *Manager) run(taskID string) {
 		if m.ai == nil {
 			logf("warn", "未配置 AI 模型，跳过智能研判")
 		} else {
-			aiCtx, aiCancel := context.WithTimeout(baseCtx, 8*time.Minute)
+			aiTimeout := 8 * time.Minute
+			if task.Options.CompetitionID != "" {
+				aiTimeout = 45 * time.Minute
+			}
+			aiCtx, aiCancel := context.WithTimeout(baseCtx, aiTimeout)
 			summary, err := m.ai.Analyze(aiCtx, project, task, logf)
 			aiCancel()
 			if err != nil {

@@ -330,6 +330,108 @@ CREATE TABLE IF NOT EXISTS intents (
 CREATE INDEX IF NOT EXISTS idx_intents_project ON intents(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intents_task ON intents(task_id);
 
+-- 赛事域：外部比赛上下文、VPN 配置、题目、flag 提交与聊天附件。
+CREATE TABLE IF NOT EXISTS competitions (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	platform TEXT NOT NULL DEFAULT '',
+	project_id TEXT NOT NULL DEFAULT '',
+	api_base TEXT NOT NULL DEFAULT '',
+	api_token_enc TEXT NOT NULL DEFAULT '',
+	token_header TEXT NOT NULL DEFAULT 'Authorization',
+	token_prefix TEXT NOT NULL DEFAULT 'Bearer',
+	list_path TEXT NOT NULL DEFAULT '',
+	start_path TEXT NOT NULL DEFAULT '',
+	submit_path TEXT NOT NULL DEFAULT '',
+	submit_method TEXT NOT NULL DEFAULT 'POST',
+	submit_content_type TEXT NOT NULL DEFAULT 'application/json',
+	submit_body TEXT NOT NULL DEFAULT '',
+	submit_success_field TEXT NOT NULL DEFAULT '',
+	submit_success_value TEXT NOT NULL DEFAULT '',
+	flag_format TEXT NOT NULL DEFAULT '',
+	guide_text TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'ready',
+	vpn_profile_id TEXT NOT NULL DEFAULT '',
+	vpn_status TEXT NOT NULL DEFAULT 'stopped',
+	vpn_remote TEXT NOT NULL DEFAULT '',
+	vpn_cidr TEXT NOT NULL DEFAULT '',
+	vpn_connected_at TEXT NOT NULL DEFAULT '',
+	vpn_last_error TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_competitions_updated ON competitions(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS vpn_profiles (
+	id TEXT PRIMARY KEY,
+	competition_id TEXT NOT NULL,
+	name TEXT NOT NULL DEFAULT '',
+	remote_host TEXT NOT NULL DEFAULT '',
+	remote_port INTEGER NOT NULL DEFAULT 0,
+	protocol TEXT NOT NULL DEFAULT '',
+	cidr TEXT NOT NULL DEFAULT '',
+	config_enc TEXT NOT NULL DEFAULT '',
+	credentials_enc TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'stopped',
+	last_error TEXT NOT NULL DEFAULT '',
+	connected_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vpn_profiles_competition ON vpn_profiles(competition_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS competition_challenges (
+	id TEXT PRIMARY KEY,
+	competition_id TEXT NOT NULL,
+	external_id TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	category TEXT NOT NULL DEFAULT '',
+	difficulty TEXT NOT NULL DEFAULT '',
+	points INTEGER NOT NULL DEFAULT 0,
+	description TEXT NOT NULL DEFAULT '',
+	target TEXT NOT NULL DEFAULT '',
+	flag_format TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'imported',
+	container_id TEXT NOT NULL DEFAULT '',
+	task_id TEXT NOT NULL DEFAULT '',
+	project_id TEXT NOT NULL DEFAULT '',
+	flag_preview TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_competition_challenges_external ON competition_challenges(competition_id, external_id);
+CREATE INDEX IF NOT EXISTS idx_competition_challenges_status ON competition_challenges(competition_id, status);
+
+CREATE TABLE IF NOT EXISTS competition_submissions (
+	id TEXT PRIMARY KEY,
+	competition_id TEXT NOT NULL,
+	challenge_id TEXT NOT NULL,
+	flag_preview TEXT NOT NULL DEFAULT '',
+	flag_hash TEXT NOT NULL DEFAULT '',
+	verdict TEXT NOT NULL DEFAULT 'unknown',
+	message TEXT NOT NULL DEFAULT '',
+	http_status INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_competition_submissions_challenge ON competition_submissions(challenge_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_attachments (
+	id TEXT PRIMARY KEY,
+	conversation_id TEXT NOT NULL,
+	name TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL DEFAULT 'text',
+	content TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_attachments_conversation ON chat_attachments(conversation_id, created_at DESC);
+
 -- API Token：scoped Bearer token，供 CI/CD 与外部集成调用。
 -- 仅保存 token 的哈希（与会话同一 hashToken 算法），明文只在创建时返回一次。
 CREATE TABLE IF NOT EXISTS api_tokens (

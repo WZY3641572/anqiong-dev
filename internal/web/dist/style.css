@@ -414,6 +414,9 @@ table.table { width: 100%; border-collapse: collapse; min-width: 640px; }
 .kv { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 7px 12px; font-size: 12px; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; font-family: var(--mono); font-size: 11.5px; word-break: break-all; }
+.kv .k { color: var(--muted); }
+.kv .v { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.code { background: #040810; border: 1px solid var(--line); border-radius: 10px; padding: 10px; font-family: var(--mono); font-size: 11px; line-height: 1.6; color: #b9cde2; white-space: pre-wrap; word-break: break-word; }
 
 /* toast */
 .toast-root { position: fixed; right: 22px; bottom: 22px; z-index: 300; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
@@ -829,3 +832,11 @@ table.table { width: 100%; border-collapse: collapse; min-width: 640px; }
 .ops-v { font-size: 19px; font-weight: 750; color: #eaf8ff; line-height: 1.25; }
 .ops-s { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 1100px) { .ops-strip { grid-template-columns: 1fr; } }
+
+/* 赛事题目表：固定列宽，避免操作按钮被横向截断 */
+table.table.comp-table { table-layout: fixed; min-width: 0; }
+table.table.comp-table th:nth-child(1), table.table.comp-table td:nth-child(1) { width: 44%; }
+table.table.comp-table th:nth-child(2), table.table.comp-table td:nth-child(2) { width: 17%; }
+table.table.comp-table th:nth-child(3), table.table.comp-table td:nth-child(3) { width: 10%; }
+table.table.comp-table th:nth-child(4), table.table.comp-table td:nth-child(4) { width: 29%; }
+table.table.comp-table td:nth-child(4) .flex { flex-wrap: wrap; }

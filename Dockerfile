@@ -1,7 +1,7 @@
 ARG GO_VERSION=1.27
 FROM golang:${GO_VERSION}-alpine AS build
 
-ARG VERSION=2.5.0
+ARG VERSION=3.0.0
 ARG BUILD_TIME=unknown
 
 WORKDIR /src
@@ -15,9 +15,9 @@ RUN go mod download
 COPY . .
 RUN go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.buildTime=${BUILD_TIME}" -o /out/anqiong ./cmd/anqiong
 
-FROM alpine:3.21
+FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates tzdata \
+RUN apk add --no-cache ca-certificates tzdata openvpn iproute2 \
     && addgroup -S anqiong \
     && adduser -S -G anqiong anqiong
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"anqiong/internal/ai"
+	"anqiong/internal/competition"
 	"anqiong/internal/config"
 	"anqiong/internal/engine"
 	"anqiong/internal/events"
@@ -38,6 +39,7 @@ type Server struct {
 	engine    *engine.Manager
 	lab       *lab.Manager
 	ai        *ai.Runner
+	comp      *competition.Manager
 	mux       *http.ServeMux
 	loginMu   sync.Mutex
 	loginHits map[string][]time.Time
@@ -45,13 +47,25 @@ type Server struct {
 	analyzing map[string]bool
 	chatMu    sync.Mutex
 	chatRuns  map[string]string
+	autoMu    sync.Mutex
+	autos     map[string]*autopilotState
+	autosStop map[string]context.CancelFunc
 }
 
 func NewServer(cfg *config.Config, st *store.Store, hub *events.Hub, eng *engine.Manager, labMgr *lab.Manager, aiRunner *ai.Runner) *Server {
+	dataDir := "data"
+	if cfg != nil && cfg.DataDir != "" {
+		dataDir = cfg.DataDir
+	}
+	comp := competition.NewManager(st, dataDir)
+	st.ResetRunningVPNStatuses()
+	if aiRunner != nil {
+		aiRunner.SetFlagSubmitter(comp)
+	}
 	s := &Server{
-		cfg: cfg, st: st, hub: hub, engine: eng, lab: labMgr, ai: aiRunner,
+		cfg: cfg, st: st, hub: hub, engine: eng, lab: labMgr, ai: aiRunner, comp: comp,
 		mux: http.NewServeMux(), loginHits: map[string][]time.Time{}, analyzing: map[string]bool{},
-		chatRuns: map[string]string{},
+		chatRuns: map[string]string{}, autos: map[string]*autopilotState{}, autosStop: map[string]context.CancelFunc{},
 	}
 	s.routes()
 	return s
@@ -91,6 +105,27 @@ func (s *Server) routes() {
 	m.HandleFunc("DELETE /api/facts/{id}", s.auth(s.handleDeleteFact))
 	m.HandleFunc("PATCH /api/capabilities/{id}", s.auth(s.handleUpdateCapability))
 	m.HandleFunc("DELETE /api/capabilities/{id}", s.auth(s.handleDeleteCapability))
+
+	m.HandleFunc("GET /api/competitions", s.auth(s.handleListCompetitions))
+	m.HandleFunc("POST /api/competitions", s.auth(s.handleCreateCompetition))
+	m.HandleFunc("POST /api/competitions/intake", s.auth(s.handleIntakeCompetition))
+	m.HandleFunc("GET /api/competitions/{id}", s.auth(s.handleGetCompetition))
+	m.HandleFunc("PUT /api/competitions/{id}", s.auth(s.handleUpdateCompetition))
+	m.HandleFunc("DELETE /api/competitions/{id}", s.auth(s.handleDeleteCompetition))
+	m.HandleFunc("GET /api/competitions/{id}/challenges", s.auth(s.handleListChallenges))
+	m.HandleFunc("POST /api/competitions/{id}/challenges", s.auth(s.handleCreateChallenge))
+	m.HandleFunc("POST /api/competitions/{id}/sync", s.auth(s.handleSyncChallenges))
+	m.HandleFunc("GET /api/competitions/{id}/autopilot", s.auth(s.handleAutopilotStatus))
+	m.HandleFunc("POST /api/competitions/{id}/autopilot", s.auth(s.handleStartAutopilot))
+	m.HandleFunc("POST /api/competitions/{id}/autopilot/stop", s.auth(s.handleStopAutopilot))
+	m.HandleFunc("POST /api/competitions/{id}/vpn", s.auth(s.handleImportVPN))
+	m.HandleFunc("POST /api/competitions/{id}/vpn/connect", s.auth(s.handleConnectVPN))
+	m.HandleFunc("POST /api/competitions/{id}/vpn/disconnect", s.auth(s.handleDisconnectVPN))
+	m.HandleFunc("GET /api/competitions/{id}/vpn", s.auth(s.handleGetVPN))
+	m.HandleFunc("POST /api/challenges/{id}/start", s.auth(s.handleStartChallenge))
+	m.HandleFunc("POST /api/challenges/{id}/solve", s.auth(s.handleSolveChallenge))
+	m.HandleFunc("POST /api/challenges/{id}/submit", s.auth(s.handleSubmitFlag))
+	m.HandleFunc("GET /api/challenges/{id}/submissions", s.auth(s.handleChallengeSubmissions))
 
 	m.HandleFunc("GET /api/tasks", s.auth(s.handleListTasks))
 	m.HandleFunc("GET /api/tasks/{id}", s.auth(s.handleGetTask))
@@ -147,6 +182,7 @@ func (s *Server) routes() {
 	m.HandleFunc("PUT /api/conversations/{id}", s.auth(s.handleUpdateConversation))
 	m.HandleFunc("DELETE /api/conversations/{id}", s.auth(s.handleDeleteConversation))
 	m.HandleFunc("POST /api/conversations/{id}/messages", s.auth(s.handleChatMessage))
+	m.HandleFunc("POST /api/conversations/{id}/attachments", s.auth(s.handleUploadAttachment))
 
 	m.HandleFunc("GET /api/settings", s.auth(s.handleGetSettings))
 	m.HandleFunc("PUT /api/settings", s.auth(s.handleUpdateSettings))

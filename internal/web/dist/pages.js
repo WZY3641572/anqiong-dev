@@ -881,6 +881,333 @@ function labImport(id, scenarios) {
 
 /* ---------------- AI chat ---------------- */
 
+async function pageCompetition(id) {
+  setCrumb('赛事中心', 'COMPETITION OPS');
+  const view = document.getElementById('view');
+  view.innerHTML = loadingHTML();
+  const items = await api('/competitions');
+  state.competitions = items || [];
+  let current = null;
+  if (id) current = state.competitions.find(function (x) { return x.id === id; }) || null;
+  if (!current && state.competitions.length) current = state.competitions[0];
+  let challenges = [], vpn = null;
+  if (current) {
+    challenges = await api('/competitions/' + current.id + '/challenges');
+    vpn = await api('/competitions/' + current.id + '/vpn');
+  }
+  renderCompetitionShell(current, challenges || [], vpn);
+}
+
+function renderCompetitionShell(current, challenges, vpn) {
+  const view = document.getElementById('view');
+  const list = state.competitions || [];
+  const comp = current;
+  const status = comp ? comp.status : '';
+  const vpnStatus = vpn ? vpn.status : (comp ? comp.vpn_status : 'stopped');
+  const cards = comp ? '<div class="stat-grid">' +
+    statCard('target', '解题进度', (comp.solved_count || 0) + '/' + (comp.challenge_count || 0), '已解 / 全部', '', '') +
+    statCard('zap', '赛事得分', comp.score || 0, '仅统计 solved', 'green', '') +
+    statCard('globe', 'VPN', vpnStatusLabel(vpnStatus), comp.vpn_remote || '未导入', vpnStatus === 'running' ? 'green' : (vpnStatus === 'error' ? 'red' : ''), '') +
+    statCard('lock', '提交接口', comp.submit_path ? '已配置' : '未配置', comp.flag_format || 'flag{...}', comp.submit_path ? 'green' : 'red', '') +
+    '</div>' : '';
+  const challengeHTML = comp ? (challenges.length ? '<div class="table-wrap"><table class="table comp-table"><thead><tr><th>题目 / 目标</th><th>分类/难度</th><th>分值</th><th>状态 / 操作</th></tr></thead><tbody>' +
+    challenges.map(function (ch) {
+      const solved = ch.status === 'solved';
+      return '<tr><td><div class="cell-title">' + esc(ch.title) + '</div><div class="cell-sub mono">' + esc(ch.external_id || ch.id) + '</div>' +
+        '<div class="cell-sub mono">' + esc(ch.target || '目标未下发') + '</div>' +
+        (ch.description ? '<div class="cell-sub">' + esc((ch.description || '').slice(0, 140)) + '</div>' : '') + '</td>' +
+        '<td class="small">' + esc(ch.category || '—') + '<br><span class="muted">' + esc(ch.difficulty || '—') + '</span></td>' +
+        '<td><b>' + (ch.points || 0) + '</b></td>' +
+        '<td>' + compBadge(ch.status) +
+          '<div class="flex" style="gap:4px;margin-top:6px">' +
+          (ch.target ? '' : '<button class="btn btn-xs" data-comp-action="start" data-cid="' + esc(ch.id) + '">启动</button>') +
+          (ch.task_id ? '<button class="btn btn-xs" data-comp-action="task" data-tid="' + esc(ch.task_id) + '">任务</button>' : '') +
+          (solved ? '' : '<button class="btn btn-xs btn-primary" data-comp-action="solve" data-cid="' + esc(ch.id) + '">AI 解题</button><button class="btn btn-xs" data-comp-action="submit" data-cid="' + esc(ch.id) + '">提交</button>') +
+          '</div></td></tr>';
+    }).join('') + '</tbody></table></div>' : emptyBlock('还没有题目', '在「AI 助手」上传准考证/指南与 .ovpn，或点击右上角同步题目接口。', 'flask')) : '';
+  view.innerHTML = '<div class="page"><div class="page-head"><div><h1>赛事中心</h1><div class="page-sub">把准考证、VPN 与判题接口接进同一条解题链路</div></div><div style="display:flex;gap:8px;align-items:center">' +
+    '<button class="btn" id="competition-import">' + icon('spark') + ' AI 导入赛事</button>' +
+    '<button class="btn" id="competition-new">' + icon('plus') + ' 手动建赛</button>' +
+    '<button class="btn btn-icon" id="competition-refresh" title="刷新">' + icon('refresh') + '</button></div></div>' +
+    '<div style="display:grid;grid-template-columns:260px minmax(0,1fr);gap:16px;align-items:start">' +
+      '<div class="card"><div class="card-head"><div class="card-title">赛事列表</div><span class="tiny muted">' + list.length + '</span></div><div class="card-body" style="padding:10px">' +
+        (list.length ? list.map(function (c) {
+          return '<a class="chat-conv ' + (comp && c.id === comp.id ? 'active' : '') + '" href="#/competition/' + esc(c.id) + '" style="display:flex;flex-direction:column;margin-bottom:6px"><b>' + esc(c.name) + '</b><span>' + (c.solved_count || 0) + '/' + (c.challenge_count || 0) + ' 题 · ' + (c.score || 0) + ' 分</span><span class="tiny muted">' + esc(c.platform || '赛事') + ' · VPN ' + vpnStatusLabel(c.vpn_status) + '</span></a>';
+        }).join('') : '<div class="muted small">还没有赛事</div>') +
+      '</div></div>' +
+      '<div>' + (comp ? cards +
+        '<div class="grid-2" style="margin-top:16px">' +
+          '<div class="card"><div class="card-head"><div class="card-title">' + icon('globe') + ' VPN 通道</div><span class="badge ' + (vpnStatus === 'running' ? 'green' : (vpnStatus === 'error' ? 'red' : '')) + '">' + vpnStatusLabel(vpnStatus) + '</span></div><div class="card-body">' +
+            (vpn && vpn.profile ? '<div class="kv"><span class="k">远端</span><span class="v mono">' + esc(vpn.profile.remote_host + ':' + vpn.profile.remote_port) + '</span></div><div class="kv"><span class="k">只路由</span><span class="v mono">' + esc(vpn.profile.cidr) + '</span></div>' : '<div class="muted small">尚未导入 .ovpn</div>') +
+            (vpn && vpn.last_error ? '<div class="alert red" style="margin-top:10px">' + esc(vpn.last_error) + '</div>' : '') +
+            (vpn && vpn.log_tail && vpnStatus === 'error' ? '<div class="code" style="max-height:90px;overflow:auto;margin-top:10px">' + esc(vpn.log_tail) + '</div>' : '') +
+            '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn-sm" id="vpn-import">' + icon('file') + ' 导入/替换 OVPN</button>' +
+            (vpnStatus === 'running' ? '<button class="btn btn-sm btn-danger" id="vpn-disconnect">断开</button>' : '<button class="btn btn-sm btn-primary" id="vpn-connect">连接 VPN</button>') +
+            '</div></div></div>' +
+          '<div class="card"><div class="card-head"><div class="card-title">' + icon('settings') + ' 赛事接口</div><button class="btn btn-sm" id="comp-api">修改</button></div><div class="card-body">' +
+            '<div class="kv"><span class="k">平台</span><span class="v">' + esc(comp.platform || '—') + '</span></div>' +
+            '<div class="kv"><span class="k">API</span><span class="v mono">' + esc(comp.api_base || '未配置') + '</span></div>' +
+            '<div class="kv"><span class="k">Token</span><span class="v">' + (comp.api_token_set ? '已配置' : '未配置') + '</span></div>' +
+            '<div class="kv"><span class="k">提交</span><span class="v mono">' + esc(comp.submit_path || '未配置') + '</span></div>' +
+            '<div class="kv"><span class="k">flag</span><span class="v mono">' + esc(comp.flag_format || '—') + '</span></div>' +
+            '<div style="display:flex;gap:8px" style="margin-top:12px"><button class="btn btn-sm" id="comp-sync">同步题目</button><button class="btn btn-sm" id="add-challenge">手动加题</button></div></div></div>' +
+        '</div>' +
+        '<div class="card" style="margin-top:16px"><div class="card-head"><div class="card-title">' + icon('layers') + ' 题目</div><div class="flex"><span class="tiny muted" id="comp-auto-status"></span><button class="btn btn-sm" id="comp-auto">' + icon('spark') + ' 自动解题</button><button class="btn btn-sm" id="comp-auto-stop" style="display:none">停止</button><span class="tiny muted">' + challenges.length + ' 道</span></div></div><div class="card-body tight">' + challengeHTML + '</div></div>' : emptyBlock('还没有赛事', '在 AI 助手对话里上传准考证、参赛指南和 .ovpn，平台会自动建赛；也可以手动建赛。', 'flag')) +
+      '</div></div></div>';
+  bindCompetitionPage(comp);
+  if (comp) refreshAutopilotStatus(comp.id);
+}
+
+function bindCompetitionPage(comp) {
+  const imp = document.getElementById('competition-import');
+  if (imp) imp.addEventListener('click', openCompetitionImportModal);
+  const add = document.getElementById('competition-new');
+  if (add) add.addEventListener('click', function () { openCompetitionImportModal(true); });
+  const ref = document.getElementById('competition-refresh');
+  if (ref) ref.addEventListener('click', function () { route(); });
+  if (!comp) return;
+  const vpnImport = document.getElementById('vpn-import');
+  if (vpnImport) vpnImport.addEventListener('click', function () { openVPNModal(comp); });
+  const connect = document.getElementById('vpn-connect');
+  if (connect) connect.addEventListener('click', async function () {
+    connect.disabled = true;
+    try { await api('/competitions/' + comp.id + '/vpn/connect', { method: 'POST', body: {} }); toast('VPN 已连接', 'ok'); route(); } catch (e) { toast(e.message, 'err'); connect.disabled = false; }
+  });
+  const disconnect = document.getElementById('vpn-disconnect');
+  if (disconnect) disconnect.addEventListener('click', async function () {
+    if (!confirm('断开当前 VPN？')) return;
+    try { await api('/competitions/' + comp.id + '/vpn/disconnect', { method: 'POST', body: {} }); toast('VPN 已断开', 'ok'); route(); } catch (e) { toast(e.message, 'err'); }
+  });
+  const apiBtn = document.getElementById('comp-api');
+  if (apiBtn) apiBtn.addEventListener('click', function () { openCompetitionAPIModal(comp); });
+  const sync = document.getElementById('comp-sync');
+  if (sync) sync.addEventListener('click', async function () {
+    sync.disabled = true;
+    try { const res = await api('/competitions/' + comp.id + '/sync', { method: 'POST', body: {} }); toast('同步完成：' + (res.count || 0) + ' 道题', 'ok'); route(); } catch (e) { toast(e.message, 'err'); sync.disabled = false; }
+  });
+  const addCh = document.getElementById('add-challenge');
+  if (addCh) addCh.addEventListener('click', function () { openChallengeModal(comp); });
+  const auto = document.getElementById('comp-auto');
+  if (auto) auto.addEventListener('click', async function () {
+    if (!confirm('将按分值顺序逐题启动容器并调用 AI 解题，耗时可能很长，确认开始？')) return;
+    auto.disabled = true;
+    try {
+      const s = await api('/competitions/' + comp.id + '/autopilot', { method: 'POST', body: {} });
+      toast('自动解题已启动：共 ' + (s.total || 0) + ' 题，已完成 ' + (s.done || 0) + ' 题', 'ok');
+      refreshAutopilotStatus(comp.id);
+    } catch (e) { toast(e.message, 'err'); auto.disabled = false; }
+  });
+  const autoStop = document.getElementById('comp-auto-stop');
+  if (autoStop) autoStop.addEventListener('click', async function () {
+    if (!confirm('停止当前自动解题队列？当前任务也会被停止。')) return;
+    try { await api('/competitions/' + comp.id + '/autopilot/stop', { method: 'POST', body: {} }); toast('已发送停止指令', 'ok'); refreshAutopilotStatus(comp.id); }
+    catch (e) { toast(e.message, 'err'); }
+  });
+  document.querySelectorAll('[data-comp-action]').forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+      const action = btn.getAttribute('data-comp-action');
+      if (action === 'task') { go('#/task/' + btn.getAttribute('data-tid')); return; }
+      if (action === 'submit') { openFlagModal(btn.getAttribute('data-cid')); return; }
+      const cid = btn.getAttribute('data-cid');
+      btn.disabled = true;
+      try {
+        if (action === 'start') {
+          const ch = await api('/challenges/' + cid + '/start', { method: 'POST', body: {} });
+          toast('容器已启动：' + (ch.target || ''), 'ok');
+          route();
+        } else if (action === 'solve') {
+          const task = await api('/challenges/' + cid + '/solve', { method: 'POST', body: {} });
+          toast('已创建赛事解题任务', 'ok');
+          go('#/task/' + task.id);
+        }
+      } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
+    });
+  });
+}
+
+function vpnStatusLabel(s) { return s === 'running' ? '已连接' : s === 'starting' ? '连接中' : s === 'error' ? '连接失败' : '未连接'; }
+
+async function refreshAutopilotStatus(competitionID) {
+  const box = document.getElementById('comp-auto-status');
+  const startBtn = document.getElementById('comp-auto');
+  const stopBtn = document.getElementById('comp-auto-stop');
+  if (!box || !startBtn) return;
+  try {
+    const s = await api('/competitions/' + competitionID + '/autopilot');
+    if (s.running) {
+      box.textContent = '自动解题 ' + s.done + '/' + s.total + (s.current_title ? ' · ' + s.current_title : '');
+      startBtn.disabled = true;
+      if (stopBtn) stopBtn.style.display = '';
+    } else {
+      box.textContent = s.total ? '上轮 ' + s.done + '/' + s.total : '';
+      startBtn.disabled = false;
+      if (stopBtn) stopBtn.style.display = 'none';
+    }
+    if (s.last_error) box.textContent = box.textContent + ' · ' + s.last_error;
+  } catch (e) { /* 赛事页刚创建、状态接口暂不可用时不影响主流程 */ }
+}
+
+function compBadge(status) {
+  const map = {
+    imported: ['待启动', '#94a3b8'], starting: ['启动中', '#22d3ee'], running: ['进行中', '#3b82f6'],
+    solving: ['AI 解题', '#a78bfa'], solved: ['已解', '#34d399'], failed: ['失败', '#fb7185']
+  };
+  const v = map[status] || [status || '未知', '#94a3b8'];
+  return '<span class="badge" style="color:' + v[1] + ';border-color:' + v[1] + '55">' + esc(v[0]) + '</span>';
+}
+
+function openCompetitionImportModal(manual) {
+  openModal('<div class="modal-head"><div class="modal-title">' + (manual ? '手动建赛' : 'AI 导入赛事') + '</div><button class="modal-close" data-close>' + icon('x') + '</button></div>' +
+    '<div class="modal-body"><div class="form-grid">' +
+    '<label>赛事名称<input class="input" id="comp-name" placeholder="TSecBench 2026"></label>' +
+    '<label>平台<input class="input" id="comp-platform" placeholder="TSecBench" value="TSecBench"></label>' +
+    '<label>API Base<input class="input" id="comp-api-base" placeholder="https://..."></label>' +
+    '<label>API Token<input class="input" id="comp-api-token" placeholder="可留空，交给 AI 从指南抽取" autocomplete="off"></label>' +
+    '<label>赛事网段<input class="input" id="comp-cidr" placeholder="10.0.0.0/8"></label>' +
+    '</div>' +
+    (manual ? '' : '<div class="alert" style="margin-top:12px">把准考证、参赛指南正文和 .ovpn 贴进来；AI 只做抽取，不会执行命令。建议脱敏个人信息。</div>') +
+    '<label style="display:block;margin-top:12px">参赛指南 / 准考证文本<textarea class="textarea" id="comp-guide" rows="7" placeholder="粘贴指南正文，或选择文本文件..."></textarea></label>' +
+    '<div style="display:flex;gap:8px;margin-top:6px"><input type="file" id="comp-guide-file" accept=".txt,.md,.json" style="display:none"><button class="btn btn-sm" id="comp-guide-pick">' + icon('file') + ' 选择指南文本</button></div>' +
+    '<label style="display:block;margin-top:12px">VPN 配置（.ovpn）<textarea class="textarea mono" id="comp-vpn" rows="6" placeholder="client&#10;remote ..."></textarea></label>' +
+    '<div style="display:flex;gap:8px;margin-top:6px"><input type="file" id="comp-vpn-file" accept=".ovpn,.txt" style="display:none"><button class="btn btn-sm" id="comp-vpn-pick">' + icon('file') + ' 选择 .ovpn</button></div>' +
+    '</div><div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn btn-primary" id="comp-import-ok">' + (manual ? '创建赛事' : 'AI 解析并建赛') + '</button></div>', 'wide');
+  const guideFile = document.getElementById('comp-guide-file');
+  const vpnFile = document.getElementById('comp-vpn-file');
+  document.getElementById('comp-guide-pick').addEventListener('click', function () { guideFile.click(); });
+  document.getElementById('comp-vpn-pick').addEventListener('click', function () { vpnFile.click(); });
+  guideFile.addEventListener('change', async function () { if (guideFile.files[0]) document.getElementById('comp-guide').value = await readFileText(guideFile.files[0]); });
+  vpnFile.addEventListener('change', async function () { if (vpnFile.files[0]) document.getElementById('comp-vpn').value = await readFileText(vpnFile.files[0]); });
+  document.getElementById('comp-import-ok').addEventListener('click', async function () {
+    const btn = this; btn.disabled = true;
+    const body = {
+      competition: {
+        name: document.getElementById('comp-name').value.trim(), platform: document.getElementById('comp-platform').value.trim(),
+        api_base: document.getElementById('comp-api-base').value.trim(), api_token: document.getElementById('comp-api-token').value.trim(),
+        cidr: document.getElementById('comp-cidr').value.trim()
+      },
+      guide_text: document.getElementById('comp-guide').value,
+      ticket_text: '',
+      vpn_config: document.getElementById('comp-vpn').value
+    };
+    try {
+      let res;
+      if (manual) {
+        res = await api('/competitions', { method: 'POST', body: Object.assign({}, body.competition, {
+          guide_text: body.guide_text, vpn_config: body.vpn_config
+        }) });
+        res = { competition: res };
+      } else {
+        res = await api('/competitions/intake', { method: 'POST', body: body });
+      }
+      closeModal();
+      toast(manual ? '赛事已创建' : '赛事已接入', 'ok');
+      go('#/competition/' + res.competition.id);
+    } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
+  });
+}
+
+function openVPNModal(comp) {
+  openModal('<div class="modal-head"><div class="modal-title">导入赛事 VPN</div><button class="modal-close" data-close>' + icon('x') + '</button></div>' +
+    '<div class="modal-body"><div class="alert">平台会重写配置：去掉 redirect-gateway 和原有 route，只加赛事网段的 route-nopull，避免把服务器 SSH/业务流量带进隧道。</div>' +
+    '<label style="display:block;margin-top:10px">OVPN 文本<textarea class="textarea mono" id="vpn-text" rows="10" placeholder="client&#10;remote ..."></textarea></label>' +
+    '<div style="display:flex;gap:8px;margin-top:6px"><input type="file" id="vpn-file" accept=".ovpn,.txt" style="display:none"><button class="btn btn-sm" id="vpn-pick">' + icon('file') + ' 选择文件</button></div>' +
+    '<div class="form-grid" style="margin-top:10px"><label>只路由网段<input class="input" id="vpn-cidr" value="' + esc(comp.vpn_cidr || '10.0.0.0/8') + '"></label>' +
+    '<label>VPN 用户名<input class="input" id="vpn-user" autocomplete="off"></label><label>VPN 密码<input class="input" id="vpn-pass" type="password" autocomplete="off"></label></div>' +
+    '</div><div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn btn-primary" id="vpn-ok">保存配置</button></div>', 'wide');
+  const file = document.getElementById('vpn-file');
+  document.getElementById('vpn-pick').addEventListener('click', function () { file.click(); });
+  file.addEventListener('change', async function () { if (file.files[0]) document.getElementById('vpn-text').value = await readFileText(file.files[0]); });
+  document.getElementById('vpn-ok').addEventListener('click', async function () {
+    const btn = this; btn.disabled = true;
+    try {
+      await api('/competitions/' + comp.id + '/vpn', { method: 'POST', body: {
+        name: '赛事 VPN', config: document.getElementById('vpn-text').value,
+        cidr: document.getElementById('vpn-cidr').value.trim(),
+        username: document.getElementById('vpn-user').value, password: document.getElementById('vpn-pass').value
+      } });
+      closeModal(); toast('VPN 配置已保存', 'ok'); route();
+    } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
+  });
+}
+
+function openCompetitionAPIModal(comp) {
+  openModal('<div class="modal-head"><div class="modal-title">赛事接口设置</div><button class="modal-close" data-close>' + icon('x') + '</button></div>' +
+    '<div class="modal-body"><div class="form-grid">' +
+    '<label>API Base<input class="input" id="api-base" value="' + esc(comp.api_base || '') + '"></label>' +
+    '<label>Token<input class="input" id="api-token" type="password" placeholder="' + (comp.api_token_set ? '已配置，留空不修改' : '未配置') + '" autocomplete="off"></label>' +
+    '<label>Token Header<input class="input" id="api-header" value="' + esc(comp.token_header || 'Authorization') + '"></label>' +
+    '<label>Token Prefix<input class="input" id="api-prefix" value="' + esc(comp.token_prefix || 'Bearer') + '"></label>' +
+    '<label>题目列表 Path<input class="input" id="api-list" value="' + esc(comp.list_path || '') + '" placeholder="/api/challenges"></label>' +
+    '<label>启动容器 Path<input class="input" id="api-start" value="' + esc(comp.start_path || '') + '" placeholder="/api/challenges/{challenge_id}/start"></label>' +
+    '<label>提交 flag Path<input class="input" id="api-submit" value="' + esc(comp.submit_path || '') + '" placeholder="/api/submit"></label>' +
+    '<label>提交 Method<input class="input" id="api-method" value="' + esc(comp.submit_method || 'POST') + '"></label>' +
+    '<label>Content-Type<input class="input" id="api-ctype" value="' + esc(comp.submit_content_type || 'application/json') + '"></label>' +
+    '<label>flag 格式<input class="input" id="api-flag" value="' + esc(comp.flag_format || 'flag{...}') + '"></label>' +
+    '</div><label style="display:block;margin-top:10px">提交 Body 模板<textarea class="textarea mono" id="api-body" rows="3">' + esc(comp.submit_body || '{"challenge_id":"{{challenge_id}}","flag":"{{flag}}"}') + '</textarea></label>' +
+    '<div class="form-grid" style="margin-top:10px"><label>成功字段<input class="input" id="api-success-field" value="' + esc(comp.submit_success_field || '') + '" placeholder="success"></label><label>成功值<input class="input" id="api-success-value" value="' + esc(comp.submit_success_value || '') + '" placeholder="true"></label></div>' +
+    '</div><div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn btn-primary" id="api-ok">保存</button></div>', 'wide');
+  document.getElementById('api-ok').addEventListener('click', async function () {
+    const btn = this; btn.disabled = true;
+    const body = {
+      api_base: document.getElementById('api-base').value.trim(),
+      token_header: document.getElementById('api-header').value.trim(), token_prefix: document.getElementById('api-prefix').value.trim(),
+      list_path: document.getElementById('api-list').value.trim(), start_path: document.getElementById('api-start').value.trim(),
+      submit_path: document.getElementById('api-submit').value.trim(), submit_method: document.getElementById('api-method').value.trim(),
+      submit_content_type: document.getElementById('api-ctype').value.trim(), flag_format: document.getElementById('api-flag').value.trim(),
+      submit_body: document.getElementById('api-body').value.trim(), submit_success_field: document.getElementById('api-success-field').value.trim(),
+      submit_success_value: document.getElementById('api-success-value').value.trim()
+    };
+    const token = document.getElementById('api-token').value.trim();
+    if (token) body.api_token = token;
+    try { await api('/competitions/' + comp.id, { method: 'PUT', body: body }); closeModal(); toast('赛事接口已更新', 'ok'); route(); }
+    catch (e) { toast(e.message, 'err'); btn.disabled = false; }
+  });
+}
+
+function openChallengeModal(comp) {
+  openModal('<div class="modal-head"><div class="modal-title">手动添加题目</div><button class="modal-close" data-close>' + icon('x') + '</button></div>' +
+    '<div class="modal-body"><div class="form-grid"><label>题目名<input class="input" id="ch-title"></label><label>外部 ID<input class="input" id="ch-ext" placeholder="可留空"></label>' +
+    '<label>目标地址<input class="input" id="ch-target" placeholder="http://10.0.100.58 或 10.0.100.58:8080"></label><label>分值<input class="input" id="ch-points" type="number" value="200"></label>' +
+    '<label>分类<input class="input" id="ch-category" placeholder="web/pwn/misc"></label><label>难度<input class="input" id="ch-diff" placeholder="easy"></label></div>' +
+    '<label style="display:block;margin-top:10px">题面<textarea class="textarea" id="ch-desc" rows="4"></textarea></label></div>' +
+    '<div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn btn-primary" id="ch-ok">添加</button></div>', 'wide');
+  document.getElementById('ch-ok').addEventListener('click', async function () {
+    const btn = this; btn.disabled = true;
+    try {
+      await api('/competitions/' + comp.id + '/challenges', { method: 'POST', body: {
+        title: document.getElementById('ch-title').value.trim(), external_id: document.getElementById('ch-ext').value.trim(),
+        target: document.getElementById('ch-target').value.trim(), points: Number(document.getElementById('ch-points').value || 0),
+        category: document.getElementById('ch-category').value.trim(), difficulty: document.getElementById('ch-diff').value.trim(),
+        description: document.getElementById('ch-desc').value.trim()
+      } });
+      closeModal(); toast('题目已添加', 'ok'); route();
+    } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
+  });
+}
+
+function openFlagModal(challengeID) {
+  openModal('<div class="modal-head"><div class="modal-title">提交 flag</div><button class="modal-close" data-close>' + icon('x') + '</button></div>' +
+    '<div class="modal-body"><label style="display:block">flag<input class="input mono" id="flag-value" placeholder="flag{...}" autocomplete="off"></label></div>' +
+    '<div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn btn-primary" id="flag-ok">提交</button></div>');
+  document.getElementById('flag-ok').addEventListener('click', async function () {
+    const btn = this; btn.disabled = true;
+    try {
+      const sub = await api('/challenges/' + challengeID + '/submit', { method: 'POST', body: { flag: document.getElementById('flag-value').value.trim() } });
+      toast('提交结果：' + sub.verdict + ' · ' + (sub.message || ''), sub.verdict === 'accepted' ? 'ok' : 'err');
+      closeModal(); route();
+    } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
+  });
+}
+
+function readFileText(file) {
+  return new Promise(function (resolve, reject) {
+    const reader = new FileReader();
+    reader.onload = function () { resolve(reader.result || ''); };
+    reader.onerror = reject;
+    reader.readAsText(file);
+  });
+}
+
 async function pageChat(id) {
   setCrumb('AI 助手', 'AI COPILOT');
   const view = document.getElementById('view');
@@ -894,6 +1221,7 @@ async function pageChat(id) {
   state.chat.runId = null;
   state.chat.streamEl = null;
   state.chat.streamText = '';
+  state.chat.attachments = [];
   let current = null, messages = [];
   if (id) {
     try {
@@ -941,11 +1269,14 @@ function renderChatShell() {
         (c ? '<button class="btn btn-icon" id="chat-delete" title="删除对话">' + icon('trash') + '</button>' : '') +
       '</div>' +
       '<div class="chat-messages" id="chat-messages">' + chatMessagesHTML() + '</div>' +
+      '<div id="chat-attach-list" style="display:flex;flex-wrap:wrap;gap:6px;padding:0 14px"></div>' +
       '<div class="chat-composer">' +
-        '<textarea id="chat-input" rows="1" placeholder="问点什么，或输入 /help 查看指令。Enter 发送，Shift+Enter 换行。"></textarea>' +
+        '<input type="file" id="chat-file" multiple accept=".ovpn,.txt,.md,.json,.pdf" style="display:none">' +
+        '<button class="btn btn-icon" id="chat-attach" title="上传准考证/指南/OVPN">' + icon('file') + '</button>' +
+        '<textarea id="chat-input" rows="1" placeholder="问点什么，或上传准考证/指南/.ovpn 让 AI 建赛。Enter 发送，Shift+Enter 换行。"></textarea>' +
         '<button class="btn btn-primary" id="chat-send">' + icon('send') + ' 发送</button>' +
       '</div>' +
-      '<div class="chat-hint">指令：<code>/projects</code> <code>/findings</code> <code>/assets</code> <code>/tasks</code> <code>/scan &lt;项目ID&gt;</code> <code>/help</code> · 自然语言对话不会自动执行扫描</div>' +
+      '<div class="chat-hint">指令：<code>/projects</code> <code>/competition list</code> <code>/findings</code> <code>/scan &lt;项目ID&gt;</code> <code>/help</code> · 自然语言对话不会自动执行扫描</div>' +
     '</section>' +
   '</div>';
   bindChat();
@@ -1012,6 +1343,25 @@ function bindChat() {
   });
   const send = document.getElementById('chat-send');
   const input = document.getElementById('chat-input');
+  const fileInput = document.getElementById('chat-file');
+  const attachBtn = document.getElementById('chat-attach');
+  if (attachBtn && fileInput) {
+    attachBtn.addEventListener('click', function () { fileInput.click(); });
+    fileInput.addEventListener('change', async function () {
+      for (const file of Array.from(fileInput.files || [])) {
+        if (file.size > 2 * 1024 * 1024) { toast(file.name + ' 超过 2MB', 'err'); continue; }
+        try {
+          const conv = await ensureChatConversationForUpload();
+          const content = await readFileText(file);
+          const a = await api('/conversations/' + conv.id + '/attachments', { method: 'POST', body: { name: file.name, content: content } });
+          state.chat.attachments.push(a);
+        } catch (e) { toast('上传失败：' + e.message, 'err'); }
+      }
+      fileInput.value = '';
+      renderChatAttachments();
+    });
+  }
+  renderChatAttachments();
   if (send) send.addEventListener('click', sendChatMessage);
   if (input) {
     input.addEventListener('keydown', function (e) {
@@ -1030,6 +1380,34 @@ function bindChat() {
   if (c) setTimeout(function () { if (input) input.focus(); }, 30);
 }
 
+async function ensureChatConversationForUpload() {
+  if (state.chat.current) return state.chat.current;
+  const p = (state.chat.providers.find(function (x) { return x.enabled; }) || state.chat.providers[0] || {});
+  const c = await api('/conversations', { method: 'POST', body: { title: '赛事导入', provider_id: p.id || '' } });
+  state.chat.current = c;
+  state.chat.conversations.unshift(c);
+  if (location.hash !== '#/chat/' + c.id) history.replaceState(null, '', '#/chat/' + c.id);
+  const title = document.querySelector('.chat-toolbar .chat-title');
+  if (title) title.textContent = c.title;
+  return c;
+}
+
+function renderChatAttachments() {
+  const box = document.getElementById('chat-attach-list');
+  if (!box) return;
+  const list = state.chat.attachments || [];
+  box.innerHTML = list.map(function (a, i) {
+    return '<span class="badge" style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px">' + icon(a.kind === 'vpn' ? 'globe' : 'file') + esc(a.name) +
+      '<button data-attach-remove="' + i + '" style="border:0;background:none;color:var(--muted);cursor:pointer;padding:0">' + icon('x') + '</button></span>';
+  }).join('');
+  box.querySelectorAll('[data-attach-remove]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      state.chat.attachments.splice(Number(b.getAttribute('data-attach-remove')), 1);
+      renderChatAttachments();
+    });
+  });
+}
+
 async function newChatConversation() {
   try {
     if (!state.chat.providers || !state.chat.providers.length) state.chat.providers = await api('/providers');
@@ -1045,24 +1423,28 @@ async function sendChatMessage() {
   if (state.chat.running) { toast('上一条回答还在生成', 'err'); return; }
   const input = document.getElementById('chat-input');
   const content = input ? input.value.trim() : '';
-  if (!content) return;
-  if (!state.chat.providers.length) { toast('请先在「模型与设置」添加模型端点', 'err'); return; }
+  const attachments = state.chat.attachments || [];
+  if (!content && !attachments.length) return;
+  if (!state.chat.providers.length && !attachments.length) { toast('请先在「模型与设置」添加模型端点', 'err'); return; }
   if (input) { input.value = ''; input.style.height = 'auto'; }
   let c = state.chat.current;
   try {
     if (!c) {
       const p = state.chat.providers.find(function (x) { return x.enabled; }) || state.chat.providers[0];
-      c = await api('/conversations', { method: 'POST', body: { title: chatShortTitle(content), provider_id: p ? p.id : '' } });
+      c = await api('/conversations', { method: 'POST', body: { title: chatShortTitle(content || '赛事导入'), provider_id: p ? p.id : '' } });
       state.chat.current = c;
       state.chat.conversations.unshift(c);
       if (location.hash !== '#/chat/' + c.id) history.replaceState(null, '', '#/chat/' + c.id);
       renderChatShell();
     }
-    state.chat.messages.push({ id: 0, role: 'user', content: content, created_at: new Date().toISOString() });
-    appendChatDOM('user', content);
+    const shown = content || '请读取附件并处理';
+    state.chat.messages.push({ id: 0, role: 'user', content: shown, created_at: new Date().toISOString() });
+    appendChatDOM('user', shown);
     state.chat.running = true;
     setChatStatus('AI 正在生成…');
-    const res = await api('/conversations/' + c.id + '/messages', { method: 'POST', body: { content: content } });
+    const res = await api('/conversations/' + c.id + '/messages', { method: 'POST', body: { content: content, attachment_ids: attachments.map(function (a) { return a.id; }) } });
+    state.chat.attachments = [];
+    renderChatAttachments();
     if (res.status === 'done') {
       state.chat.running = false;
       state.chat.messages.push(res.message);

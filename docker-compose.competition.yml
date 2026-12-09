@@ -1,0 +1,16 @@
+services:
+  anqiong:
+    build:
+      context: .
+      args:
+        VERSION: "3.0.0"
+    image: anqiong:3.0.0
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    user: "0:0"
+    environment:
+      ANQIONG_BIND: "0.0.0.0:8787"
+      ANQIONG_DATA_DIR: "/app/data"
+      ANQIONG_OPENVPN_BIN: "/usr/sbin/openvpn"
