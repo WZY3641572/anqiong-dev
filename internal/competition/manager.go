@@ -668,11 +668,17 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 	resp, err := m.http.Do(req)
 	if err != nil {
 		_ = m.st.SetChallengeTarget(ch.ID, ch.Target, "", model.ChallengeFailed, err.Error())
-		return nil, fmt.Errorf("启动题目容器失败: %w", err)
+		return nil, fmt.Errorf("启动题目容器返回传输错误: %w", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// 409/invalid_state (max active instances) is transient backpressure:
+		// other slots are still closing. Keep the challenge's prior status so
+		// the queue item stays retryable instead of being poisoned as failed.
+		if resp.StatusCode == http.StatusConflict || strings.Contains(string(body), "max active") {
+			return nil, fmt.Errorf("远端实例名额暂满（HTTP 409），稍后重试: %s", truncate(string(body), 200))
+		}
 		_ = m.st.SetChallengeTarget(ch.ID, ch.Target, "", model.ChallengeFailed, truncate(string(body), 300))
 		return nil, fmt.Errorf("启动题目容器返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
 	}

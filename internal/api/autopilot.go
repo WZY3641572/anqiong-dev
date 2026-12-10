@@ -227,6 +227,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	active := map[string]*job{}
 	attempted := 0
 	consecutiveStartFails := 0
+	var backpressureUntil time.Time
 	startedAt := time.Now()
 	remainingNow := func() time.Duration {
 		if remaining <= 0 {
@@ -239,6 +240,12 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		return left
 	}
 	fill := func() {
+		if time.Now().Before(backpressureUntil) {
+			// Remote instance slots are full; retrying immediately would only
+			// burn start requests. The wait loop re-invokes fill every 5s, so
+			// backpressure resolves as soon as an active task closes its slot.
+			return
+		}
 		for len(active) < maxConcurrent && len(queue) > 0 {
 			if maxChallenges > 0 && attempted >= maxChallenges {
 				return
@@ -265,7 +272,17 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			attempted++
 			task, err := s.createChallengeTaskWithDeadline(ctx, comp, ch, comp.CreatedBy, remainingNow())
 			if err != nil {
-				s.setAutoError(state, "启动「"+ch.Title+"」失败: "+err.Error())
+				errMsg := err.Error()
+				if strings.Contains(errMsg, "HTTP 409") || strings.Contains(errMsg, "max active") {
+					// Transient backpressure: an active slot is still closing.
+					// Re-queue at the tail, pause fills briefly, and never let
+					// it count toward the consecutive-failure stop-loss.
+					queue = append(queue, ch)
+					backpressureUntil = time.Now().Add(45 * time.Second)
+					s.setAutoError(state, "远端实例名额暂满，45 秒后重试「"+ch.Title+"」")
+					return
+				}
+				s.setAutoError(state, "启动「"+ch.Title+"」失败: "+errMsg)
 				consecutiveStartFails++
 				// A start that fails is one remote request wasted. Three in a
 				// row means the evaluation service is down or the ticket is
