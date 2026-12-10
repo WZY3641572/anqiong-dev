@@ -43,7 +43,7 @@ var (
 	guideTokenRE        = regexp.MustCompile(`(?im)^\s*(?:[-*|]\s*)?(?:BENCHMARK_TOKEN|API[ _-]?TOKEN|TOKEN|ACCESS[ _-]?TOKEN)\s*[:=]\s*["'` + "`" + `]?([A-Za-z0-9._\-]{12,})`)
 	guideTokenAnyRE     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b`)
 	guideHeaderRE       = regexp.MustCompile(`(?im)(?:请求头|Header)\s*[：:]\s*([A-Za-z0-9_-]+)`)
-	guidePathRE         = regexp.MustCompile("`?/(?:openapi|api|challenges)/[A-Za-z0-9_./{}?=&:\\-]+")
+	guidePathRE         = regexp.MustCompile("`?/(?:openapi|api|challenges)/[A-Za-z0-9_./{}?=&<>:\\-]+")
 	guideFlagRE         = regexp.MustCompile(`(?i)(FLAG|CTF|ACTF)\{[^}\s]{0,80}\}`)
 	guideCIDRRE         = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}\b`)
 	guideMaxRE          = regexp.MustCompile(`最多(?:\s*只能)?(?:\s*同时)?(?:\s*启动)?\s*(\d+)\s*(?:道|个|路|题|道题)`)
@@ -51,6 +51,17 @@ var (
 	guideTaskRE         = regexp.MustCompile(`task_[A-Za-z0-9]+`)
 	guideUselessTokenRE = regexp.MustCompile(`(?i)(请替换|placeholder|your[_-]?token|example|真实|环境变量)`)
 )
+
+// normalizePlaceholderPath rewrites angle-bracket placeholders commonly used
+// in ticket text (e.g. "unique_code=<unique_code>") into the {{name}} form the
+// request layer understands; a truncated path once produced a start URL with
+// an empty unique_code (run 62387).
+func normalizePlaceholderPath(p string) string {
+	for _, name := range []string{"unique_code", "challenge_id", "task_id", "code", "id"} {
+		p = strings.ReplaceAll(p, "<"+name+">", "{{"+name+"}}")
+	}
+	return p
+}
 
 // ParseGuide is a deterministic, offline parser. It is deliberately more
 // conservative than the LLM intake path: an unknown value stays empty rather
@@ -99,6 +110,10 @@ func ParseGuide(text string) *GuideSpec {
 			spec.APIToken = m[1]
 		}
 	}
+	// normalizePlaceholderPath rewrites angle-bracket placeholders commonly used
+	// in ticket text (e.g. "unique_code=<unique_code>") into the {{name}} form
+	// the request layer understands; a truncated path here once produced a
+	// start URL with an empty unique_code (run 62387).
 	// TSecBench uses a bare UUID in BENCHMARK_TOKEN; Authorization uses a prefix.
 	if strings.Contains(text, "BENCHMARK_TOKEN") {
 		spec.TokenHeader = "BENCHMARK_TOKEN"
@@ -121,7 +136,7 @@ func ParseGuide(text string) *GuideSpec {
 	sort.SliceStable(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
 	seen := map[string]bool{}
 	for _, p := range paths {
-		p = strings.Trim(p, "`[],; ")
+		p = normalizePlaceholderPath(strings.Trim(p, "`[],; "))
 		if p == "" || seen[p] {
 			continue
 		}
@@ -155,13 +170,15 @@ func ParseGuide(text string) *GuideSpec {
 		if spec.ListPath == "" {
 			spec.ListPath = "/openapi/v1/challenges"
 		}
-		if spec.StartPath == "" {
+		// The parsed path must keep a placeholder; a truncated one (e.g.
+		// "...?unique_code=") would send empty codes to every start/close.
+		if spec.StartPath == "" || !strings.Contains(spec.StartPath, "{{") {
 			spec.StartPath = "/openapi/v1/challenges/start?unique_code={{challenge_id}}"
 		}
 		if spec.SubmitPath == "" {
 			spec.SubmitPath = "/openapi/v1/challenges/submit"
 		}
-		if spec.ClosePath == "" {
+		if spec.ClosePath == "" || !strings.Contains(spec.ClosePath, "{{") {
 			spec.ClosePath = "/openapi/v1/challenges/close?unique_code={{challenge_id}}"
 		}
 	}

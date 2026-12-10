@@ -226,6 +226,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	}
 	active := map[string]*job{}
 	attempted := 0
+	consecutiveStartFails := 0
 	startedAt := time.Now()
 	remainingNow := func() time.Duration {
 		if remaining <= 0 {
@@ -265,12 +266,22 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			task, err := s.createChallengeTaskWithDeadline(ctx, comp, ch, comp.CreatedBy, remainingNow())
 			if err != nil {
 				s.setAutoError(state, "启动「"+ch.Title+"」失败: "+err.Error())
+				consecutiveStartFails++
+				// A start that fails is one remote request wasted. Three in a
+				// row means the evaluation service is down or the ticket is
+				// stale — draining the queue here once burned 104 start calls
+				// in the 62387 run before the service finished provisioning.
+				if consecutiveStartFails >= 3 {
+					queue = nil
+					return
+				}
 				if stopOnFail {
 					queue = nil
 					return
 				}
 				continue
 			}
+			consecutiveStartFails = 0
 			active[task.ID] = &job{ch: ch, task: task}
 			s.autoMu.Lock()
 			state.Current = ch.ID

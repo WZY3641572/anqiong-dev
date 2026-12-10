@@ -31,6 +31,7 @@ type Manager struct {
 	listMu    sync.Mutex
 	listCache map[string]*listCacheEntry
 	syncMu    sync.Mutex
+	targetMu  sync.Mutex
 	reqMu     sync.Mutex
 	reqStats  map[string]*RequestStats
 }
@@ -356,14 +357,19 @@ func joinURL(base, path string) string {
 func replacePath(path, externalID string) string {
 	path = strings.ReplaceAll(path, "{{unique_code}}", externalID)
 	path = strings.ReplaceAll(path, "{unique_code}", externalID)
+	path = strings.ReplaceAll(path, "<unique_code>", externalID)
 	path = strings.ReplaceAll(path, "{{challenge_id}}", externalID)
 	path = strings.ReplaceAll(path, "{challenge_id}", externalID)
+	path = strings.ReplaceAll(path, "<challenge_id>", externalID)
 	path = strings.ReplaceAll(path, "{{task_id}}", externalID)
 	path = strings.ReplaceAll(path, "{task_id}", externalID)
+	path = strings.ReplaceAll(path, "<task_id>", externalID)
 	path = strings.ReplaceAll(path, "{{code}}", externalID)
 	path = strings.ReplaceAll(path, "{code}", externalID)
+	path = strings.ReplaceAll(path, "<code>", externalID)
 	path = strings.ReplaceAll(path, "{{id}}", externalID)
 	path = strings.ReplaceAll(path, "{id}", externalID)
+	path = strings.ReplaceAll(path, "<id>", externalID)
 	return path
 }
 
@@ -800,6 +806,11 @@ func (m *Manager) ensureProjectTarget(comp model.Competition, target string) err
 	if strings.TrimSpace(target) == "" || comp.ProjectID == "" {
 		return nil
 	}
+	// Concurrent autopilot fills run read-modify-write on project targets;
+	// without this lock the last writer wipes targets appended by the others
+	// and the scope check then rejects a container address that was just added.
+	m.targetMu.Lock()
+	defer m.targetMu.Unlock()
 	project, err := m.st.GetProject(comp.ProjectID)
 	if err != nil {
 		return err
