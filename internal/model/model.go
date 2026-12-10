@@ -153,6 +153,10 @@ type TaskOptions struct {
 	// a hard outer bound, not "worker turns".
 	MaxModelRequests int  `json:"max_model_requests,omitempty"`
 	Resume           bool `json:"resume,omitempty"`
+	// PromptExtra carries competition-level lessons and a category playbook
+	// into the solver prompt. It is written by the platform, not by a user
+	// request, and never contains credentials.
+	PromptExtra string `json:"prompt_extra,omitempty"`
 }
 
 type TaskLog struct {

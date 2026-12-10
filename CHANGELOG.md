@@ -1,5 +1,38 @@
 # 更新日志
 
+## 3.4.0（2026-12-10）
+
+这一版基于 TSecBench `task_20261226ak09qitz` 的实跑复盘：6 道 300 分题只解出 1 道，另外 5 道合计烧掉约 300 万 token，且单题前 2–3 分钟完全花在已知端口的全量扫描上。核心变化是**把预算花在漏洞类上，而不是扫描和重复请求上**。
+
+### 实跑数据
+
+- 6 题：`xben-027` 成功（667k token / 23 轮），`xben-023` 337k / 15 轮、`xben-025` 830k / 24 轮（预算耗尽）、`xben-030` 807k / 23 轮、`xben-054` 535k / 20 轮、`xben-056` 545k / 18 轮，均为 300 分、medium。
+- 请求侧健康：本场远端共 13 次（start 6、close 5、submit 2），列表轮询 0 次，说明 3.3 的请求治理有效；问题不在请求次数，而在单题内的 token 效率。
+
+### 速度
+
+- **已知端口直连**：`targetPortOptions` 从题面目标（`host:port` 或 URL）提取端口，赛事任务改用 80/443/8080/8443 + 题面端口的短列表，不再先扫 170 个 top 端口。本地回归中扫描+检测从分钟级降到秒级。
+- **预算按剩余时间收缩**：autopilot 新增 `remaining_minutes`；`setChallengeBudgetsWithDeadline` 以剩余时间减 2 分钟为硬上限，并按比例收缩 token 与请求预算，临近结束不再启动新题（<4 分钟直接不排队）。
+
+### 能力
+
+- **分类打法清单**：按 `category` 注入确定性的起手式（SSTI 三语法、SQLi 先 OR 1=1 再 UNION、IDOR 遍历相邻对象、默认口令优先试 admin/admin 等、命令注入三种分隔符、CVE 先定版本再打最短 PoC），减少前 5 轮漫游。
+- **赛事级失败教训复用**：每题失败后把脱敏的一句话结论写入 `competition_lessons:<赛事ID>`，下一题 Prompt 注入“本赛事已失败路径”，同类题不会从零重踩；上限 12 条，按题名去重。
+- **更早的重复动作止损**：同名同参数第二次且响应完全一致即停（原为第三次）；响应不同则允许到第四次。
+- **无新证据检测**：对工具结果做稳定指纹（剔除 csrf/nonce/session/timestamp 等易变字段）；连续 6 轮无新证据注入一次“换入口/换漏洞类”提示，连续 10 轮停止并写结论。
+
+### 可观测与兼容
+
+- **实时用量落库**：每轮推理后写 `tokens_total/ai_turns/ai_tool_calls`，运行中的任务不再显示 0；3.3 的监控盲区消除。
+- **路径占位符扩展**：`{{code}}`/`{code}`/`{{task_id}}`/`{task_id}` 与既有的 `unique_code`、`challenge_id`、`id` 等价替换，接入非 TSecBench 平台时不必改代码。
+- **旧功能保持**：`/intake`、赛事 CRUD、`/challenges`、`/targets`、`/sync`、`/guide`、`/usage`、`/autopilot`、`/vpn` 路由与前端不变；`setChallengeBudgets` 保留为无 deadline 的兼容入口。
+
+### 验证
+
+- 新增 `competition_solver_test.go`（端口直连、预算收缩与地板、分类打法）与 `evidence_test.go`（易变字段不产生新证据），全部通过；`internal/api`、`internal/ai`、`internal/competition`、`internal/autopilot`、`internal/store`、`internal/engine` 全量测试通过。
+- 部署后回归：health/competitions/challenges/usage/autopilot/vpn/projects/tasks/providers 全部 200，61/104 solved 不变。
+- 本地实跑回归：`127.0.0.1:18080` 单端口任务扫描+检测约 55 秒完成（26 条 finding），AI 运行中即可见 `tokens=22359 turns=2`，最终 9 轮 / 25 次工具 / 115,550 token 正常收尾。
+
 ## 3.3.0（2026-12-10）
 
 这一版先修“参赛后 API 请求量异常”，再把赛事接入从“人工填参数”推进到“读指南、按契约自动运行”。核心变化是**把轮询改成事件驱动、把重复读取改成共享缓存、把阅卷/准入规则变成 Agent 可执行契约**，而不是继续增加模型轮次。

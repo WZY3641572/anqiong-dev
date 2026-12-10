@@ -3,7 +3,11 @@ package api
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -515,6 +519,14 @@ func (s *Server) handleSolveChallenge(w http.ResponseWriter, r *http.Request) {
 }
 
 func setChallengeBudgets(opts *model.TaskOptions, points int) {
+	setChallengeBudgetsWithDeadline(opts, points, 0)
+}
+
+// setChallengeBudgetsWithDeadline keeps the score-density policy but shrinks it
+// to the time actually left in the contest. The 3.3 TSecBench run showed a
+// 300-point task burning 800k tokens and 24 turns while the clock expired;
+// a deadline-aware budget leaves room for one more challenge instead.
+func setChallengeBudgetsWithDeadline(opts *model.TaskOptions, points int, remaining time.Duration) {
 	if opts == nil {
 		return
 	}
@@ -523,17 +535,129 @@ func setChallengeBudgets(opts *model.TaskOptions, points int) {
 	// Budgets are deliberately generous for 500s and tight for 200s.
 	switch {
 	case points >= 500:
-		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 2400, 1_500_000, 45
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 2400, 1_200_000, 40
 	case points >= 300:
-		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1500, 800_000, 30
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1500, 600_000, 26
 	default:
-		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1200, 600_000, 22
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1200, 450_000, 20
 	}
+	if remaining <= 0 {
+		return
+	}
+	// Keep a two-minute tail for submit/close and the final summary.
+	usable := remaining - 2*time.Minute
+	if usable <= 0 {
+		usable = remaining / 2
+	}
+	if usable < 3*time.Minute {
+		usable = 3 * time.Minute
+	}
+	secs := int(usable.Seconds())
+	if opts.TimeBudgetSeconds > secs {
+		opts.TimeBudgetSeconds = secs
+	}
+	// Token and request budgets scale with the shortened wall clock: a task
+	// squeezed into a third of its normal window should not keep the full cap.
+	ratio := float64(secs) / 1500.0
+	if ratio > 1 {
+		ratio = 1
+	}
+	if ratio < 0.25 {
+		ratio = 0.25
+	}
+	opts.TokenBudget = int(float64(opts.TokenBudget) * ratio)
+	opts.MaxModelRequests = int(float64(opts.MaxModelRequests) * ratio)
+	if opts.TokenBudget < 150_000 {
+		opts.TokenBudget = 150_000
+	}
+	if opts.MaxModelRequests < 8 {
+		opts.MaxModelRequests = 8
+	}
+}
+
+// targetPortOptions turns an explicit host:port ticket into a tiny port list.
+// A competition ticket already tells us where the service is; scanning the
+// 170-port top list first cost minutes per challenge in the 3.3 run.
+func targetPortOptions(target string) (ports, custom string) {
+	port := 0
+	if strings.Contains(target, "://") {
+		if u, err := url.Parse(target); err == nil {
+			if n, err := strconv.Atoi(u.Port()); err == nil {
+				port = n
+			}
+		}
+	} else if _, p, err := net.SplitHostPort(target); err == nil {
+		if n, err := strconv.Atoi(p); err == nil {
+			port = n
+		}
+	}
+	if port <= 0 || port > 65535 {
+		return "top", ""
+	}
+	set := map[int]bool{port: true, 80: true, 443: true, 8080: true, 8443: true}
+	list := make([]int, 0, len(set))
+	for p := range set {
+		list = append(list, p)
+	}
+	sort.Ints(list)
+	parts := make([]string, 0, len(list))
+	for _, p := range list {
+		parts = append(parts, strconv.Itoa(p))
+	}
+	return "custom", strings.Join(parts, ",")
+}
+
+// challengePlaybook is a short, category-specific checklist. The 3.3 run lost
+// five of six 300-point tasks to broad exploration; a deterministic starting
+// point keeps the first 5 turns on the vulnerability class the ticket names.
+func challengePlaybook(category string) string {
+	low := strings.ToLower(category)
+	var hints []string
+	add := func(cond bool, text string) {
+		if cond {
+			hints = append(hints, "- "+text)
+		}
+	}
+	add(strings.Contains(low, "ssti"),
+		"SSTI：先枚举所有回显参数（含 URL、表单、JSON、Header），用 {{7*7}} / ${7*7} / <%= 7*7 %> 三种语法各测一次；命中后直接读 /flag、环境变量与模板上下文，不要先做目录爆破。")
+	add(strings.Contains(low, "sqli"),
+		"SQLi：优先测登录框与 ?id= 参数，先 ' OR 1=1-- 再 UNION 探测列数；拿到库名后直接读 flag 表，避免全库 dump。")
+	add(strings.Contains(low, "idor") || strings.Contains(low, "broken_access"),
+		"IDOR：注册/登录后抓取带 id、uid、order_id 的请求，顺序遍历 ±1、0、admin 等相邻对象；对比响应长度与字段定位越权对象。")
+	add(strings.Contains(low, "default_credentials") || strings.Contains(low, "weak_password"),
+		"默认口令：先试 admin/admin、admin/password、test/test、guest/guest，再查登录页源码与 JS 里的测试账号；命中后找后台的 flag 或命令执行点。")
+	add(strings.Contains(low, "command_injection") || strings.Contains(low, "rce"),
+		"命令注入：优先测 ping、nsupdate、备份、导入等系统命令参数，用 ;id、|id、$(id) 三种分隔符；命中后直接 cat /flag。")
+	add(strings.Contains(low, "cve"),
+		"CVE：先从首页/响应头/静态资源版本号确定组件与版本，再直接打该版本公开 PoC 的最短路径；不要做无关目录爆破。")
+	add(strings.Contains(low, "http_method_tamper") || strings.Contains(low, "business_logic"),
+		"逻辑/方法篡改：对关键接口替换 GET/POST/PUT/DELETE、改 price/role/status 字段、重放并观察服务端是否只靠前端校验。")
+	add(strings.Contains(low, "privilege_escalation"),
+		"提权：先确认当前身份可访问的管理接口与文件，再测 role=admin、X-Forwarded-For: 127.0.0.1、路径穿越读 /flag。")
+	add(strings.Contains(low, "insecure_deserialization"),
+		"反序列化：找 cookie、隐藏字段、上传的序列化数据，先用 ysoserial/phpggc 对应链的最短 payload 验证回显。")
+	if len(hints) == 0 {
+		return ""
+	}
+	return "【本题分类打法（按顺序执行，命中即停）】\n" + strings.Join(hints, "\n")
+}
+
+// competitionLessons returns the cross-challenge lessons recorded by the
+// autopilot. They are advisory text only and never contain credentials.
+func (s *Server) competitionLessons(compID string) string {
+	if strings.TrimSpace(compID) == "" {
+		return ""
+	}
+	return strings.TrimSpace(s.st.GetSetting("competition_lessons:" + compID))
 }
 
 // createChallengeTask 是单题和自动批量解题共用的任务构造器。
 // 调用方负责已解/正在解的重复校验；这里只负责容器、授权范围、任务和引擎启动。
 func (s *Server) createChallengeTask(ctx context.Context, comp *model.Competition, ch *model.CompetitionChallenge, userID string) (*model.Task, error) {
+	return s.createChallengeTaskWithDeadline(ctx, comp, ch, userID, 0)
+}
+
+func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *model.Competition, ch *model.CompetitionChallenge, userID string, remaining time.Duration) (*model.Task, error) {
 	if strings.TrimSpace(ch.Target) == "" {
 		started, err := s.comp.StartChallenge(ctx, ch.ID)
 		if err != nil {
@@ -554,14 +678,30 @@ func (s *Server) createChallengeTask(ctx context.Context, comp *model.Competitio
 	if err := validateTaskTargets(project, []string{ch.Target}); err != nil {
 		return nil, fmt.Errorf("题目目标不在项目授权范围: %w", err)
 	}
+	ports, custom := targetPortOptions(ch.Target)
 	opts := model.TaskOptions{
-		Targets: []string{ch.Target}, Ports: "top", Timeout: 4, Intensity: "normal", MaxHosts: 4,
+		Targets: []string{ch.Target}, Ports: ports, CustomPorts: custom,
+		Timeout: 4, Intensity: "normal", MaxHosts: 4,
 		AI: true, Crawl: boolPtr(true), Subdomain: boolPtr(false), ActiveChecks: boolPtr(true),
 		CompetitionID: comp.ID, ChallengeID: ch.ID,
 	}
-	setChallengeBudgets(&opts, ch.Points)
+	setChallengeBudgetsWithDeadline(&opts, ch.Points, remaining)
 	// AI 模式沿用已有的默认选项，避免赛事任务绕过普通任务的端口/并发约束。
 	defaultOptions(&opts, "ai")
+	// Keep the tiny port list after defaultOptions, which may reset Ports.
+	if custom != "" {
+		opts.Ports, opts.CustomPorts = ports, custom
+	}
+	var extra []string
+	if pb := challengePlaybook(ch.Category); pb != "" {
+		extra = append(extra, pb)
+	}
+	if lessons := s.competitionLessons(comp.ID); lessons != "" {
+		extra = append(extra, "【本赛事已失败路径（不要重复；换攻击面或换入口）】\n"+lessons)
+	}
+	if len(extra) > 0 {
+		opts.PromptExtra = strings.Join(extra, "\n\n")
+	}
 	task := &model.Task{ProjectID: project.ID, Name: "赛事解题 · " + ch.Title, Mode: "ai", Options: opts, CreatedBy: userID}
 	if err := s.st.CreateTask(task); err != nil {
 		return nil, err

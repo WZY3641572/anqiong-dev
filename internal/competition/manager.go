@@ -358,6 +358,10 @@ func replacePath(path, externalID string) string {
 	path = strings.ReplaceAll(path, "{unique_code}", externalID)
 	path = strings.ReplaceAll(path, "{{challenge_id}}", externalID)
 	path = strings.ReplaceAll(path, "{challenge_id}", externalID)
+	path = strings.ReplaceAll(path, "{{task_id}}", externalID)
+	path = strings.ReplaceAll(path, "{task_id}", externalID)
+	path = strings.ReplaceAll(path, "{{code}}", externalID)
+	path = strings.ReplaceAll(path, "{code}", externalID)
 	path = strings.ReplaceAll(path, "{{id}}", externalID)
 	path = strings.ReplaceAll(path, "{id}", externalID)
 	return path

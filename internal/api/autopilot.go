@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -24,6 +26,8 @@ type autopilotState struct {
 	Active        int       `json:"active"`
 	MaxConcurrent int       `json:"max_concurrent"`
 	RetryFailed   bool      `json:"retry_failed"`
+	MinPoints     int       `json:"min_points,omitempty"`
+	MaxPoints     int       `json:"max_points,omitempty"`
 	StartedAt     time.Time `json:"started_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 	LastError     string    `json:"last_error,omitempty"`
@@ -51,6 +55,11 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 		MaxConcurrent int  `json:"max_concurrent"`
 		StopOnFail    bool `json:"stop_on_fail"`
 		RetryFailed   bool `json:"retry_failed"`
+		MinPoints     int  `json:"min_points"`
+		MaxPoints     int  `json:"max_points"`
+		// RemainingMinutes lets the caller pass the real contest clock. The
+		// task budget then shrinks instead of running into a dead platform.
+		RemainingMinutes int `json:"remaining_minutes"`
 	}
 	_ = decode(r, &in)
 	if in.MaxChallenges < 0 {
@@ -85,6 +94,9 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 		if ch.Status == model.ChallengeFailed && !in.RetryFailed {
 			continue
 		}
+		if !pointsInRange(ch.Points, in.MinPoints, in.MaxPoints) {
+			continue
+		}
 		pending++
 	}
 	if pending == 0 {
@@ -108,7 +120,8 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	state := &autopilotState{
 		Running: true, Competition: competitionID, Total: len(challenges), Done: 0,
-		MaxConcurrent: in.MaxConcurrent, RetryFailed: in.RetryFailed, StartedAt: now, UpdatedAt: now,
+		MaxConcurrent: in.MaxConcurrent, RetryFailed: in.RetryFailed,
+		MinPoints: in.MinPoints, MaxPoints: in.MaxPoints, StartedAt: now, UpdatedAt: now,
 	}
 	for _, ch := range challenges {
 		if ch.Status == model.ChallengeSolved {
@@ -122,7 +135,11 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	s.autosStop[competitionID] = cancel
 	s.autoMu.Unlock()
 
-	go s.runAutopilot(ctx, comp, state, in.MaxChallenges, in.MaxConcurrent, in.StopOnFail, in.RetryFailed)
+	var remaining time.Duration
+	if in.RemainingMinutes > 0 {
+		remaining = time.Duration(in.RemainingMinutes) * time.Minute
+	}
+	go s.runAutopilot(ctx, comp, state, in.MaxChallenges, in.MaxConcurrent, in.StopOnFail, in.RetryFailed, in.MinPoints, in.MaxPoints, remaining)
 	writeJSON(w, http.StatusAccepted, state)
 }
 
@@ -155,7 +172,17 @@ func (s *Server) handleStopAutopilot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "running": running, "stopping": stopping})
 }
 
-func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, state *autopilotState, maxChallenges, maxConcurrent int, stopOnFail, retryFailed bool) {
+func pointsInRange(points, minPoints, maxPoints int) bool {
+	if minPoints > 0 && points < minPoints {
+		return false
+	}
+	if maxPoints > 0 && points > maxPoints {
+		return false
+	}
+	return true
+}
+
+func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, state *autopilotState, maxChallenges, maxConcurrent int, stopOnFail, retryFailed bool, minPoints, maxPoints int, remaining time.Duration) {
 	defer func() {
 		s.autoMu.Lock()
 		state.Running = false
@@ -188,6 +215,9 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		if ch.Status == model.ChallengeFailed && !retryFailed {
 			continue
 		}
+		if !pointsInRange(ch.Points, minPoints, maxPoints) {
+			continue
+		}
 		queue = append(queue, ch)
 	}
 	type job struct {
@@ -196,9 +226,26 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	}
 	active := map[string]*job{}
 	attempted := 0
+	startedAt := time.Now()
+	remainingNow := func() time.Duration {
+		if remaining <= 0 {
+			return 0
+		}
+		left := remaining - time.Since(startedAt)
+		if left < 0 {
+			return 0
+		}
+		return left
+	}
 	fill := func() {
 		for len(active) < maxConcurrent && len(queue) > 0 {
 			if maxChallenges > 0 && attempted >= maxChallenges {
+				return
+			}
+			if left := remainingNow(); remaining > 0 && left < 4*time.Minute {
+				// Starting a challenge with less than four minutes left only
+				// burns a container slot and a start/close pair.
+				queue = nil
 				return
 			}
 			ch := queue[0]
@@ -215,7 +262,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				}
 			}
 			attempted++
-			task, err := s.createChallengeTask(ctx, comp, ch, comp.CreatedBy)
+			task, err := s.createChallengeTaskWithDeadline(ctx, comp, ch, comp.CreatedBy, remainingNow())
 			if err != nil {
 				s.setAutoError(state, "启动「"+ch.Title+"」失败: "+err.Error())
 				if stopOnFail {
@@ -273,6 +320,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 					msg = latest.LastError
 				}
 				s.setAutoError(state, "「"+j.ch.Title+"」"+msg)
+				s.recordCompetitionLesson(comp.ID, j.ch, id)
 				if stopOnFail {
 					for aid := range active {
 						s.engine.Stop(aid)
@@ -344,4 +392,55 @@ func (s *Server) incAutoDone(state *autopilotState) {
 	state.Done++
 	state.UpdatedAt = time.Now().UTC()
 	s.autoMu.Unlock()
+}
+
+var lessonFlagRE = regexp.MustCompile(`(?i)(FLAG|CTF|ACTF)\{[^}\s]{0,120}\}`)
+
+// recordCompetitionLesson stores one short, flag-free failure note per
+// challenge. The next challenge on the same competition gets it as
+// PromptExtra, so a category that already failed does not consume the same
+// tokens twice. Lessons are advisory; the guide and live evidence still win.
+func (s *Server) recordCompetitionLesson(compID string, ch *model.CompetitionChallenge, taskID string) {
+	if strings.TrimSpace(compID) == "" || ch == nil {
+		return
+	}
+	key := "competition_lessons:" + compID
+	lines := []string{}
+	if old := strings.TrimSpace(s.st.GetSetting(key)); old != "" {
+		lines = strings.Split(old, "\n")
+	}
+	detail := ""
+	if t, err := s.st.GetTask(taskID); err == nil && t != nil {
+		detail = strings.TrimSpace(t.AISummary)
+	}
+	detail = strings.ReplaceAll(detail, "\n", " ")
+	detail = strings.ReplaceAll(detail, "\t", " ")
+	detail = lessonFlagRE.ReplaceAllString(detail, "[flag已隐去]")
+	if len(detail) > 220 {
+		detail = detail[:220] + "…"
+	}
+	if detail == "" {
+		detail = "未产出一句话结论"
+	}
+	category := strings.TrimSpace(ch.Category)
+	if category == "" {
+		category = "未分类"
+	}
+	entry := fmt.Sprintf("- [%s] %s：%s", category, ch.Title, detail)
+	prefix := "- [" + category + "] " + ch.Title + "："
+	replaced := false
+	for i, line := range lines {
+		if strings.HasPrefix(line, prefix) {
+			lines[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		lines = append(lines, entry)
+	}
+	if len(lines) > 12 {
+		lines = lines[len(lines)-12:]
+	}
+	_ = s.st.SetSetting(key, strings.Join(lines, "\n"))
 }

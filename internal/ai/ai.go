@@ -2,6 +2,8 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -120,6 +122,36 @@ func addAIUsage(stats *aiTaskStats, result *ChatResult) {
 	stats.TotalTokens += result.TotalTokens
 }
 
+var volatileFingerprintRE = regexp.MustCompile(`(?i)(csrf|nonce|session[_-]?id|request[_-]?id|timestamp|expires|_token)`)
+
+// evidenceFingerprint keeps only the stable part of a tool response. A second
+// identical request that returns a different csrf token is not new evidence,
+// and treating it as such is how a solver burns hundreds of thousands of
+// tokens without moving. Lines carrying volatile fields are dropped wholesale;
+// the remaining text is the structural shape of the answer.
+func evidenceFingerprint(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "empty"
+	}
+	lines := strings.Split(s, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if volatileFingerprintRE.MatchString(line) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	trimmed := strings.Join(strings.Fields(strings.Join(kept, " ")), " ")
+	if trimmed == "" {
+		trimmed = "volatile-only"
+	}
+	if len(trimmed) > 400 {
+		trimmed = trimmed[:400]
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:8])
+}
+
 // analyze is the original v3.0 loop with budget accounting. Analyze is kept as
 // a small wrapper so every existing caller and test keeps its signature.
 func (r *Runner) analyze(ctx context.Context, project *model.Project, task *model.Task, logf func(level, format string, args ...any)) (string, aiTaskStats, error) {
@@ -159,6 +191,11 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	}
 	if challenge != nil {
 		situation += "\n\n" + competitionSituation(comp, challenge)
+	}
+	if extra := strings.TrimSpace(task.Options.PromptExtra); extra != "" {
+		// Competition playbook + cross-challenge failure lessons. They are
+		// advisory and never contain a token or a flag.
+		situation += "\n\n" + extra
 	}
 
 	system := systemPrompt(project, task)
@@ -242,6 +279,14 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	toolCalls := 0
 	budgetStop := ""
 	attempts := map[string]int{}
+	lastResult := map[string]string{}
+	// Progress tracking: a solver that keeps getting byte-identical or
+	// structurally identical answers is not learning anything. Stale rounds are
+	// counted separately from "same call twice" and give the model one nudge
+	// before the platform stops it.
+	seenEvidence := map[string]bool{}
+	staleRounds := 0
+	nudged := false
 	for turns < maxTurns {
 		if ctx.Err() != nil {
 			return finalSummary, stats, ctx.Err()
@@ -294,13 +339,39 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			args := call.Function.Arguments
 			attemptKey := name + "\x00" + args
 			attempts[attemptKey]++
-			if attempts[attemptKey] >= 3 {
-				finalSummary = "连续 3 次重复同一个动作且没有新增证据，已停止该路径；建议人工换攻击面或补充前置能力。"
-				logf("warn", "重复动作止损：%s", name)
-				break
+			budgetNote := ""
+			if attempts[attemptKey] >= 2 {
+				// Two identical actions with an identical answer are pure waste.
+				// Keep a third attempt only when the target actually changed its
+				// response (a retry after a 5xx is legitimate).
+				budgetNote = "重复同一个动作且响应没有变化，已停止该路径；建议换攻击面或补充前置能力。"
+				if attempts[attemptKey] >= 4 {
+					finalSummary = "连续 4 次重复同一个动作且没有新增证据，已停止该路径；建议人工换攻击面或补充前置能力。"
+					logf("warn", "重复动作止损：%s", name)
+					break
+				}
 			}
 			logf("ai", "调用工具 %s", name)
 			result, done, summary := registry.Execute(ctx, name, args)
+			if attempts[attemptKey] >= 2 {
+				prev, ok := lastResult[attemptKey]
+				if ok && prev == result {
+					finalSummary = budgetNote
+					logf("warn", "同动作同响应止损：%s", name)
+					break
+				}
+			}
+			lastResult[attemptKey] = result
+			// Evidence fingerprint: call + a stable slice of the response. A
+			// structurally identical answer is not new evidence even if a
+			// timestamp or a session id inside it changed.
+			fp := name + "|" + evidenceFingerprint(result)
+			if seenEvidence[fp] {
+				staleRounds++
+			} else {
+				seenEvidence[fp] = true
+				staleRounds = 0
+			}
 			// Durable attempt memory: a resumed or next-day task sees which
 			// actions already failed instead of replaying them blindly.
 			_ = r.st.RecordAttempt(project.ID, task.ID, name, args, result)
@@ -324,6 +395,23 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			}
 		}
 		if finalSummary != "" {
+			break
+		}
+		// Persist usage every turn: the 3.3 monitor saw tokens_total=0 for a
+		// challenge that was already 14 turns in, because usage was only
+		// written when the task ended.
+		_ = r.st.SetTaskUsage(task.ID, stats.PromptTokens, stats.CompletionTokens, stats.TotalTokens, turns, toolCalls)
+		if staleRounds >= 6 && !nudged {
+			nudged = true
+			messages = append(messages, ChatMessage{
+				Role:    "user",
+				Content: "最近 6 轮工具调用没有产生新的证据。停止重复同一路径：换一个入口、换一个参数、换一个漏洞类，或直接基于已取得的响应构造利用。若已确认不可达，直接输出结论，不要继续空转。",
+			})
+			logf("warn", "连续 %d 轮无新证据，已注入换路提示", staleRounds)
+		}
+		if staleRounds >= 10 {
+			finalSummary = "连续 10 轮工具调用没有产生新的证据，已停止该路径；建议人工换攻击面或补充前置能力。"
+			logf("warn", "连续无新证据止损：%s", task.Name)
 			break
 		}
 	}

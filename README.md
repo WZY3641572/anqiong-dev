@@ -25,7 +25,7 @@
 - **授权边界是硬约束**：任务启动前校验目标必须落在项目授权范围内；重定向、DNS 解析、AI 工具调用同样受范围校验；云元数据地址永久封禁。
 - **真实可用的检测链**：TCP 端口扫描 / 服务指纹 / HTTP 指纹与 TLS / 敏感路径 / Web 爬虫与 JS 密钥提取 / 子域枚举 / 28 个内置检查 / 可选 Nuclei。
 - **AI 不是聊天框**：OpenAI 兼容的函数调用智能体，多端点顺序失败切换（429/5xx/网络错误自动换模型）；执行前先由 Planner 只读规划验证假设并落库为意图，再由 Worker 通过受控工具执行；动作工具必须带 `intent_id`，未启动或依赖失效会被工具级能力闸门拒绝。
-- **赛事模式与自主运行（3.3.0）**：在 AI 助手里上传准考证、参赛指南和 VPN 配置，平台自动解析 `BENCHMARK_TOKEN`/API 基址/start-submit-close 契约、建立赛事项目、按「只路由赛事网段」重写并连接 OpenVPN/WireGuard、同步题目、单题或按分值批量 AI 解题，并按指南里的判题接口提交 flag。3.3 重点修复赛事 API 请求过量：内置 autopilot 不再轮询全量列表，列表 60 秒缓存 + 单飞，题目地址 stopped 即清空，且 start 无 `container_addr` 时不再复用旧地址；新增模型请求预算、同类题 Planner 缓存与 HTTP 读缓存。见 `docs/AGENT-V3.3.md`、`docs/COMPETITION-INTEGRATION.md`、`docs/AUTOPILOT.md`、`docs/COMPETITION-TEMPLATES.md` 与 `docs/COMPLIANCE.md`。
+- **赛事模式与自主运行（3.4.0）**：在 AI 助手里上传准考证、参赛指南和 VPN 配置，平台自动解析 `BENCHMARK_TOKEN`/API 基址/start-submit-close 契约、建立赛事项目、按「只路由赛事网段」重写并连接 OpenVPN/WireGuard、同步题目、单题或按分值批量 AI 解题，并按指南里的判题接口提交 flag。3.3 修复赛事 API 请求过量，3.4 在此基础上把单题 token 花在漏洞类而不是全量扫描与重复请求上：内置 autopilot 不再轮询全量列表，列表 60 秒缓存 + 单飞，题目地址 stopped 即清空，且 start 无 `container_addr` 时不再复用旧地址；新增模型请求预算、同类题 Planner 缓存与 HTTP 读缓存。见 `docs/AGENT-V3.3.md`、`docs/AGENT-V3.4.md`、`docs/COMPETITION-INTEGRATION.md`、`docs/AUTOPILOT.md`、`docs/COMPETITION-TEMPLATES.md` 与 `docs/COMPLIANCE.md`。
 - **研究状态**：事实（observed/verified/refuted/stale）、能力（身份/会话/访问/凭据）与 Planner 意图（planned/running/done/blocked）分层记录；能力到期自动失效，依赖失效能力的假设被标记 `blocked`；AI 不能自证 `verified`。
 - **实时作战视图**：SSE 推送阶段进度、扫描日志、漏洞与报告事件；任务详情可边跑边看。
 - **双图视角**：资产图谱（项目 → 主机 → 端口 → Web → 路径 → 漏洞）与实时攻击链研判。
@@ -45,7 +45,7 @@
 | 漏洞复核 | 独立复核状态（未复核 / 已独立验证 / 本轮未复现 / 待补证）、复核说明与复核人/时间留痕；高危确认闸门、复核请求/响应/负对照副本、待复核队列；报告输出复核计数与逐条结论 |
 | 外部模板 | Nuclei JSONL 适配器（安装后可选启用） |
 | AI 智能体 | OpenAI 兼容接口；Planner / Executor / Summarizer 角色路由；多模型顺序失败切换；Planner 只读前置规划并落库 `intents` + Worker 工具执行；动作工具 `http_request/port_scan/path_scan/run_checks/record_finding` 带 `intent_id`，工具级能力闸门强制启动意图；3.1 增加 `exec_command`、文件读写、`scope_check`、HTTP 全方法/原始重放/multipart/cookie jar；持久 `task_attempts` 防止重启后重复失败路径 |
-| 赛事域（3.3.0） | 外部赛事接入：AI 对话读取准考证/参赛指南/VPN 配置，自动建赛事项目、适配 OpenVPN/WireGuard（只路由赛事网段）、按通用 REST/CTFd/TSecBench 适配器同步题目/启动容器/关闭容器、单题或最多 3 路并发 AI 解题、提交 flag；3.3 增加指南确定性解析、API 用量/缓存、模型请求预算、Planner 缓存与 HTTP 读缓存；见 `docs/AGENT-V3.3.md`、`docs/COMPETITION-INTEGRATION.md`、`docs/AUTOPILOT.md`、`docs/COMPETITION-TEMPLATES.md`、`docs/COMPLIANCE.md` |
+| 赛事域（3.4.0） | 外部赛事接入：AI 对话读取准考证/参赛指南/VPN 配置，自动建赛事项目、适配 OpenVPN/WireGuard（只路由赛事网段）、按通用 REST/CTFd/TSecBench 适配器同步题目/启动容器/关闭容器、单题或最多 3 路并发 AI 解题、提交 flag；3.3 增加指南确定性解析、API 用量/缓存、模型请求预算、Planner 缓存与 HTTP 读缓存；见 `docs/AGENT-V3.3.md`、`docs/AGENT-V3.4.md`、`docs/COMPETITION-INTEGRATION.md`、`docs/AUTOPILOT.md`、`docs/COMPETITION-TEMPLATES.md`、`docs/COMPLIANCE.md` |
 | 研究状态 | `facts` 事实版本（observed/verified/refuted/stale）、`capabilities` 能力（active/blocked/expired）与 `intents` 意图（planned/blocked/running/done/failed/abandoned）；失效能力自动阻断 Planner 假设，动作工具拒绝未启动意图；项目「研究状态」页展示事实/能力/意图；见 `docs/USER-GUIDE.md` |
 | 实时协同 | SSE 日志、进度、漏洞、报告事件；任务停止 / 复测 / 重新研判 |
 | 利用链闭环 | 中高危确认自动开链，0→6 深度记录 payload/证据/结论；blocked 需 ≥3 变体，open 链阻断交付，连续无打穿提示止损；见 `docs/CHAIN.md` |
@@ -317,3 +317,4 @@ node scripts/test-password.mjs       # 密码修改与会话失效回归
 ## 免责声明
 
 本平台仅用于**已获得书面授权的安全测试**、自有靶场与教学研究。禁止用于任何未经授权的扫描、入侵、数据窃取或破坏行为。使用者应遵守所在国家/地区法律法规及目标平台的测试规则，全部后果由使用者自行承担。
+
