@@ -923,6 +923,7 @@ function renderCompetitionShell(current, challenges, vpn) {
           '<div class="flex" style="gap:4px;margin-top:6px">' +
           (ch.target ? '' : '<button class="btn btn-xs" data-comp-action="start" data-cid="' + esc(ch.id) + '">启动</button>') +
           (ch.task_id ? '<button class="btn btn-xs" data-comp-action="task" data-tid="' + esc(ch.task_id) + '">任务</button>' : '') +
+          (ch.target ? '<button class="btn btn-xs" data-comp-action="close" data-cid="' + esc(ch.id) + '">关闭</button>' : '') +
           (solved ? '' : '<button class="btn btn-xs btn-primary" data-comp-action="solve" data-cid="' + esc(ch.id) + '">AI 解题</button><button class="btn btn-xs" data-comp-action="submit" data-cid="' + esc(ch.id) + '">提交</button>') +
           '</div></td></tr>';
     }).join('') + '</tbody></table></div>' : emptyBlock('还没有题目', '在「AI 助手」上传准考证/指南与 .ovpn，或点击右上角同步题目接口。', 'flask')) : '';
@@ -1003,10 +1004,10 @@ function bindCompetitionPage(comp) {
   if (addCh) addCh.addEventListener('click', function () { openChallengeModal(comp); });
   const auto = document.getElementById('comp-auto');
   if (auto) auto.addEventListener('click', async function () {
-    if (!confirm('将按分值顺序逐题启动容器并调用 AI 解题，耗时可能很长，确认开始？')) return;
+    if (!confirm('将按分值顺序并发启动容器并调用 AI 解题（默认 3 路），耗时可能很长，确认开始？')) return;
     auto.disabled = true;
     try {
-      const s = await api('/competitions/' + comp.id + '/autopilot', { method: 'POST', body: {} });
+      const s = await api('/competitions/' + comp.id + '/autopilot', { method: 'POST', body: { max_concurrent: 3 } });
       toast('自动解题已启动：共 ' + (s.total || 0) + ' 题，已完成 ' + (s.done || 0) + ' 题', 'ok');
       refreshAutopilotStatus(comp.id);
     } catch (e) { toast(e.message, 'err'); auto.disabled = false; }
@@ -1033,6 +1034,10 @@ function bindCompetitionPage(comp) {
           const task = await api('/challenges/' + cid + '/solve', { method: 'POST', body: {} });
           toast('已创建赛事解题任务', 'ok');
           go('#/task/' + task.id);
+        } else if (action === 'close') {
+          await api('/challenges/' + cid + '/close', { method: 'POST', body: {} });
+          toast('已关闭题目容器', 'ok');
+          route();
         }
       } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
     });
@@ -1049,7 +1054,7 @@ async function refreshAutopilotStatus(competitionID) {
   try {
     const s = await api('/competitions/' + competitionID + '/autopilot');
     if (s.running) {
-      box.textContent = '自动解题 ' + s.done + '/' + s.total + (s.current_title ? ' · ' + s.current_title : '');
+      box.textContent = '自动解题 ' + s.done + '/' + s.total + (s.active ? ' · 并发 ' + s.active + '/' + (s.max_concurrent || 3) : '') + (s.current_title ? ' · ' + s.current_title : '');
       startBtn.disabled = true;
       if (stopBtn) stopBtn.style.display = '';
     } else {

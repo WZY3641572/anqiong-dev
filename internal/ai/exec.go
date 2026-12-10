@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -33,6 +35,35 @@ func execEnabled() bool {
 	default:
 		return false
 	}
+}
+
+var (
+	commandURLPattern  = regexp.MustCompile(`https?://[^\s'"<>]+`)
+	commandIPv4Pattern = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+)
+
+// validateCommandScope 在 shell 执行前拦截明显的越界 URL / IP。
+// 它不是完整沙箱，但能把最常见的 "curl http://other-team" 挡在工具层。
+func validateCommandScope(command string, scope *scan.Scope) error {
+	if scope == nil {
+		return nil
+	}
+	for _, raw := range commandURLPattern.FindAllString(command, -1) {
+		raw = strings.TrimRight(raw, ".,;)]}")
+		if err := scope.CheckURL(raw); err != nil {
+			return fmt.Errorf("命令包含越界 URL %s: %w", raw, err)
+		}
+	}
+	for _, raw := range commandIPv4Pattern.FindAllString(command, -1) {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			continue
+		}
+		if err := scope.CheckHost(ip.String()); err != nil {
+			return fmt.Errorf("命令包含越界地址 %s: %w", raw, err)
+		}
+	}
+	return nil
 }
 
 func execAllowList() []string {
@@ -163,6 +194,9 @@ func (r *Runner) registerExecTools(reg *Registry, scope *scan.Scope, task *model
 		if err := intentGate(in.IntentID); err != nil {
 			return "ERROR: 能力闸门: " + err.Error(), false, ""
 		}
+		if err := validateCommandScope(in.Command, scope); err != nil {
+			return "ERROR: 网络范围拒绝: " + err.Error(), false, ""
+		}
 		if !execEnabled() {
 			return "ERROR: exec 未启用。请由服务端设置 ANQIONG_EXEC_ENABLED=true，并在隔离容器中运行赛事任务。", false, ""
 		}
@@ -224,6 +258,13 @@ func (r *Runner) registerExecTools(reg *Registry, scope *scan.Scope, task *model
 			return fmt.Sprintf("EXIT ERROR: %v（%s）\n%s", runErr, elapsed.Round(time.Millisecond), text), false, ""
 		}
 		return fmt.Sprintf("OK（%s）\n%s", elapsed.Round(time.Millisecond), text), false, ""
+	}
+
+	reg.defs = append(reg.defs, toolDef("jsfuck_payload",
+		"返回一个可执行的 JSFuck 代码，效果是 alert('XSS')，只含 []()!+（10681 字节）。若它被插入到 JS 字符串（例如 var name = \"...\"），需要在前面拼 \";、后面拼 ;// 先闭合字符串；若直接作为脚本执行则不需要。提交后检查 HTTP 响应里的 FLAG{...}。",
+		map[string]any{}, nil))
+	reg.handlers["jsfuck_payload"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		return jsfuckAlertXSS, false, ""
 	}
 
 	reg.defs = append(reg.defs, toolDef("read_file",

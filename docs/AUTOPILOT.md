@@ -1,6 +1,6 @@
 # 无头自主运行（autopilot）
 
-`autopilot` 是 3.1.0 新增的赛事运行入口：不启动 Web 服务、不需要登录，直接读任务文件，建赛事/项目、导入目标、连接 VPN、同步题目、创建 AI 任务并等到终态。它与 UI 入口共用同一个数据目录和同一套引擎，不是第二个平台。
+`autopilot` 是 3.2.0 的赛事运行入口：不启动 Web 服务、不需要登录，直接读任务文件，建赛事/项目、导入目标、连接 VPN、同步题目、创建 AI 任务并等到终态。它与 UI 入口共用同一个数据目录和同一套引擎，不是第二个平台。
 
 ## 1. 最小命令
 
@@ -91,7 +91,15 @@ export ANQIONG_EXEC_ALLOW=sh,bash,curl,wget,python3,nmap,nc,cat,ls,find,grep,sed
 - 当前是**任务级**续跑：重启后会重新进入扫描阶段，再进入 AI；不会跳过已完成的扫描。真正的阶段级跳过需要后续把 cursor 与阶段输入一起持久化。
 - `task_attempts` 保存工具名/参数/结果，重启后的 Planner/Worker 会看到历史尝试；相同动作连续 3 次会止损。
 
-## 6. 已验证的本地 E2E
+## 6. 并发与关闭容器（3.2.0）
+
+- `POST /api/competitions/{id}/autopilot` 接受 `max_concurrent`，默认 1，赛事建议 3；平台不会超过 TSecBench 的 active 上限。
+- 每个任务到终态后调用 `POST /api/challenges/{id}/close`，真正释放赛事容器；这一步防止旧 `IP:port` 被下一题复用。
+- 任务超时（默认 20 分钟）、失败或停止都会先 close，再补下一题；不会让失败任务无限占用一个 active 槽。
+- `GET /api/competitions/{id}/autopilot` 返回 `active`、`done`、`total`、`max_concurrent`；`POST /api/competitions/{id}/autopilot/stop` 停止当前并发队列。
+- 同一赛事只应保留一个编排器（UI autopilot 或外部 orchestrator），不要双开；双开会重复启动同一题并互相抢 active 槽。
+
+## 7. 已验证的本地 E2E
 
 仓库内 `scripts/mock-headless-e2e.py` 和 `scripts/headless-e2e.json` 提供一个无外部依赖的 mock：
 

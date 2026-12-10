@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,8 @@ type VPNManager struct {
 	profile *model.VPNProfile
 	logPath string
 	lastErr string
+	wgUp    bool
+	wgName  string
 }
 
 func NewVPNManager(dataDir string) *VPNManager {
@@ -34,12 +37,16 @@ func NewVPNManager(dataDir string) *VPNManager {
 
 // ParseVPN 提取 remote、proto 和赛事网段，并生成不会改写默认出口的配置草案。
 // route 行只保留用户显式给出的网段；否则使用 fallbackCIDR（默认 10.0.0.0/8）。
+// 同时识别 WireGuard 的 [Interface]/[Peer] 配置，便于同一赛事入口快速切换隧道协议。
 func ParseVPN(raw, fallbackCIDR string) (*model.VPNProfile, string, error) {
 	raw = strings.TrimPrefix(strings.TrimSpace(raw), "\ufeff")
 	if raw == "" {
 		return nil, "", fmt.Errorf("VPN 配置为空")
 	}
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	if isWireGuardConfig(raw) {
+		return parseWireGuard(raw, fallbackCIDR)
+	}
 	lines := strings.Split(raw, "\n")
 	profile := &model.VPNProfile{Name: "赛事 VPN", Protocol: "udp", RemotePort: 1194}
 	cidrs := []string{}
@@ -130,6 +137,89 @@ func ParseVPN(raw, fallbackCIDR string) (*model.VPNProfile, string, error) {
 	return profile, b.String(), nil
 }
 
+func isWireGuardConfig(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.Contains(lower, "[interface]") && strings.Contains(lower, "[peer]")
+}
+
+// parseWireGuard 把标准 wg-quick 配置转换为平台可直接拉起的配置。
+// 为避免改写默认出口，运行配置里的 AllowedIPs 会被收敛到赛事网段。
+func parseWireGuard(raw, fallbackCIDR string) (*model.VPNProfile, string, error) {
+	profile := &model.VPNProfile{Name: "赛事 WireGuard", Protocol: "wireguard", RemotePort: 51820}
+	allowed := []string{}
+	inPeer := false
+	for _, line := range strings.Split(raw, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") {
+			inPeer = strings.EqualFold(trim, "[Peer]")
+			continue
+		}
+		key, value, ok := strings.Cut(trim, "=")
+		if !ok {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(key))
+		v := strings.TrimSpace(value)
+		switch k {
+		case "endpoint":
+			host := v
+			if i := strings.LastIndex(v, ":"); i > 0 {
+				host = v[:i]
+				if n, err := strconv.Atoi(v[i+1:]); err == nil && n > 0 && n < 65536 {
+					profile.RemotePort = n
+				}
+			}
+			profile.RemoteHost = strings.TrimSpace(host)
+		case "allowedips":
+			if inPeer {
+				for _, item := range strings.Split(v, ",") {
+					item = strings.TrimSpace(item)
+					if isCIDR(item) {
+						allowed = append(allowed, item)
+					}
+				}
+			}
+		}
+	}
+	if profile.RemoteHost == "" {
+		return nil, "", fmt.Errorf("WireGuard 配置缺少 Endpoint")
+	}
+	cidr := strings.TrimSpace(fallbackCIDR)
+	if cidr == "" {
+		for _, item := range allowed {
+			if item != "0.0.0.0/0" && item != "::/0" {
+				cidr = item
+				break
+			}
+		}
+	}
+	if cidr == "" {
+		return nil, "", fmt.Errorf("WireGuard 配置需要赛事网段：请填写 fallback CIDR，或把 AllowedIPs 改为具体网段")
+	}
+	if !isCIDR(cidr) {
+		return nil, "", fmt.Errorf("赛事网段格式错误: %s（示例 10.0.0.0/8）", cidr)
+	}
+	profile.CIDR = cidr
+	profile.HasConfig = true
+
+	var b strings.Builder
+	for _, line := range strings.Split(raw, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") {
+			inPeer = strings.EqualFold(trim, "[Peer]")
+			b.WriteString(line + "\n")
+			continue
+		}
+		key, _, ok := strings.Cut(trim, "=")
+		if ok && inPeer && strings.EqualFold(strings.TrimSpace(key), "allowedips") {
+			b.WriteString("AllowedIPs = " + cidr + "\n")
+			continue
+		}
+		b.WriteString(line + "\n")
+	}
+	return profile, b.String(), nil
+}
+
 func isCIDR(s string) bool {
 	_, _, err := net.ParseCIDR(s)
 	return err == nil
@@ -168,6 +258,106 @@ func routeToCIDR(host, mask string) string {
 	return ""
 }
 
+func firstExisting(candidates ...string) string {
+	for _, candidate := range candidates {
+		if p, err := exec.LookPath(candidate); err == nil {
+			return p
+		}
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func (v *VPNManager) wireGuardBin() string {
+	if custom := strings.TrimSpace(os.Getenv("ANQIONG_WIREGUARD_BIN")); custom != "" {
+		return custom
+	}
+	if runtime.GOOS == "windows" {
+		return firstExisting("wireguard.exe", `C:\Program Files\WireGuard\wireguard.exe`)
+	}
+	return firstExisting("wg-quick")
+}
+
+// startWireGuardLocked 由 Start 在持锁状态下调用。
+// Windows 使用 WireGuard 官方安装包的服务模式；Linux 使用 wg-quick。
+func (v *VPNManager) startWireGuardLocked(profile *model.VPNProfile, config string) error {
+	if v.wgUp {
+		return fmt.Errorf("已有 VPN 连接正在运行")
+	}
+	bin := v.wireGuardBin()
+	if bin == "" {
+		if runtime.GOOS == "windows" {
+			return fmt.Errorf("未找到 wireguard.exe，请安装 WireGuard 或设置 ANQIONG_WIREGUARD_BIN")
+		}
+		return fmt.Errorf("未找到 wg-quick，请安装 wireguard-tools 或设置 ANQIONG_WIREGUARD_BIN")
+	}
+	dir := filepath.Join(v.dataDir, "vpn")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	name := profile.ID
+	if name == "" {
+		name = "anqiong-wg"
+	}
+	cfgPath := filepath.Join(dir, name+".conf")
+	logPath := filepath.Join(dir, name+".log")
+	if err := os.WriteFile(cfgPath, []byte(config), 0o600); err != nil {
+		return fmt.Errorf("写入 WireGuard 配置失败: %w", err)
+	}
+	_ = os.Remove(logPath)
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command(bin, "/installtunnelservice", cfgPath)
+	} else {
+		cmd = exec.Command(bin, "up", cfgPath)
+	}
+	out, err := cmd.CombinedOutput()
+	_ = os.WriteFile(logPath, out, 0o600)
+	if err != nil {
+		return fmt.Errorf("启动 WireGuard 失败: %v: %s", err, truncateForVPN(string(out)))
+	}
+	v.wgUp = true
+	v.wgName = name
+	v.profile = profile
+	v.logPath = logPath
+	return nil
+}
+
+func truncateForVPN(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\r", " "))
+	if len(s) > 800 {
+		return s[:800]
+	}
+	return s
+}
+
+func (v *VPNManager) stopWireGuardLocked() error {
+	if !v.wgUp {
+		return nil
+	}
+	bin := v.wireGuardBin()
+	if bin == "" {
+		v.wgUp = false
+		return nil
+	}
+	cfgPath := filepath.Join(v.dataDir, "vpn", v.wgName+".conf")
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command(bin, "/uninstalltunnelservice", v.wgName)
+	} else {
+		cmd = exec.Command(bin, "down", cfgPath)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		v.lastErr = truncateForVPN(string(out))
+	}
+	v.wgUp = false
+	v.wgName = ""
+	return nil
+}
+
 func (v *VPNManager) openVPNBin() string {
 	if custom := strings.TrimSpace(os.Getenv("ANQIONG_OPENVPN_BIN")); custom != "" {
 		return custom
@@ -193,6 +383,12 @@ func (v *VPNManager) Start(profile *model.VPNProfile, config, username, password
 		default:
 			return fmt.Errorf("已有 VPN 连接正在运行")
 		}
+	}
+	if v.wgUp {
+		return fmt.Errorf("已有 WireGuard 连接正在运行")
+	}
+	if profile.Protocol == "wireguard" || isWireGuardConfig(config) {
+		return v.startWireGuardLocked(profile, config)
 	}
 	bin := v.openVPNBin()
 	if bin == "" {
@@ -267,6 +463,12 @@ func (v *VPNManager) Start(profile *model.VPNProfile, config, username, password
 
 func (v *VPNManager) Stop() error {
 	v.mu.Lock()
+	if v.wgUp {
+		err := v.stopWireGuardLocked()
+		v.profile = nil
+		v.mu.Unlock()
+		return err
+	}
 	cmd := v.cmd
 	done := v.done
 	v.cmd, v.done, v.profile = nil, nil, nil
@@ -287,7 +489,7 @@ func (v *VPNManager) Stop() error {
 func (v *VPNManager) Running() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.cmd != nil
+	return v.cmd != nil || v.wgUp
 }
 
 func (v *VPNManager) Current() string {

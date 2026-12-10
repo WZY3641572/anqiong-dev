@@ -369,6 +369,7 @@ func (s *Store) UpsertChallenge(c *model.CompetitionChallenge) error {
 			title=excluded.title,category=excluded.category,difficulty=excluded.difficulty,points=excluded.points,
 			description=CASE WHEN excluded.description<>'' THEN excluded.description ELSE competition_challenges.description END,
 			target=CASE WHEN excluded.target<>'' THEN excluded.target ELSE competition_challenges.target END,
+			status=CASE WHEN excluded.status='solved' THEN 'solved' ELSE competition_challenges.status END,
 			flag_format=CASE WHEN excluded.flag_format<>'' THEN excluded.flag_format ELSE competition_challenges.flag_format END,
 			container_id=CASE WHEN excluded.container_id<>'' THEN excluded.container_id ELSE competition_challenges.container_id END,
 			last_error=excluded.last_error,updated_at=excluded.updated_at`,

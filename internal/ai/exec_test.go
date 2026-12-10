@@ -8,8 +8,24 @@ import (
 	"anqiong/internal/config"
 	"anqiong/internal/events"
 	"anqiong/internal/model"
+	"anqiong/internal/scan"
 	"anqiong/internal/store"
 )
+
+func TestValidateCommandScopeRejectsPublicIP(t *testing.T) {
+	scope, err := scan.NewScope(&model.Project{
+		Authorized: true, MandateStrength: "active", Targets: []string{"10.0.189.0/24"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCommandScope("curl -s http://10.0.189.9:5000/page", scope); err != nil {
+		t.Fatalf("in-scope URL rejected: %v", err)
+	}
+	if err := validateCommandScope("curl -s http://8.8.8.8/steal", scope); err == nil {
+		t.Fatal("out-of-scope URL should be rejected")
+	}
+}
 
 func TestExecToolRunsInWorkspace(t *testing.T) {
 	dir := t.TempDir()

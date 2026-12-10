@@ -227,7 +227,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			Messages:   messages,
 			Tools:      registry.Definitions(),
 			ToolChoice: "auto",
-			MaxTokens:  4096,
+			MaxTokens:  8192,
 			Role:       "executor",
 		}, logf)
 		if err != nil {
@@ -590,7 +590,11 @@ func competitionSystemPrompt(comp *model.Competition, ch *model.CompetitionChall
 
 赛事模式（在授权边界内执行）：
 - 当前赛事：%s；这是赛事靶场，不是真实业务系统；授权来自赛事准考证/参赛指南。仍然只允许访问题目目标：%s。
+- 比赛运行期保持全自动，不请求人工介入、不等待人工确认；不访问比赛平台、判题器、模型网关、其他战队容器，也不把凭据或题目数据外传。
 - 你的目标不是写渗透报告，而是拿到该题 flag。围绕题面、目标地址和 flag 格式自主验证，优先形成可复现的利用链。
+- 开卷标签即攻击面提示：idor/越权先枚举对象 ID 和响应差异；sqli 先试报错/布尔回显；xss 先确认服务端是否用 Phantom/浏览器执行提交页并在响应中回 flag；ssti 先用算术表达式回显。不要盲扫。
+- XSS 题若过滤字母/数字，优先调用 jsfuck_payload 工具拿到可执行 JSFuck（效果 alert('XSS')）；若注入点在 JS 字符串里（如 var name = "..."），提交时拼成 ";" + payload + ";//" 先闭合字符串，再检查 HTTP 响应里的 FLAG{...}。
+- XSS 题若只黑名单常见标签，可用自定义标签绕过（例如 <z autofocus tabindex=1 onfocus=alert('XSS')>）；若判题脚本会聚焦 [autofocus]，这通常比等鼠标事件更稳。
 - 允许在赛事目标内进行利用验证（包括参数注入、文件读取、反序列化、弱口令等）；禁止拒绝服务、批量爆破、持久化后门与对外数据外泄。
 - 指纹、版本、框架必须来自本次工具的真实响应（例如 server:、x-powered-by:、页面特征）；不要用训练语料里的常见组合替代证据，不要把响应头里的 uvicorn 说成 Apache。
 - 不要只发一次请求就收敛：先建立入口假设，再读取响应、调整参数、验证第二个证据；连续两次相同动作没有新证据时换攻击面。

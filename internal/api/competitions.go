@@ -83,10 +83,15 @@ func (s *Server) handleCreateCompetition(w http.ResponseWriter, r *http.Request)
 			fail(w, http.StatusNotFound, "项目不存在")
 			return
 		}
+		header := fallbackText(in.TokenHeader, "Authorization")
+		prefix := strings.TrimSpace(in.TokenPrefix)
+		if prefix == "" && strings.EqualFold(header, "Authorization") {
+			prefix = "Bearer"
+		}
 		comp := &model.Competition{
 			Name: fallbackText(in.Name, "赛事 "+time.Now().Format("01-02 15:04")), Platform: fallbackText(in.Platform, "TSecBench"),
-			ProjectID: project.ID, APIBase: in.APIBase, TokenHeader: fallbackText(in.TokenHeader, "Authorization"),
-			TokenPrefix: fallbackText(in.TokenPrefix, "Bearer"), ListPath: in.ListPath, StartPath: in.StartPath,
+			ProjectID: project.ID, APIBase: in.APIBase, TokenHeader: header,
+			TokenPrefix: prefix, ListPath: in.ListPath, StartPath: in.StartPath,
 			SubmitPath: in.SubmitPath, SubmitMethod: fallbackText(in.SubmitMethod, "POST"),
 			SubmitContentType: fallbackText(in.SubmitContentType, "application/json"), SubmitBody: in.SubmitBody,
 			SubmitSuccessField: in.SubmitSuccessField, SubmitSuccessValue: in.SubmitSuccessValue,
@@ -446,6 +451,16 @@ func (s *Server) handleStartChallenge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, ch)
+}
+
+func (s *Server) handleCloseChallenge(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.comp.CloseChallenge(r.Context(), id); err != nil {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.audit(r, "challenge.close", id, "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleSolveChallenge(w http.ResponseWriter, r *http.Request) {

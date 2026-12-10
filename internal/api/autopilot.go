@@ -12,17 +12,19 @@ import (
 // autopilotState 是赛事自动批量解题的进程内状态。任务本身仍由 engine 持久化，
 // 因此服务重启后可以从任务表恢复；这里只保存当前队列的进度。
 type autopilotState struct {
-	Running      bool      `json:"running"`
-	Stopping     bool      `json:"stopping"`
-	Competition  string    `json:"competition_id"`
-	Current      string    `json:"current_challenge_id,omitempty"`
-	CurrentTitle string    `json:"current_title,omitempty"`
-	CurrentTask  string    `json:"current_task_id,omitempty"`
-	Total        int       `json:"total"`
-	Done         int       `json:"done"`
-	StartedAt    time.Time `json:"started_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
-	LastError    string    `json:"last_error,omitempty"`
+	Running       bool      `json:"running"`
+	Stopping      bool      `json:"stopping"`
+	Competition   string    `json:"competition_id"`
+	Current       string    `json:"current_challenge_id,omitempty"`
+	CurrentTitle  string    `json:"current_title,omitempty"`
+	CurrentTask   string    `json:"current_task_id,omitempty"`
+	Total         int       `json:"total"`
+	Done          int       `json:"done"`
+	Active        int       `json:"active"`
+	MaxConcurrent int       `json:"max_concurrent"`
+	StartedAt     time.Time `json:"started_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	LastError     string    `json:"last_error,omitempty"`
 }
 
 func (s *Server) handleAutopilotStatus(w http.ResponseWriter, r *http.Request) {
@@ -44,12 +46,19 @@ func (s *Server) handleAutopilotStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		MaxChallenges int  `json:"max_challenges"`
+		MaxConcurrent int  `json:"max_concurrent"`
 		StopOnFail    bool `json:"stop_on_fail"`
 	}
 	_ = decode(r, &in)
 	if in.MaxChallenges < 0 {
 		fail(w, http.StatusBadRequest, "max_challenges 不能为负数")
 		return
+	}
+	if in.MaxConcurrent <= 0 {
+		in.MaxConcurrent = 3
+	}
+	if in.MaxConcurrent > 8 {
+		in.MaxConcurrent = 8
 	}
 	competitionID := r.PathValue("id")
 	comp, err := s.st.GetCompetition(competitionID)
@@ -89,7 +98,7 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	state := &autopilotState{
 		Running: true, Competition: competitionID, Total: len(challenges), Done: 0,
-		StartedAt: now, UpdatedAt: now,
+		MaxConcurrent: in.MaxConcurrent, StartedAt: now, UpdatedAt: now,
 	}
 	for _, ch := range challenges {
 		if ch.Status == model.ChallengeSolved {
@@ -103,7 +112,7 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	s.autosStop[competitionID] = cancel
 	s.autoMu.Unlock()
 
-	go s.runAutopilot(ctx, comp, state, in.MaxChallenges, in.StopOnFail)
+	go s.runAutopilot(ctx, comp, state, in.MaxChallenges, in.MaxConcurrent, in.StopOnFail)
 	writeJSON(w, http.StatusAccepted, state)
 }
 
@@ -136,7 +145,7 @@ func (s *Server) handleStopAutopilot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "running": running, "stopping": stopping})
 }
 
-func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, state *autopilotState, maxChallenges int, stopOnFail bool) {
+func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, state *autopilotState, maxChallenges, maxConcurrent int, stopOnFail bool) {
 	defer func() {
 		s.autoMu.Lock()
 		state.Running = false
@@ -144,74 +153,138 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		state.Current = ""
 		state.CurrentTitle = ""
 		state.CurrentTask = ""
+		state.Active = 0
 		state.UpdatedAt = time.Now().UTC()
 		delete(s.autosStop, comp.ID)
 		s.autoMu.Unlock()
 	}()
-	attempted := 0
+	if maxConcurrent <= 0 {
+		maxConcurrent = 3
+	}
 	challenges, err := s.st.ListChallenges(comp.ID)
 	if err != nil {
 		s.setAutoError(state, "读取题目失败: "+err.Error())
 		return
 	}
+	queue := make([]*model.CompetitionChallenge, 0, len(challenges))
 	for _, ch := range challenges {
-		if err := ctx.Err(); err != nil {
-			s.setAutoError(state, "自动解题已停止")
-			return
+		if ch.Status != model.ChallengeSolved {
+			queue = append(queue, ch)
 		}
-		if ch.Status == model.ChallengeSolved {
-			continue
-		}
-		if maxChallenges > 0 && attempted >= maxChallenges {
-			break
-		}
-		attempted++
-		s.autoMu.Lock()
-		state.Current = ch.ID
-		state.CurrentTitle = ch.Title
-		state.CurrentTask = ch.TaskID
-		state.LastError = ""
-		state.UpdatedAt = time.Now().UTC()
-		s.autoMu.Unlock()
-
-		// 如果上一轮已经给这道题留下任务，先等它结束，避免并发重复打同一容器。
-		if ch.Status == model.ChallengeSolving && ch.TaskID != "" {
-			s.waitAutoTask(ctx, ch.TaskID)
-			if latest, err := s.st.GetChallenge(ch.ID); err == nil {
-				if latest.Status == model.ChallengeSolved {
-					s.incAutoDone(state)
+	}
+	type job struct {
+		ch   *model.CompetitionChallenge
+		task *model.Task
+	}
+	active := map[string]*job{}
+	attempted := 0
+	fill := func() {
+		for len(active) < maxConcurrent && len(queue) > 0 {
+			if maxChallenges > 0 && attempted >= maxChallenges {
+				return
+			}
+			ch := queue[0]
+			queue = queue[1:]
+			if ch.Status == model.ChallengeSolved {
+				continue
+			}
+			// 已有任务时先接管它，避免对同一容器重复发起 AI。
+			if ch.Status == model.ChallengeSolving && ch.TaskID != "" {
+				if t, err := s.st.GetTask(ch.TaskID); err == nil && t != nil && !isTerminalTask(t.Status) {
+					active[t.ID] = &job{ch: ch, task: t}
+					attempted++
 					continue
 				}
 			}
+			attempted++
+			task, err := s.createChallengeTask(ctx, comp, ch, comp.CreatedBy)
+			if err != nil {
+				s.setAutoError(state, "启动「"+ch.Title+"」失败: "+err.Error())
+				if stopOnFail {
+					queue = nil
+					return
+				}
+				continue
+			}
+			active[task.ID] = &job{ch: ch, task: task}
+			s.autoMu.Lock()
+			state.Current = ch.ID
+			state.CurrentTitle = ch.Title
+			state.CurrentTask = task.ID
+			state.Active = len(active)
+			state.LastError = ""
+			state.UpdatedAt = time.Now().UTC()
+			s.autoMu.Unlock()
 		}
-		task, err := s.createChallengeTask(ctx, comp, ch, comp.CreatedBy)
-		if err != nil {
-			s.setAutoError(state, "启动「"+ch.Title+"」失败: "+err.Error())
-			if stopOnFail {
+	}
+	for {
+		if ctx.Err() != nil {
+			s.setAutoError(state, "自动解题已停止")
+			return
+		}
+		fill()
+		if len(active) == 0 {
+			break
+		}
+		finished := make([]string, 0, len(active))
+		for id := range active {
+			if t, err := s.st.GetTask(id); err == nil && t != nil && isTerminalTask(t.Status) {
+				finished = append(finished, id)
+			}
+		}
+		if len(finished) == 0 {
+			select {
+			case <-ctx.Done():
+				for id := range active {
+					s.engine.Stop(id)
+				}
 				return
+			case <-time.After(5 * time.Second):
 			}
 			continue
 		}
-		s.autoMu.Lock()
-		state.CurrentTask = task.ID
-		state.UpdatedAt = time.Now().UTC()
-		s.autoMu.Unlock()
-		s.waitAutoTask(ctx, task.ID)
-		latest, err := s.st.GetChallenge(ch.ID)
-		if err == nil && latest.Status == model.ChallengeSolved {
-			s.incAutoDone(state)
-			s.setAutoError(state, "")
-			continue
-		}
-		msg := "未拿到 flag 或未提交成功"
-		if err != nil {
-			msg = err.Error()
-		}
-		s.setAutoError(state, "「"+ch.Title+"」"+msg)
-		if stopOnFail {
-			return
+		for _, id := range finished {
+			j := active[id]
+			latest, _ := s.st.GetChallenge(j.ch.ID)
+			if latest != nil && latest.Status == model.ChallengeSolved {
+				s.incAutoDone(state)
+				s.setAutoError(state, "")
+			} else {
+				msg := "未拿到 flag 或未提交成功"
+				if latest != nil && latest.LastError != "" {
+					msg = latest.LastError
+				}
+				s.setAutoError(state, "「"+j.ch.Title+"」"+msg)
+				if stopOnFail {
+					for aid := range active {
+						s.engine.Stop(aid)
+					}
+					return
+				}
+			}
+			closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if err := s.comp.CloseChallenge(closeCtx, j.ch.ID); err != nil {
+				s.setAutoError(state, "关闭「"+j.ch.Title+"」容器失败: "+err.Error())
+			}
+			cancel()
+			delete(active, id)
+			s.autoMu.Lock()
+			state.Active = len(active)
+			state.Current = ""
+			state.CurrentTitle = ""
+			state.CurrentTask = ""
+			state.UpdatedAt = time.Now().UTC()
+			s.autoMu.Unlock()
 		}
 	}
+}
+
+func isTerminalTask(status string) bool {
+	switch status {
+	case model.TaskDone, model.TaskFailed, model.TaskStopped, model.TaskCanceled:
+		return true
+	}
+	return false
 }
 
 func (s *Server) waitAutoTask(ctx context.Context, taskID string) {

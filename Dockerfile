@@ -1,7 +1,7 @@
 ARG GO_VERSION=1.27
 FROM golang:${GO_VERSION}-alpine AS build
 
-ARG VERSION=3.1.0
+ARG VERSION=3.2.0
 ARG BUILD_TIME=unknown
 
 WORKDIR /src

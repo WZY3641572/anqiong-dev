@@ -65,6 +65,18 @@ func TestCompetitionStoreLifecycle(t *testing.T) {
 	if c.ChallengeCount != 1 || c.SolvedCount != 1 || c.Score != 200 {
 		t.Fatalf("counts = %d/%d/%d", c.ChallengeCount, c.SolvedCount, c.Score)
 	}
+	syncBase := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "xben-sync", Title: "同步题", Points: 100}
+	if err := st.UpsertChallenge(syncBase); err != nil {
+		t.Fatal(err)
+	}
+	syncSolved := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "xben-sync", Title: "同步题", Points: 100, Status: model.ChallengeSolved}
+	if err := st.UpsertChallenge(syncSolved); err != nil {
+		t.Fatal(err)
+	}
+	gotSync, _ := st.GetChallenge(syncBase.ID)
+	if gotSync.Status != model.ChallengeSolved {
+		t.Fatalf("sync solved state not applied: %+v", gotSync)
+	}
 
 	vpn := &model.VPNProfile{CompetitionID: comp.ID, Name: "赛事 VPN", RemoteHost: "127.0.0.1", RemotePort: 1194, Protocol: "udp", CIDR: "10.0.0.0/8", Status: model.VPNRunning}
 	if err := st.CreateVPNProfile(vpn, "client\nremote 127.0.0.1 1194\n", "u", "p"); err != nil {

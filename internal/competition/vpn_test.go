@@ -49,6 +49,40 @@ func TestRewriteAuthUserPass(t *testing.T) {
 	}
 }
 
+func TestParseVPNWireGuardScopesAllowedIPs(t *testing.T) {
+	raw := `[Interface]
+PrivateKey = aaa
+Address = 10.8.0.2/32
+[Peer]
+PublicKey = bbb
+Endpoint = vpn.example.com:51820
+AllowedIPs = 0.0.0.0/0, ::/0
+`
+	profile, cfg, err := ParseVPN(raw, "10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.Protocol != "wireguard" || profile.RemoteHost != "vpn.example.com" || profile.RemotePort != 51820 {
+		t.Fatalf("profile = %+v", profile)
+	}
+	if strings.Contains(cfg, "AllowedIPs = 0.0.0.0/0") || !strings.Contains(cfg, "AllowedIPs = 10.0.0.0/8") {
+		t.Fatalf("wireguard default route was not scoped:\n%s", cfg)
+	}
+}
+
+func TestParseVPNWireGuardRejectsDefaultRouteWithoutFallback(t *testing.T) {
+	raw := `[Interface]
+PrivateKey = aaa
+[Peer]
+PublicKey = bbb
+Endpoint = vpn.example.com:51820
+AllowedIPs = 0.0.0.0/0
+`
+	if _, _, err := ParseVPN(raw, ""); err == nil {
+		t.Fatal("expected error for default-route-only wireguard config")
+	}
+}
+
 func TestVPNRuntimeProfileNotStarted(t *testing.T) {
 	v := NewVPNManager(t.TempDir())
 	if v.Running() {

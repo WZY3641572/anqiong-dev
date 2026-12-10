@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -253,11 +254,35 @@ func joinURL(base, path string) string {
 }
 
 func replacePath(path, externalID string) string {
+	path = strings.ReplaceAll(path, "{{unique_code}}", externalID)
+	path = strings.ReplaceAll(path, "{unique_code}", externalID)
 	path = strings.ReplaceAll(path, "{{challenge_id}}", externalID)
 	path = strings.ReplaceAll(path, "{challenge_id}", externalID)
 	path = strings.ReplaceAll(path, "{{id}}", externalID)
 	path = strings.ReplaceAll(path, "{id}", externalID)
 	return path
+}
+
+// firstAddress accepts both the scalar address returned by CTFd-style APIs
+// and the array returned by TSecBench's container API.
+func firstAddress(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []any:
+		for _, item := range x {
+			if s := firstAddress(item); s != "" {
+				return s
+			}
+		}
+	case []string:
+		for _, item := range x {
+			if s := strings.TrimSpace(item); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 func (m *Manager) SyncChallenges(ctx context.Context, competitionID string) ([]*model.CompetitionChallenge, error) {
@@ -285,23 +310,46 @@ func (m *Manager) SyncChallenges(ctx context.Context, competitionID string) ([]*
 	items := extractItems(body)
 	created := []*model.CompetitionChallenge{}
 	for _, item := range items {
-		ext := str(field(item, "external_id", "challenge_id", "id", "uuid", "slug"))
+		ext := str(field(item, "unique_code", "external_id", "challenge_id", "id", "uuid", "slug"))
 		title := str(field(item, "title", "name"))
-		if title == "" {
-			continue
-		}
 		if ext == "" {
 			ext = title
 		}
+		if title == "" {
+			title = ext
+		}
+		if title == "" {
+			continue
+		}
+		desc := str(field(item, "description", "desc", "content"))
+		category := str(field(item, "category", "type", "kind"))
+		if entry, ok := lookupOpenBook(ext); ok {
+			if desc == "" {
+				desc = entry.Description
+			}
+			if category == "" {
+				category = strings.Join(entry.Tags, ", ")
+			}
+		}
+		if desc == "" {
+			desc = "黑盒 Web 靶场 " + title + "。从目标地址自主侦察漏洞并取回 flag；不要猜测。"
+		}
+		target := firstAddress(field(item, "container_addr", "address", "target", "url", "host", "endpoint"))
+		status := model.ChallengeImported
+		if b, ok := field(item, "is_completed").(bool); ok && b {
+			status = model.ChallengeSolved
+		} else if target != "" {
+			status = model.ChallengeRunning
+		}
 		ch := &model.CompetitionChallenge{
 			CompetitionID: competitionID, ExternalID: ext, Title: title,
-			Category:    str(field(item, "category", "type", "kind")),
+			Category:    category,
 			Difficulty:  str(field(item, "difficulty", "level")),
-			Points:      intField(item, "points", "score", "value"),
-			Description: str(field(item, "description", "desc", "content")),
-			Target:      str(field(item, "container_addr", "address", "target", "url", "host", "endpoint")),
+			Points:      intField(item, "total_score", "points", "score", "value"),
+			Description: desc,
+			Target:      target,
 			FlagFormat:  fallback(str(field(item, "flag_format", "flag_type")), comp.FlagFormat),
-			Status:      model.ChallengeImported,
+			Status:      status,
 		}
 		if err := m.st.UpsertChallenge(ch); err != nil {
 			continue
@@ -435,12 +483,12 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 	}
 	var obj map[string]any
 	_ = json.Unmarshal(body, &obj)
-	target := str(field(obj, "container_addr", "address", "target", "url", "host", "endpoint"))
+	target := firstAddress(field(obj, "container_addr", "address", "target", "url", "host", "endpoint"))
 	containerID := str(field(obj, "container_id", "instance_id", "id"))
 	if target == "" {
 		// 兼容 {data:{...}} 包装。
 		if data, ok := obj["data"].(map[string]any); ok {
-			target = str(field(data, "container_addr", "address", "target", "url", "host", "endpoint"))
+			target = firstAddress(field(data, "container_addr", "address", "target", "url", "host", "endpoint"))
 			containerID = str(field(data, "container_id", "instance_id", "id"))
 		}
 	}
@@ -460,6 +508,51 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 		return nil, err
 	}
 	return ch, nil
+}
+
+func (m *Manager) CloseChallenge(ctx context.Context, challengeID string) error {
+	ch, err := m.st.GetChallenge(challengeID)
+	if err != nil {
+		return err
+	}
+	comp, err := m.st.GetCompetitionSecret(ch.CompetitionID)
+	if err != nil {
+		return err
+	}
+	closePath := ""
+	if strings.Contains(strings.ToLower(comp.Platform), "tsec") || strings.Contains(strings.ToLower(comp.APIBase), "tsecbench") {
+		closePath = "/openapi/v1/challenges/close?unique_code=" + url.QueryEscape(ch.ExternalID)
+	}
+	if closePath == "" {
+		// 没有 close 契约的赛事至少释放本地容器地址，避免旧地址被下次任务复用。
+		status := model.ChallengeImported
+		if ch.Status == model.ChallengeSolved {
+			status = model.ChallengeSolved
+		}
+		return m.st.SetChallengeTarget(ch.ID, "", "", status, "")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL(comp.APIBase, closePath), bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range m.authHeaders(comp) {
+		req.Header.Set(k, v)
+	}
+	resp, err := m.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("关闭题目容器失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("关闭题目容器返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
+	}
+	status := model.ChallengeImported
+	if ch.Status == model.ChallengeSolved {
+		status = model.ChallengeSolved
+	}
+	return m.st.SetChallengeTarget(ch.ID, "", "", status, "")
 }
 
 func (m *Manager) EnsureTarget(competitionID, target string) error {

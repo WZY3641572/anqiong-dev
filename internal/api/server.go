@@ -124,6 +124,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/competitions/{id}/vpn/disconnect", s.auth(s.handleDisconnectVPN))
 	m.HandleFunc("GET /api/competitions/{id}/vpn", s.auth(s.handleGetVPN))
 	m.HandleFunc("POST /api/challenges/{id}/start", s.auth(s.handleStartChallenge))
+	m.HandleFunc("POST /api/challenges/{id}/close", s.auth(s.handleCloseChallenge))
 	m.HandleFunc("POST /api/challenges/{id}/solve", s.auth(s.handleSolveChallenge))
 	m.HandleFunc("POST /api/challenges/{id}/submit", s.auth(s.handleSubmitFlag))
 	m.HandleFunc("GET /api/challenges/{id}/submissions", s.auth(s.handleChallengeSubmissions))
