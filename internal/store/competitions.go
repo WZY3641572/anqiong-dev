@@ -369,7 +369,11 @@ func (s *Store) UpsertChallenge(c *model.CompetitionChallenge) error {
 			title=excluded.title,category=excluded.category,difficulty=excluded.difficulty,points=excluded.points,
 			description=CASE WHEN excluded.description<>'' THEN excluded.description ELSE competition_challenges.description END,
 			target=CASE WHEN excluded.target<>'' THEN excluded.target ELSE competition_challenges.target END,
-			status=CASE WHEN excluded.status='solved' THEN 'solved' ELSE competition_challenges.status END,
+			status=CASE
+				WHEN competition_challenges.status='solved' THEN 'solved'
+				WHEN excluded.status='solved' THEN 'solved'
+				WHEN competition_challenges.status='solving' AND excluded.status <> 'imported' THEN 'solving'
+				ELSE excluded.status END,
 			flag_format=CASE WHEN excluded.flag_format<>'' THEN excluded.flag_format ELSE competition_challenges.flag_format END,
 			container_id=CASE WHEN excluded.container_id<>'' THEN excluded.container_id ELSE competition_challenges.container_id END,
 			last_error=excluded.last_error,updated_at=excluded.updated_at`,
@@ -393,6 +397,21 @@ func (s *Store) ListChallenges(competitionID string) ([]*model.CompetitionChalle
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) GetChallengeByExternal(competitionID, externalID string) (*model.CompetitionChallenge, error) {
+	rows, err := s.db.Query(challengeSelect+` WHERE competition_id=? AND external_id=?`, competitionID, externalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return scanChallenge(rows)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, ErrNotFound
 }
 
 func (s *Store) GetChallenge(challengeID string) (*model.CompetitionChallenge, error) {

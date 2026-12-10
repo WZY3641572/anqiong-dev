@@ -25,7 +25,7 @@
 - **授权边界是硬约束**：任务启动前校验目标必须落在项目授权范围内；重定向、DNS 解析、AI 工具调用同样受范围校验；云元数据地址永久封禁。
 - **真实可用的检测链**：TCP 端口扫描 / 服务指纹 / HTTP 指纹与 TLS / 敏感路径 / Web 爬虫与 JS 密钥提取 / 子域枚举 / 28 个内置检查 / 可选 Nuclei。
 - **AI 不是聊天框**：OpenAI 兼容的函数调用智能体，多端点顺序失败切换（429/5xx/网络错误自动换模型）；执行前先由 Planner 只读规划验证假设并落库为意图，再由 Worker 通过受控工具执行；动作工具必须带 `intent_id`，未启动或依赖失效会被工具级能力闸门拒绝。
-- **赛事模式与自主运行（3.2.0）**：在 AI 助手里上传准考证、参赛指南和 VPN 配置，平台自动建立赛事项目、按「只路由赛事网段」重写并连接 OpenVPN/WireGuard、同步题目、单题或按分值批量 AI 解题，并按指南里的判题接口提交 flag；无图形环境可用 `anqiong autopilot --task-file` 直接运行。3.2 增加 TSecBench 数组地址/关闭容器、最多 3 路并发 autopilot、开卷题面与 JSFuck/自定义标签提示、赛事网络范围预检，以及 WireGuard 适配。见 `docs/COMPETITION-INTEGRATION.md`、`docs/AUTOPILOT.md`、`docs/COMPETITION-TEMPLATES.md` 与 `docs/COMPLIANCE.md`。
+- **赛事模式与自主运行（3.3.0）**：在 AI 助手里上传准考证、参赛指南和 VPN 配置，平台自动解析 `BENCHMARK_TOKEN`/API 基址/start-submit-close 契约、建立赛事项目、按「只路由赛事网段」重写并连接 OpenVPN/WireGuard、同步题目、单题或按分值批量 AI 解题，并按指南里的判题接口提交 flag。3.3 重点修复赛事 API 请求过量：内置 autopilot 不再轮询全量列表，列表 60 秒缓存 + 单飞，题目地址 stopped 即清空，且 start 无 `container_addr` 时不再复用旧地址；新增模型请求预算、同类题 Planner 缓存与 HTTP 读缓存。见 `docs/AGENT-V3.3.md`、`docs/COMPETITION-INTEGRATION.md`、`docs/AUTOPILOT.md`、`docs/COMPETITION-TEMPLATES.md` 与 `docs/COMPLIANCE.md`。
 - **研究状态**：事实（observed/verified/refuted/stale）、能力（身份/会话/访问/凭据）与 Planner 意图（planned/running/done/blocked）分层记录；能力到期自动失效，依赖失效能力的假设被标记 `blocked`；AI 不能自证 `verified`。
 - **实时作战视图**：SSE 推送阶段进度、扫描日志、漏洞与报告事件；任务详情可边跑边看。
 - **双图视角**：资产图谱（项目 → 主机 → 端口 → Web → 路径 → 漏洞）与实时攻击链研判。

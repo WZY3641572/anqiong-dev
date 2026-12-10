@@ -1,6 +1,6 @@
 # 无头自主运行（autopilot）
 
-`autopilot` 是 3.2.0 的赛事运行入口：不启动 Web 服务、不需要登录，直接读任务文件，建赛事/项目、导入目标、连接 VPN、同步题目、创建 AI 任务并等到终态。它与 UI 入口共用同一个数据目录和同一套引擎，不是第二个平台。
+`autopilot` 是 3.3.0 的赛事运行入口：不启动 Web 服务、不需要登录，直接读任务文件，建赛事/项目、导入目标、连接 VPN、同步题目、创建 AI 任务并等到终态。它与 UI 入口共用同一个数据目录和同一套引擎，不是第二个平台。
 
 ## 1. 最小命令
 
@@ -91,13 +91,21 @@ export ANQIONG_EXEC_ALLOW=sh,bash,curl,wget,python3,nmap,nc,cat,ls,find,grep,sed
 - 当前是**任务级**续跑：重启后会重新进入扫描阶段，再进入 AI；不会跳过已完成的扫描。真正的阶段级跳过需要后续把 cursor 与阶段输入一起持久化。
 - `task_attempts` 保存工具名/参数/结果，重启后的 Planner/Worker 会看到历史尝试；相同动作连续 3 次会止损。
 
-## 6. 并发与关闭容器（3.2.0）
+## 6. 并发与关闭容器（3.3.0）
 
-- `POST /api/competitions/{id}/autopilot` 接受 `max_concurrent`，默认 1，赛事建议 3；平台不会超过 TSecBench 的 active 上限。
+- 不做远端全量列表轮询：启动时同步一次，之后只 start/close/submit；104 题赛事的远端调用上限约 314 次。
+- `SyncChallenges` 60 秒 TTL + 单飞；手动“同步题目”用 `?force=1`。
+- `container_status=stopped/pending` 时清空旧地址；start 没返回 `container_addr` 不再回退旧 target。
+- 单题按分值设置模型请求预算（200/300/500 分 = 22/30/45 次），到预算即停止并释放槽位。
+- 竞赛按分值从高到低排队；默认跳过 `failed` 题，只有显式 `retry_failed=true` 才重试。
+- 不要同时运行外置 v4 脚本与平台 autopilot：它们会争抢 3 个 active 容器槽。
+
+- `POST /api/competitions/{id}/autopilot` 接受 `max_concurrent`，默认 3；若指南写了更小上限，平台会自动收敛到指南值。
 - 每个任务到终态后调用 `POST /api/challenges/{id}/close`，真正释放赛事容器；这一步防止旧 `IP:port` 被下一题复用。
-- 任务超时（默认 20 分钟）、失败或停止都会先 close，再补下一题；不会让失败任务无限占用一个 active 槽。
-- `GET /api/competitions/{id}/autopilot` 返回 `active`、`done`、`total`、`max_concurrent`；`POST /api/competitions/{id}/autopilot/stop` 停止当前并发队列。
-- 同一赛事只应保留一个编排器（UI autopilot 或外部 orchestrator），不要双开；双开会重复启动同一题并互相抢 active 槽。
+- 任务超时、失败或停止都会先 close，再补下一题；不会让失败任务无限占用一个 active 槽。
+- `GET /api/competitions/{id}/autopilot` 返回 `active`、`done`、`total`、`max_concurrent`、`retry_failed`。
+- 同一赛事只应保留一个编排器（平台 autopilot 或外部脚本），不要双开；v3.3 默认只用平台 autopilot。
+
 
 ## 7. 已验证的本地 E2E
 

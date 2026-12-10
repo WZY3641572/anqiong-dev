@@ -1,5 +1,34 @@
 # 更新日志
 
+## 3.3.0（2026-12-10）
+
+这一版先修“参赛后 API 请求量异常”，再把赛事接入从“人工填参数”推进到“读指南、按契约自动运行”。核心变化是**把轮询改成事件驱动、把重复读取改成共享缓存、把阅卷/准入规则变成 Agent 可执行契约**，而不是继续增加模型轮次。
+
+### 请求量诊断与修复
+
+- **外置 v4 编排器是主要浪费源**：它每 5–10 秒拉一次 TSecBench 全量题目列表和平台题目列表。61861 的 4 小时 21 分运行中，仅远端列表就约 1,566 次，另有约 1,566 次本地列表；而真正需要的 start/close 只有 77/77 次。页面上的 217 条事件（77 start、77 close、60 success、2 fail）并不是请求总量。
+- **平台内置 autopilot 不再轮询远端列表**：启动时同步一次，之后只执行 start/close/submit；一个 104 题赛事的远端调用上限从约 1,800 次降到约 315 次，减少约 82%。外置 `anq-bench-orchestrator-v4.py` 不再作为产品入口，保留仅作排障参考。
+- **列表缓存 + 单飞**：`SyncChallenges` 默认 60 秒 TTL（`ANQIONG_COMPETITION_CACHE_SECONDS` 可调 5–600 秒），并合并并发刷新；`ForceSyncChallenges` 供“同步题目”按钮强制刷新。UI 增加 API 用量与缓存命中显示。
+- **停止地址复用**：`StartChallenge` 在赛事 start 响应没有 `container_addr` 时**不再回退旧 `Target`**，而是清空地址并标记失败；同步列表时按 `container_status` 把 stopped/pending 的题清空旧地址，避免把上一题容器当新题打。
+- **模型请求预算**：赛事任务新增 `max_model_requests`，按分值设置 200/300/500 分题的上限（22/30/45 次，含 Planner）。达到预算即停止并释放并发槽，不再让失败题无限消耗。
+- **同类题 Planner 缓存**：按“平台 + 分类 + 难度 + 分值档”缓存目标无关的策略骨架；同分类后续题跳过第一次 Planner 请求。缓存的计划会在当前任务重新登记意图，仍以实时证据为准。
+- **HTTP 读缓存**：`http_request` 对 GET/HEAD/OPTIONS 做 20 秒进程内缓存；POST/PUT/PATCH/DELETE 自动清空缓存，避免登录后拿到登录前页面。
+
+### 指南驱动
+
+- **确定性准考证解析器** `internal/competition/guide.go`：优先识别 `BENCHMARK_BASE_URL`（不会被 VPN 健康检查地址抢走）、`BENCHMARK_TOKEN`（不加 Bearer）、`container_addr`、`unique_code`、submit/close 路径、`correct` 成功字段、flag 格式、最多并发数、VPN 健康检查 URL 和规则摘录。
+- **每道题的 Prompt 都带执行契约**：不只贴一段指南原文，而是注入“最多几路、flag 格式、start/close 地址生命周期、健康检查、API 调用纪律、禁止事项”，Agent 先读规则再选题。
+- **导入即同步**：准考证导入创建赛事后自动拉一次题目；失败只给 warning，不阻断建赛事。
+- **指南热更新**：`POST /api/competitions/{id}/guide` 可仅解析预览或应用新凭证/路径；UI 增加“解析指南”。更换新一场比赛的 token 不需要重建赛事。
+- **任何赛事参数都不写死**：TSecBench、CTFd、通用 REST 的路径、请求头、请求体、成功字段都由指南/赛事配置决定；OpenVPN 与 WireGuard 继续沿用 3.2 的 CIDR 收敛。
+
+### 验证
+
+- 新增 `guide_test.go`（基准地址优先级、Token 头、路径、提交体、flag、并发数、健康检查、规则）、列表缓存/强制刷新测试、stale target 清空与“无地址不回退”测试。
+- `go test ./internal/competition ./internal/store ./internal/ai` 通过；`go test -c` 后显式运行 `internal/api` 测试通过（Windows 临时目录执行被安全软件拦截，非代码失败）。
+- 本版不主动启动任何新比赛任务；升级部署后由用户确认赛题和 VPN 后再开跑。
+
+
 ## 3.2.0（2026-12-10）
 
 这一版把赛事模式从「能跑单题」推进到「能连续跑榜、能收容器、能适配不同 VPN 与不同赛事参数」。核心不是再加一个页面，而是减少比赛现场的等待、空转和人工介入。

@@ -160,6 +160,111 @@ func TestDraftFromTextExtractsCommonEndpoints(t *testing.T) {
 	}
 }
 
+func TestSyncChallengesCachesListAndForceBypasses(t *testing.T) {
+	listCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/challenges" {
+			http.NotFound(w, r)
+			return
+		}
+		listCalls++
+		_ = json.NewEncoder(w).Encode([]any{
+			map[string]any{"unique_code": "xben-001", "description": "one", "total_score": 200, "container_status": "stopped"},
+		})
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "cache", APIBase: server.URL, ListPath: "/api/challenges"}
+	if err := st.CreateCompetition(comp, ""); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	if _, err := m.SyncChallenges(context.Background(), comp.ID); err != nil {
+		t.Fatal(err)
+	}
+	if listCalls != 1 {
+		t.Fatalf("first sync calls=%d", listCalls)
+	}
+	if _, err := m.SyncChallenges(context.Background(), comp.ID); err != nil {
+		t.Fatal(err)
+	}
+	if listCalls != 1 {
+		t.Fatalf("cache hit should not call remote; calls=%d", listCalls)
+	}
+	if _, err := m.ForceSyncChallenges(context.Background(), comp.ID); err != nil {
+		t.Fatal(err)
+	}
+	if listCalls != 2 {
+		t.Fatalf("force sync calls=%d", listCalls)
+	}
+	usage := m.RequestUsage(comp.ID)
+	if usage.Total() != 2 || usage.CacheHits < 1 {
+		t.Fatalf("usage=%+v", usage)
+	}
+}
+
+func TestStoppedContainerClearsStaleTargetAndStartNeverReusesIt(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/challenges":
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"unique_code": "xben-002", "total_score": 300, "container_status": "stopped", "container_addr": []string{}},
+			})
+		case "/api/challenges/xben-002/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{"unique_code": "xben-002"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	project := &model.Project{Name: "p", Authorized: true, Targets: []string{"10.0.0.1"}}
+	if err := st.CreateProject(project); err != nil {
+		t.Fatal(err)
+	}
+	comp := &model.Competition{Name: "stale", ProjectID: project.ID, APIBase: server.URL,
+		ListPath: "/api/challenges", StartPath: "/api/challenges/{challenge_id}/start"}
+	if err := st.CreateCompetition(comp, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a stale address as a previous run would have left it.
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "xben-002", Title: "stale", Target: "10.0.0.1:9999", Status: model.ChallengeRunning}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	items, err := m.SyncChallenges(context.Background(), comp.ID)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("sync=%v err=%v", items, err)
+	}
+	got, err := st.GetChallenge(items[0].ID)
+	if err != nil || got == nil {
+		t.Fatalf("get challenge id=%q item=%+v err=%v", items[0].ID, items[0], err)
+	}
+	if got.Target != "" || got.Status != model.ChallengeImported {
+		t.Fatalf("stale target was not cleared: %+v", got)
+	}
+	if _, err := m.StartChallenge(context.Background(), items[0].ID); err == nil {
+		t.Fatal("start without container_addr must fail instead of reusing old target")
+	}
+	got, _ = st.GetChallenge(items[0].ID)
+	if got.Target != "" || got.Status != model.ChallengeFailed {
+		t.Fatalf("start failure should clear target: %+v", got)
+	}
+}
+
 func TestSubmitAcceptedDoesNotTreatIncorrectAsCorrect(t *testing.T) {
 	comp := &model.CompetitionSecret{SubmitSuccessField: "", SubmitSuccessValue: "true"}
 	if submitAccepted(comp, 200, []byte(`{"success":false,"message":"flag incorrect"}`)) {

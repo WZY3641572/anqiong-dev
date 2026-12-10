@@ -10,9 +10,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"anqiong/internal/judge"
@@ -25,14 +27,107 @@ type Manager struct {
 	st   *store.Store
 	vpn  *VPNManager
 	http *http.Client
+
+	listMu    sync.Mutex
+	listCache map[string]*listCacheEntry
+	syncMu    sync.Mutex
+	reqMu     sync.Mutex
+	reqStats  map[string]*RequestStats
 }
+
+// RequestStats is the per-competition remote API budget. It makes the cost of
+// a run visible instead of hiding it in an external orchestrator log.
+type RequestStats struct {
+	ListRequests   int       `json:"list_requests"`
+	StartRequests  int       `json:"start_requests"`
+	CloseRequests  int       `json:"close_requests"`
+	SubmitRequests int       `json:"submit_requests"`
+	CacheHits      int       `json:"cache_hits"`
+	StaleFallbacks int       `json:"stale_fallbacks"`
+	LastRemoteAt   time.Time `json:"last_remote_at,omitempty"`
+}
+
+func (s RequestStats) Total() int {
+	return s.ListRequests + s.StartRequests + s.CloseRequests + s.SubmitRequests
+}
+
+type listCacheEntry struct {
+	at       time.Time
+	lastUsed time.Time
+}
+
+const (
+	defaultListCacheTTL = 60 * time.Second
+	staleFallbackTTL    = 30 * time.Minute
+)
 
 func NewManager(st *store.Store, dataDir string) *Manager {
 	return &Manager{
 		st: st, vpn: NewVPNManager(dataDir),
-		http: &http.Client{Timeout: 20 * time.Second},
+		http:      &http.Client{Timeout: 20 * time.Second},
+		listCache: map[string]*listCacheEntry{}, reqStats: map[string]*RequestStats{},
 	}
 }
+
+func (m *Manager) cacheTTL() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("ANQIONG_COMPETITION_CACHE_SECONDS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 5 && n <= 600 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return defaultListCacheTTL
+}
+
+func (m *Manager) incRequest(competitionID, field string) {
+	m.reqMu.Lock()
+	defer m.reqMu.Unlock()
+	st := m.reqStats[competitionID]
+	if st == nil {
+		st = &RequestStats{}
+		m.reqStats[competitionID] = st
+	}
+	switch field {
+	case "list":
+		st.ListRequests++
+	case "start":
+		st.StartRequests++
+	case "close":
+		st.CloseRequests++
+	case "submit":
+		st.SubmitRequests++
+	case "cache":
+		st.CacheHits++
+	case "stale":
+		st.StaleFallbacks++
+	}
+	if field != "cache" && field != "stale" {
+		st.LastRemoteAt = time.Now().UTC()
+	}
+}
+
+// RequestUsage returns a copy so callers cannot mutate live counters.
+func (m *Manager) RequestUsage(competitionID string) RequestStats {
+	m.reqMu.Lock()
+	defer m.reqMu.Unlock()
+	if st := m.reqStats[competitionID]; st != nil {
+		return *st
+	}
+	return RequestStats{}
+}
+
+func (m *Manager) invalidateListCache(competitionID string) {
+	m.listMu.Lock()
+	delete(m.listCache, competitionID)
+	m.listMu.Unlock()
+}
+
+// InvalidateListCache lets the API layer drop a stale list after the user
+// applies a new ticket/token or manually closes a container.
+func (m *Manager) InvalidateListCache(competitionID string) {
+	m.invalidateListCache(competitionID)
+}
+
+func (m *Manager) CacheTTL() time.Duration { return m.cacheTTL() }
 
 func (m *Manager) VPN() *VPNManager { return m.vpn }
 
@@ -168,14 +263,23 @@ var (
 func DraftFromText(guide, ticket, vpnRaw string) *model.CompetitionDraft {
 	text := guide + "\n" + ticket
 	d := &model.CompetitionDraft{Name: "TSecBench 赛事", Platform: "TSecBench", GuideText: truncate(text, 20000)}
-	if u := firstURL(text); u != "" {
-		d.APIBase = u
+	// 确定性解析优先：尤其是 BENCHMARK_BASE_URL，不能被 VPN 健康检查地址抢走。
+	spec := ParseGuide(text)
+	ApplyGuide(d, spec)
+	if d.APIBase == "" {
+		if u := firstURL(text); u != "" {
+			d.APIBase = u
+		}
 	}
-	if tok := tokenRE.FindStringSubmatch(text); len(tok) > 1 {
-		d.APIToken = tok[1]
+	if d.APIToken == "" {
+		if tok := tokenRE.FindStringSubmatch(text); len(tok) > 1 {
+			d.APIToken = tok[1]
+		}
 	}
-	if cidr := cidrRE.FindString(text); cidr != "" {
-		d.CIDR = cidr
+	if d.CIDR == "" {
+		if cidr := cidrRE.FindString(text); cidr != "" {
+			d.CIDR = cidr
+		}
 	}
 	// 指南里常见的 "POST /api/.../start" 行；按关键词归到列表/启动/提交。
 	for _, m := range endpointRE.FindAllStringSubmatch(text, -1) {
@@ -186,21 +290,17 @@ func DraftFromText(guide, ticket, vpnRaw string) *model.CompetitionDraft {
 		low := strings.ToLower(path)
 		switch {
 		case strings.Contains(low, "submit") || strings.Contains(low, "flag"):
-			if d.SubmitPath == "" {
-				d.SubmitPath = path
-			}
+			d.SubmitPath = path
 		case strings.Contains(low, "start") || strings.Contains(low, "launch") || strings.Contains(low, "instance"):
-			if d.StartPath == "" {
-				d.StartPath = path
-			}
+			d.StartPath = path
 		case strings.Contains(low, "challenge") || strings.Contains(low, "list") || strings.Contains(low, "question"):
-			if d.ListPath == "" {
-				d.ListPath = path
-			}
+			d.ListPath = path
 		}
 	}
-	if ff := flagFmtRE.FindString(text); ff != "" {
-		d.FlagFormat = strings.ReplaceAll(ff, "}", "{...}")
+	if d.FlagFormat == "" {
+		if ff := flagFmtRE.FindString(text); ff != "" {
+			d.FlagFormat = strings.ReplaceAll(ff, "}", "{...}")
+		}
 	}
 	if d.CIDR == "" {
 		d.CIDR = "10.0.0.0/8"
@@ -286,6 +386,40 @@ func firstAddress(v any) string {
 }
 
 func (m *Manager) SyncChallenges(ctx context.Context, competitionID string) ([]*model.CompetitionChallenge, error) {
+	return m.syncChallenges(ctx, competitionID, false)
+}
+
+// ForceSyncChallenges bypasses the 60s list cache. UI “同步题目” and a new
+// competition bootstrap use this; autopilot itself never polls the remote list.
+func (m *Manager) ForceSyncChallenges(ctx context.Context, competitionID string) ([]*model.CompetitionChallenge, error) {
+	return m.syncChallenges(ctx, competitionID, true)
+}
+
+func (m *Manager) syncChallenges(ctx context.Context, competitionID string, force bool) ([]*model.CompetitionChallenge, error) {
+	m.listMu.Lock()
+	entry := m.listCache[competitionID]
+	if !force && entry != nil && time.Since(entry.at) < m.cacheTTL() {
+		entry.lastUsed = time.Now()
+		m.listMu.Unlock()
+		m.incRequest(competitionID, "cache")
+		return m.st.ListChallenges(competitionID)
+	}
+	m.listMu.Unlock()
+
+	// One network fetch per competition at a time. Concurrent UI clicks and
+	// autopilot bootstrap share the same result instead of multiplying calls.
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	m.listMu.Lock()
+	entry = m.listCache[competitionID]
+	if !force && entry != nil && time.Since(entry.at) < m.cacheTTL() {
+		entry.lastUsed = time.Now()
+		m.listMu.Unlock()
+		m.incRequest(competitionID, "cache")
+		return m.st.ListChallenges(competitionID)
+	}
+	m.listMu.Unlock()
+
 	comp, err := m.st.GetCompetitionSecret(competitionID)
 	if err != nil {
 		return nil, err
@@ -298,13 +432,22 @@ func (m *Manager) SyncChallenges(ctx context.Context, competitionID string) ([]*
 	for k, v := range m.authHeaders(comp) {
 		req.Header.Set(k, v)
 	}
+	m.incRequest(competitionID, "list")
 	resp, err := m.http.Do(req)
 	if err != nil {
+		if stale := m.staleList(competitionID); len(stale) > 0 {
+			m.incRequest(competitionID, "stale")
+			return stale, nil
+		}
 		return nil, fmt.Errorf("请求赛事题目列表失败: %w", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if stale := m.staleList(competitionID); len(stale) > 0 {
+			m.incRequest(competitionID, "stale")
+			return stale, nil
+		}
 		return nil, fmt.Errorf("题目列表返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
 	}
 	items := extractItems(body)
@@ -336,10 +479,24 @@ func (m *Manager) SyncChallenges(ctx context.Context, competitionID string) ([]*
 		}
 		target := firstAddress(field(item, "container_addr", "address", "target", "url", "host", "endpoint"))
 		status := model.ChallengeImported
+		containerStatus := strings.ToLower(str(field(item, "container_status", "status")))
 		if b, ok := field(item, "is_completed").(bool); ok && b {
 			status = model.ChallengeSolved
-		} else if target != "" {
-			status = model.ChallengeRunning
+		} else {
+			switch containerStatus {
+			case "available", "ready", "running":
+				status = model.ChallengeRunning
+			case "pending", "starting", "start_pending":
+				status = model.ChallengeStarting
+			case "stop_pending", "stopped", "closed":
+				status = model.ChallengeImported
+			default:
+				// Legacy APIs without container_status: a non-empty address is
+				// only a weak hint that the container may be up.
+				if target != "" {
+					status = model.ChallengeRunning
+				}
+			}
 		}
 		ch := &model.CompetitionChallenge{
 			CompetitionID: competitionID, ExternalID: ext, Title: title,
@@ -354,13 +511,40 @@ func (m *Manager) SyncChallenges(ctx context.Context, competitionID string) ([]*
 		if err := m.st.UpsertChallenge(ch); err != nil {
 			continue
 		}
+		// On conflict the database keeps the existing row id; return the real
+		// id so callers can immediately start/close that challenge.
+		if existing, err := m.st.GetChallengeByExternal(competitionID, ext); err == nil && existing != nil {
+			ch.ID = existing.ID
+			ch.CreatedAt = existing.CreatedAt
+		}
+		// Upsert deliberately keeps a prior non-empty target; when the platform
+		// says the container is stopped/pending, clear that stale address now.
+		// Address reuse across challenges is the exact failure mode TSecBench
+		// warns about.
+		if target == "" {
+			_ = m.st.SetChallengeTarget(ch.ID, "", "", status, "")
+		}
 		created = append(created, ch)
 	}
 	if len(created) > 0 {
 		comp.Status = model.CompetitionReady
 		_ = m.st.UpdateCompetition(&comp.Competition)
 	}
+	m.listMu.Lock()
+	m.listCache[competitionID] = &listCacheEntry{at: time.Now(), lastUsed: time.Now()}
+	m.listMu.Unlock()
 	return created, nil
+}
+
+func (m *Manager) staleList(competitionID string) []*model.CompetitionChallenge {
+	m.listMu.Lock()
+	entry := m.listCache[competitionID]
+	m.listMu.Unlock()
+	if entry == nil || time.Since(entry.at) > staleFallbackTTL {
+		return nil
+	}
+	items, _ := m.st.ListChallenges(competitionID)
+	return items
 }
 
 func extractItems(body []byte) []map[string]any {
@@ -470,6 +654,7 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 	for k, v := range m.authHeaders(comp) {
 		req.Header.Set(k, v)
 	}
+	m.incRequest(comp.ID, "start")
 	resp, err := m.http.Do(req)
 	if err != nil {
 		_ = m.st.SetChallengeTarget(ch.ID, ch.Target, "", model.ChallengeFailed, err.Error())
@@ -492,12 +677,12 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 			containerID = str(field(data, "container_id", "instance_id", "id"))
 		}
 	}
-	if target == "" && ch.Target != "" {
-		target = ch.Target
-	}
 	if target == "" {
-		_ = m.st.SetChallengeTarget(ch.ID, ch.Target, containerID, model.ChallengeFailed, "赛事平台未返回 container_addr")
-		return nil, fmt.Errorf("赛事平台未返回 container_addr")
+		// Never reuse ch.Target here. TSecBench explicitly recycles IP:ports
+		// across challenges; a stale address would make the task attack another
+		// challenge's container or a dead service.
+		_ = m.st.SetChallengeTarget(ch.ID, "", containerID, model.ChallengeFailed, "赛事平台未返回 container_addr")
+		return nil, fmt.Errorf("赛事平台未返回 container_addr；已丢弃旧地址，请重新启动")
 	}
 	if err := m.st.SetChallengeTarget(ch.ID, target, containerID, model.ChallengeRunning, ""); err != nil {
 		return nil, err
@@ -507,6 +692,7 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 		_ = m.st.SetChallengeTarget(ch.ID, target, containerID, model.ChallengeFailed, err.Error())
 		return nil, err
 	}
+	m.invalidateListCache(comp.ID)
 	return ch, nil
 }
 
@@ -520,7 +706,10 @@ func (m *Manager) CloseChallenge(ctx context.Context, challengeID string) error 
 		return err
 	}
 	closePath := ""
-	if strings.Contains(strings.ToLower(comp.Platform), "tsec") || strings.Contains(strings.ToLower(comp.APIBase), "tsecbench") {
+	if spec := ParseGuide(comp.GuideText); spec.ClosePath != "" {
+		closePath = replacePath(spec.ClosePath, ch.ExternalID)
+	}
+	if closePath == "" && (strings.Contains(strings.ToLower(comp.Platform), "tsec") || strings.Contains(strings.ToLower(comp.APIBase), "tsecbench")) {
 		closePath = "/openapi/v1/challenges/close?unique_code=" + url.QueryEscape(ch.ExternalID)
 	}
 	if closePath == "" {
@@ -529,6 +718,7 @@ func (m *Manager) CloseChallenge(ctx context.Context, challengeID string) error 
 		if ch.Status == model.ChallengeSolved {
 			status = model.ChallengeSolved
 		}
+		m.invalidateListCache(comp.ID)
 		return m.st.SetChallengeTarget(ch.ID, "", "", status, "")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL(comp.APIBase, closePath), bytes.NewReader([]byte("{}")))
@@ -539,6 +729,7 @@ func (m *Manager) CloseChallenge(ctx context.Context, challengeID string) error 
 	for k, v := range m.authHeaders(comp) {
 		req.Header.Set(k, v)
 	}
+	m.incRequest(comp.ID, "close")
 	resp, err := m.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("关闭题目容器失败: %w", err)
@@ -552,7 +743,45 @@ func (m *Manager) CloseChallenge(ctx context.Context, challengeID string) error 
 	if ch.Status == model.ChallengeSolved {
 		status = model.ChallengeSolved
 	}
+	m.invalidateListCache(comp.ID)
 	return m.st.SetChallengeTarget(ch.ID, "", "", status, "")
+}
+
+// CheckGuideHealth executes the VPN health URL extracted from the guide. It
+// returns nil when the guide has no health check. This is deliberately one
+// request per autopilot start, not one per challenge.
+func (m *Manager) CheckGuideHealth(ctx context.Context, competitionID string) error {
+	comp, err := m.st.GetCompetitionSecret(competitionID)
+	if err != nil {
+		return err
+	}
+	spec := ParseGuide(comp.GuideText)
+	if strings.TrimSpace(spec.VPNCheckURL) == "" {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.VPNCheckURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := m.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("VPN 健康检查不可达 %s: %w", spec.VPNCheckURL, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("VPN 健康检查返回 HTTP %d", resp.StatusCode)
+	}
+	var health struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(body, &health)
+	if !strings.EqualFold(strings.TrimSpace(health.Status), "ok") {
+		return fmt.Errorf("VPN 健康检查 status=%q，未连通", health.Status)
+	}
+	return nil
 }
 
 func (m *Manager) EnsureTarget(competitionID, target string) error {
@@ -662,6 +891,7 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 	for k, v := range m.authHeaders(comp) {
 		req.Header.Set(k, v)
 	}
+	m.incRequest(comp.ID, "submit")
 	resp, err := m.http.Do(req)
 	if err != nil {
 		sub.Message = "提交请求失败: " + err.Error()
@@ -676,6 +906,7 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 	if accepted {
 		sub.Verdict = model.SubmissionAccepted
 		_ = m.st.SetChallengeSolved(ch.ID, sub.FlagPreview)
+		m.invalidateListCache(comp.ID)
 	} else {
 		sub.Verdict = model.SubmissionRejected
 	}

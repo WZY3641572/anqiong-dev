@@ -952,7 +952,8 @@ function renderCompetitionShell(current, challenges, vpn) {
             '<div class="kv"><span class="k">Token</span><span class="v">' + (comp.api_token_set ? '已配置' : '未配置') + '</span></div>' +
             '<div class="kv"><span class="k">提交</span><span class="v mono">' + esc(comp.submit_path || '未配置') + '</span></div>' +
             '<div class="kv"><span class="k">flag</span><span class="v mono">' + esc(comp.flag_format || '—') + '</span></div>' +
-            '<div style="display:flex;gap:8px" style="margin-top:12px"><button class="btn btn-sm" id="comp-sync">同步题目</button><button class="btn btn-sm" id="comp-targets">导入目标</button><button class="btn btn-sm" id="add-challenge">手动加题</button></div></div></div>' +
+            '<div class="kv"><span class="k">API 用量</span><span class="v mono" id="comp-usage">读取中…</span></div>' +
+            '<div style="display:flex;gap:8px" style="margin-top:12px"><button class="btn btn-sm" id="comp-sync">同步题目</button><button class="btn btn-sm" id="comp-guide-apply">解析指南</button><button class="btn btn-sm" id="comp-targets">导入目标</button><button class="btn btn-sm" id="add-challenge">手动加题</button></div></div></div>' +
         '</div>' +
         '<div class="card" style="margin-top:16px"><div class="card-head"><div class="card-title">' + icon('layers') + ' 题目</div><div class="flex"><span class="tiny muted" id="comp-auto-status"></span><button class="btn btn-sm" id="comp-auto">' + icon('spark') + ' 自动解题</button><button class="btn btn-sm" id="comp-auto-stop" style="display:none">停止</button><span class="tiny muted">' + challenges.length + ' 道</span></div></div><div class="card-body tight">' + challengeHTML + '</div></div>' : emptyBlock('还没有赛事', '在 AI 助手对话里上传准考证、参赛指南和 .ovpn，平台会自动建赛；也可以手动建赛。', 'flag')) +
       '</div></div></div>';
@@ -985,8 +986,11 @@ function bindCompetitionPage(comp) {
   const sync = document.getElementById('comp-sync');
   if (sync) sync.addEventListener('click', async function () {
     sync.disabled = true;
-    try { const res = await api('/competitions/' + comp.id + '/sync', { method: 'POST', body: {} }); toast('同步完成：' + (res.count || 0) + ' 道题', 'ok'); route(); } catch (e) { toast(e.message, 'err'); sync.disabled = false; }
+    try { const res = await api('/competitions/' + comp.id + '/sync?force=1', { method: 'POST', body: {} }); toast('同步完成：' + (res.count || 0) + ' 道题', 'ok'); route(); } catch (e) { toast(e.message, 'err'); sync.disabled = false; }
   });
+  const guideBtn = document.getElementById('comp-guide-apply');
+  if (guideBtn) guideBtn.addEventListener('click', function () { openGuideApplyModal(comp); });
+  refreshCompetitionUsage(comp.id);
   const targets = document.getElementById('comp-targets');
   if (targets) targets.addEventListener('click', async function () {
     const raw = prompt('导入到当前赛事授权范围的目标，每行一个（URL / IP / CIDR）：');
@@ -1045,6 +1049,45 @@ function bindCompetitionPage(comp) {
 }
 
 function vpnStatusLabel(s) { return s === 'running' ? '已连接' : s === 'starting' ? '连接中' : s === 'error' ? '连接失败' : '未连接'; }
+
+async function refreshCompetitionUsage(competitionID) {
+  const box = document.getElementById('comp-usage');
+  if (!box) return;
+  try {
+    const u = await api('/competitions/' + competitionID + '/usage');
+    const r = u.remote || {};
+    const m = u.model || {};
+    box.textContent = '远端 ' + (u.remote_total || 0) + ' 次（列表 ' + (r.list_requests || 0) +
+      ' / 启动 ' + (r.start_requests || 0) + ' / 关闭 ' + (r.close_requests || 0) +
+      ' / 提交 ' + (r.submit_requests || 0) + '，缓存命中 ' + (r.cache_hits || 0) +
+      '）· 模型 ' + (m.estimated_requests_upper_bound || 0) + ' 次';
+  } catch (e) { box.textContent = '读取失败'; }
+}
+
+function openGuideApplyModal(comp) {
+  openModal('<div class="modal-head"><div class="modal-title">解析参赛指南 / 准考证</div><button class="modal-close" data-close>' + icon('x') + '</button></div>' +
+    '<div class="modal-body"><div class="alert">粘贴新版准考证或完整指南。平台会优先采用确定性解析出的 API 地址、Token 请求头、start/submit/close 路径与 flag 格式；不会在这里显示 token。</div>' +
+    '<label style="display:block;margin-top:12px">指南正文<textarea class="textarea" id="guide-apply-text" rows="14" placeholder="BENCHMARK_TOKEN: ...&#10;BENCHMARK_BASE_URL: https://...&#10;GET /openapi/v1/challenges ..."></textarea></label></div>' +
+    '<div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn" id="guide-apply-parse">仅解析预览</button><button class="btn btn-primary" id="guide-apply-save">解析并应用</button></div>', 'wide');
+  const text = function () { return document.getElementById('guide-apply-text').value; };
+  document.getElementById('guide-apply-parse').addEventListener('click', async function () {
+    try {
+      const res = await api('/competitions/' + comp.id + '/guide', { method: 'POST', body: { guide_text: text(), apply: false } });
+      const p = res.parsed || {};
+      toast('解析：' + (p.api_base || '无 API') + ' · ' + (p.token_header || '无请求头') + ' · 最多 ' + (p.max_concurrent || '?') + ' 路', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  document.getElementById('guide-apply-save').addEventListener('click', async function () {
+    if (!text().trim()) { toast('请先粘贴指南', 'err'); return; }
+    this.disabled = true;
+    try {
+      await api('/competitions/' + comp.id + '/guide', { method: 'POST', body: { guide_text: text(), apply: true } });
+      toast('已应用新指南与凭证', 'ok');
+      closeModal();
+      route();
+    } catch (e) { toast(e.message, 'err'); this.disabled = false; }
+  });
+}
 
 async function refreshAutopilotStatus(competitionID) {
   const box = document.getElementById('comp-auto-status');

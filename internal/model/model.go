@@ -146,9 +146,13 @@ type TaskOptions struct {
 	ChallengeID   string `json:"challenge_id,omitempty"`
 	// TimeBudgetSeconds / TokenBudget 由无头 autopilot 或赛事队列设置。
 	// 0 表示沿用平台既有的固定上限，保持旧任务行为不变。
-	TimeBudgetSeconds int  `json:"time_budget_seconds,omitempty"`
-	TokenBudget       int  `json:"token_budget,omitempty"`
-	Resume            bool `json:"resume,omitempty"`
+	TimeBudgetSeconds int `json:"time_budget_seconds,omitempty"`
+	TokenBudget       int `json:"token_budget,omitempty"`
+	// MaxModelRequests caps chat-completion requests for one competition task.
+	// It includes the planner and the final summarizer, so it is deliberately
+	// a hard outer bound, not "worker turns".
+	MaxModelRequests int  `json:"max_model_requests,omitempty"`
+	Resume           bool `json:"resume,omitempty"`
 }
 
 type TaskLog struct {

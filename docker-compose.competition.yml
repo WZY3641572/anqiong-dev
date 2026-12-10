@@ -3,8 +3,8 @@ services:
     build:
       context: .
       args:
-        VERSION: "3.2.0"
-    image: anqiong:3.2.0
+        VERSION: "3.3.0"
+    image: anqiong:3.3.0
     cap_add:
       - NET_ADMIN
     devices:

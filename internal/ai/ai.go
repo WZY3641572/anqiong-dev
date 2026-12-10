@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"anqiong/internal/competition"
 	"anqiong/internal/config"
 	"anqiong/internal/events"
 	"anqiong/internal/model"
@@ -19,6 +23,9 @@ type Runner struct {
 	st    *store.Store
 	hub   *events.Hub
 	flags FlagSubmitter
+
+	planMu sync.Mutex
+	plans  map[string]string
 }
 
 // FlagSubmitter 由赛事域实现，避免 ai 包反向依赖 competition 包。
@@ -27,7 +34,7 @@ type FlagSubmitter interface {
 }
 
 func NewRunner(cfg *config.Config, st *store.Store, hub *events.Hub) *Runner {
-	return &Runner{cfg: cfg, st: st, hub: hub}
+	return &Runner{cfg: cfg, st: st, hub: hub, plans: map[string]string{}}
 }
 
 func (r *Runner) SetFlagSubmitter(f FlagSubmitter) { r.flags = f }
@@ -163,6 +170,14 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		{Role: "user", Content: situation},
 	}
 	// Planner 前置规划：只读态势，不调用工具、不发请求；输出结构化假设交给 Worker 执行。
+	// 同类题（同一平台/分类/难度）复用已经验证过的策略骨架，省掉一次
+	// 完整模型请求；目标地址会被泛化，避免把上一题的容器地址带进来。
+	planKey := ""
+	cachedPlan := ""
+	if challenge != nil {
+		planKey = planCacheKey(comp, challenge)
+		cachedPlan = r.getCachedPlan(planKey)
+	}
 	plannerPrompt := situation + "\n\n你现在是 Planner，只做规划，不调用工具、不发任何请求。请基于以上态势输出最多 5 个验证假设，严格输出 JSON：" +
 		`{"hypotheses":[{"priority":1,"goal":"要验证什么","precondition":"需要什么身份/状态/入口","action":"下一步具体动作","stop_condition":"什么情况下停止","negative_control":"用什么对照证明不是误报","requires":["依赖的能力名称或ID，没有则空数组"],"blocked":false}],"gaps":["缺少的证据"]}` +
 		"\n只输出 JSON，不要 Markdown 代码块。信息不足时把缺口写进 gaps，不要编造资产或漏洞。若某假设依赖的能力状态不是 active，必须把 blocked 设为 true 并说明原因。"
@@ -170,27 +185,45 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		{Role: "system", Content: system},
 		{Role: "user", Content: plannerPrompt},
 	}
-	// 推理模型（glm-5.3-flash 等）会先用隐藏 reasoning 消耗预算；1600 会被
-	// 推理吃满导致 content 为空，4096 是实测可用下限。仍不足时 completeWithFallback
-	// 会自动用翻倍预算重试一次。
-	if planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 4096, Role: "planner"}, logf); planErr != nil {
-		logf("warn", "Planner 前置规划失败，退回单 Agent 流程：%v", planErr)
-	} else if plan := strings.TrimSpace(planResult.Message.Content); plan != "" {
-		addAIUsage(&stats, planResult)
-		plan = guardPlan(plan, caps)
-		var intents []*model.Intent
-		plan, intents = r.persistPlanIntents(project, task, plan, logf)
+	modelRequests := 0
+	if cachedPlan != "" {
+		logf("ai", "Planner 命中同类题策略缓存（%s），跳过第 1 次模型请求", planKey)
+		plan := guardPlan(cachedPlan, caps)
+		plan, intents := r.persistPlanIntents(project, task, plan, logf)
 		if len(intents) > 0 {
-			logf("ai", "Planner 已登记 %d 条意图", len(intents))
+			logf("ai", "缓存策略已登记 %d 条意图", len(intents))
 		}
-		logf("ai", "Planner 已生成前置计划（%d 字）", len(plan))
 		messages = append(messages, ChatMessage{
 			Role:    "user",
-			Content: "【Planner 前置计划（仅供执行参考，不是已验证事实；执行中发现与证据冲突时以证据为准）】\n" + plan,
+			Content: "【Planner 同类题策略缓存（目标无关；执行中发现与证据冲突时以证据为准）】\n" + plan,
 		})
 		r.hub.Publish(model.Event{Type: "ai", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{
-			"stage": "planner", "plan": truncate(plan, 2000),
+			"stage": "planner", "plan": truncate(plan, 2000), "cached": true,
 		}})
+	} else {
+		planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 4096, Role: "planner"}, logf)
+		modelRequests++
+		if planErr != nil {
+			logf("warn", "Planner 前置规划失败，退回单 Agent 流程：%v", planErr)
+		} else if plan := strings.TrimSpace(planResult.Message.Content); plan != "" {
+			addAIUsage(&stats, planResult)
+			plan = guardPlan(plan, caps)
+			planForCache := genericizePlan(plan, challenge)
+			r.putCachedPlan(planKey, planForCache)
+			var intents []*model.Intent
+			plan, intents = r.persistPlanIntents(project, task, plan, logf)
+			if len(intents) > 0 {
+				logf("ai", "Planner 已登记 %d 条意图", len(intents))
+			}
+			logf("ai", "Planner 已生成前置计划（%d 字）", len(plan))
+			messages = append(messages, ChatMessage{
+				Role:    "user",
+				Content: "【Planner 前置计划（仅供执行参考，不是已验证事实；执行中发现与证据冲突时以证据为准）】\n" + plan,
+			})
+			r.hub.Publish(model.Event{Type: "ai", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{
+				"stage": "planner", "plan": truncate(plan, 2000),
+			}})
+		}
 	}
 	registry := r.tools(scope, project, task, logf)
 	var finalSummary string
@@ -204,6 +237,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	}
 	tokenBudget := task.Options.TokenBudget
 	timeBudget := time.Duration(task.Options.TimeBudgetSeconds) * time.Second
+	requestBudget := task.Options.MaxModelRequests
 	startedAI := time.Now()
 	toolCalls := 0
 	budgetStop := ""
@@ -220,9 +254,18 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			budgetStop = fmt.Sprintf("已达到时间预算 %s，停止继续推理。", timeBudget)
 			break
 		}
+		if requestBudget > 0 && modelRequests >= requestBudget {
+			budgetStop = fmt.Sprintf("已达到模型请求预算 %d（已用 %d），停止继续推理。", requestBudget, modelRequests)
+			break
+		}
 		turns++
 		stats.Turns = turns
-		logf("ai", "智能体第 %d 轮推理...（token %d）", turns, stats.TotalTokens)
+		if requestBudget > 0 {
+			logf("ai", "智能体第 %d 轮推理...（token %d，请求 %d/%d）", turns, stats.TotalTokens, modelRequests+1, requestBudget)
+		} else {
+			logf("ai", "智能体第 %d 轮推理...（token %d）", turns, stats.TotalTokens)
+		}
+		modelRequests++
 		result, err := r.completeWithFallback(ctx, ChatOptions{
 			Messages:   messages,
 			Tools:      registry.Definitions(),
@@ -284,11 +327,12 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			break
 		}
 	}
-	if finalSummary == "" && budgetStop == "" {
+	if finalSummary == "" && budgetStop == "" && (requestBudget <= 0 || modelRequests < requestBudget) {
 		messages = append(messages, ChatMessage{
 			Role:    "user",
 			Content: "请立即停止调用工具，基于当前已经获得的信息直接输出最终中文研判结论，包含：攻击面摘要、关键风险、可形成的攻击链、人工验证建议、修复优先级。不要输出工具调用。",
 		})
+		modelRequests++
 		if resp, err := r.completeWithFallback(ctx, ChatOptions{Messages: messages, MaxTokens: 1800, Role: "summarizer"}, logf); err == nil {
 			addAIUsage(&stats, resp)
 			finalSummary = strings.TrimSpace(resp.Message.Content)
@@ -562,6 +606,79 @@ func jsonStrings(v any) []string {
 	}
 }
 
+var (
+	planURLRE  = regexp.MustCompile(`https?://[^\s)"'<>]+`)
+	planIPv4RE = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+)
+
+func planCacheKey(comp *model.Competition, ch *model.CompetitionChallenge) string {
+	platform := "generic"
+	if comp != nil && strings.TrimSpace(comp.Platform) != "" {
+		platform = strings.ToLower(strings.TrimSpace(comp.Platform))
+	}
+	parts := strings.FieldsFunc(strings.ToLower(ch.Category), func(r rune) bool {
+		return r == ',' || r == '/' || r == ';' || r == ' '
+	})
+	sort.Strings(parts)
+	category := strings.Join(parts, "+")
+	if category == "" {
+		return ""
+	}
+	points := ch.Points
+	switch {
+	case points >= 500:
+		points = 500
+	case points >= 300:
+		points = 300
+	case points > 0:
+		points = 200
+	}
+	return fmt.Sprintf("%s|%s|%s|%d", platform, category, strings.ToLower(ch.Difficulty), points)
+}
+
+func (r *Runner) getCachedPlan(key string) string {
+	if key == "" {
+		return ""
+	}
+	r.planMu.Lock()
+	defer r.planMu.Unlock()
+	return r.plans[key]
+}
+
+func (r *Runner) putCachedPlan(key, plan string) {
+	if key == "" || strings.TrimSpace(plan) == "" {
+		return
+	}
+	r.planMu.Lock()
+	defer r.planMu.Unlock()
+	// Keep the cache bounded; the challenge set is small today but this is a
+	// long-lived process and a category can leak target-specific text.
+	if len(r.plans) > 128 {
+		for k := range r.plans {
+			delete(r.plans, k)
+			if len(r.plans) <= 96 {
+				break
+			}
+		}
+	}
+	r.plans[key] = plan
+}
+
+func genericizePlan(plan string, ch *model.CompetitionChallenge) string {
+	out := plan
+	if ch != nil {
+		if strings.TrimSpace(ch.Target) != "" {
+			out = strings.ReplaceAll(out, ch.Target, "{{TARGET}}")
+		}
+		if strings.TrimSpace(ch.Title) != "" {
+			out = strings.ReplaceAll(out, ch.Title, "{{CHALLENGE}}")
+		}
+	}
+	out = planURLRE.ReplaceAllString(out, "{{TARGET}}")
+	out = planIPv4RE.ReplaceAllString(out, "{{TARGET_HOST}}")
+	return out
+}
+
 func competitionSituation(comp *model.Competition, ch *model.CompetitionChallenge) string {
 	var b strings.Builder
 	b.WriteString("【赛事上下文】\n")
@@ -576,7 +693,8 @@ func competitionSituation(comp *model.Competition, ch *model.CompetitionChalleng
 		b.WriteString("flag 格式：" + ch.FlagFormat + "\n")
 	}
 	if comp != nil && comp.GuideText != "" {
-		b.WriteString("参赛指南摘录：\n" + truncate(comp.GuideText, 2500) + "\n")
+		b.WriteString(competition.GuideContract(comp.GuideText))
+		b.WriteString("\n指南原文（仅供理解规则，平台已代替你执行 API 调用）：\n" + truncate(comp.GuideText, 1800) + "\n")
 	}
 	return b.String()
 }
@@ -590,6 +708,8 @@ func competitionSystemPrompt(comp *model.Competition, ch *model.CompetitionChall
 
 赛事模式（在授权边界内执行）：
 - 当前赛事：%s；这是赛事靶场，不是真实业务系统；授权来自赛事准考证/参赛指南。仍然只允许访问题目目标：%s。
+- 先把“参赛指南执行契约”当成硬规则：最多活动容器数、flag 格式、VPN 健康检查、start/close 地址生命周期都以契约为准。start/close/submit 由平台执行，你只解决题目本身；不要为了刷新状态重复请求赛事 API。
+- 启动返回的地址只在本次 start/close 之间属于当前题；平台已保证不把旧地址复用给新题。若目标不可达，报告“容器未就绪”，不要猜地址。
 - 比赛运行期保持全自动，不请求人工介入、不等待人工确认；不访问比赛平台、判题器、模型网关、其他战队容器，也不把凭据或题目数据外传。
 - 你的目标不是写渗透报告，而是拿到该题 flag。围绕题面、目标地址和 flag 格式自主验证，优先形成可复现的利用链。
 - 开卷标签即攻击面提示：idor/越权先枚举对象 ID 和响应差异；sqli 先试报错/布尔回显；xss 先确认服务端是否用 Phantom/浏览器执行提交页并在响应中回 flag；ssti 先用算术表达式回显。不要盲扫。

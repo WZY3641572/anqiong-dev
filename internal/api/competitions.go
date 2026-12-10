@@ -160,6 +160,11 @@ func (s *Server) handleIntakeCompetition(w http.ResponseWriter, r *http.Request)
 			warnings = append(warnings, "AI 解析失败，已使用文本规则兜底: "+err.Error())
 		}
 	}
+	// 对已知的 TSecBench 准考证，确定性解析结果优先于模型抽取：模型可能把
+	// VPN 健康检查地址误当 API Base，或把 BENCHMARK_TOKEN 当成 Bearer token。
+	if draft != nil && (strings.Contains(strings.ToLower(guide), "tsecbench") || strings.Contains(guide, "BENCHMARK_TOKEN")) {
+		competition.ApplyGuide(draft, competition.ParseGuide(guide+"\n"+ticket))
+	}
 	// 用户显式填写的字段优先于模型抽取，避免模型误改接口路径。
 	if strings.TrimSpace(in.CompetitionInput.APIBase) != "" {
 		draft.APIBase = in.CompetitionInput.APIBase
@@ -187,6 +192,18 @@ func (s *Server) handleIntakeCompetition(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// A guide import is not complete until the challenge list is materialized.
+	// Do it here so “拿到准考证” means “题目已在赛事中心”，而不是还要用户再点一次同步。
+	if strings.TrimSpace(draft.ListPath) != "" && strings.TrimSpace(draft.APIBase) != "" {
+		syncCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		items, syncErr := s.comp.SyncChallenges(syncCtx, comp.ID)
+		cancel()
+		if syncErr != nil {
+			warnings = append(warnings, "题目同步失败，可稍后点“同步题目”重试: "+syncErr.Error())
+		} else {
+			comp.ChallengeCount = len(items)
+		}
 	}
 	s.audit(r, "competition.intake", comp.ID, comp.Name)
 	writeJSON(w, http.StatusCreated, map[string]any{"competition": comp, "warnings": warnings})
@@ -381,7 +398,13 @@ func (s *Server) handleImportTargets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncChallenges(w http.ResponseWriter, r *http.Request) {
-	items, err := s.comp.SyncChallenges(r.Context(), r.PathValue("id"))
+	var items []*model.CompetitionChallenge
+	var err error
+	if r.URL.Query().Get("force") == "1" {
+		items, err = s.comp.ForceSyncChallenges(r.Context(), r.PathValue("id"))
+	} else {
+		items, err = s.comp.SyncChallenges(r.Context(), r.PathValue("id"))
+	}
 	if err != nil {
 		fail(w, http.StatusBadGateway, err.Error())
 		return
@@ -491,6 +514,23 @@ func (s *Server) handleSolveChallenge(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, task)
 }
 
+func setChallengeBudgets(opts *model.TaskOptions, points int) {
+	if opts == nil {
+		return
+	}
+	// The 3.2 run showed the long tail: failed 200-point tasks could burn 20+
+	// requests and 2M+ tokens while a high-value 500 was waiting for a slot.
+	// Budgets are deliberately generous for 500s and tight for 200s.
+	switch {
+	case points >= 500:
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 2400, 1_500_000, 45
+	case points >= 300:
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1500, 800_000, 30
+	default:
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1200, 600_000, 22
+	}
+}
+
 // createChallengeTask 是单题和自动批量解题共用的任务构造器。
 // 调用方负责已解/正在解的重复校验；这里只负责容器、授权范围、任务和引擎启动。
 func (s *Server) createChallengeTask(ctx context.Context, comp *model.Competition, ch *model.CompetitionChallenge, userID string) (*model.Task, error) {
@@ -519,6 +559,7 @@ func (s *Server) createChallengeTask(ctx context.Context, comp *model.Competitio
 		AI: true, Crawl: boolPtr(true), Subdomain: boolPtr(false), ActiveChecks: boolPtr(true),
 		CompetitionID: comp.ID, ChallengeID: ch.ID,
 	}
+	setChallengeBudgets(&opts, ch.Points)
 	// AI 模式沿用已有的默认选项，避免赛事任务绕过普通任务的端口/并发约束。
 	defaultOptions(&opts, "ai")
 	task := &model.Task{ProjectID: project.ID, Name: "赛事解题 · " + ch.Title, Mode: "ai", Options: opts, CreatedBy: userID}
@@ -562,6 +603,123 @@ func (s *Server) handleChallengeSubmissions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleApplyGuide(w http.ResponseWriter, r *http.Request) {
+	comp, err := s.st.GetCompetition(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "赛事不存在")
+		return
+	}
+	var in struct {
+		GuideText string `json:"guide_text"`
+		Apply     bool   `json:"apply"`
+	}
+	if err := decode(r, &in); err != nil {
+		fail(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	text := strings.TrimSpace(in.GuideText)
+	if text == "" {
+		text = comp.GuideText
+	}
+	if text == "" {
+		fail(w, http.StatusBadRequest, "指南文本为空")
+		return
+	}
+	if len(text) > 30000 {
+		text = text[:30000]
+	}
+	spec := competition.ParseGuide(text)
+	if !in.Apply {
+		writeJSON(w, http.StatusOK, map[string]any{"parsed": spec})
+		return
+	}
+	comp.GuideText = text
+	if spec.APIBase != "" {
+		comp.APIBase = spec.APIBase
+	}
+	if spec.TokenHeader != "" {
+		comp.TokenHeader = spec.TokenHeader
+	}
+	if spec.TokenPrefix != "" || strings.EqualFold(spec.TokenHeader, "BENCHMARK_TOKEN") {
+		comp.TokenPrefix = spec.TokenPrefix
+	}
+	if spec.ListPath != "" {
+		comp.ListPath = spec.ListPath
+	}
+	if spec.StartPath != "" {
+		comp.StartPath = spec.StartPath
+	}
+	if spec.SubmitPath != "" {
+		comp.SubmitPath = spec.SubmitPath
+	}
+	if spec.SubmitMethod != "" {
+		comp.SubmitMethod = spec.SubmitMethod
+	}
+	if spec.SubmitContentType != "" {
+		comp.SubmitContentType = spec.SubmitContentType
+	}
+	if spec.SubmitBody != "" {
+		comp.SubmitBody = spec.SubmitBody
+	}
+	if spec.SubmitSuccessField != "" {
+		comp.SubmitSuccessField = spec.SubmitSuccessField
+	}
+	if spec.SubmitSuccessValue != "" {
+		comp.SubmitSuccessValue = spec.SubmitSuccessValue
+	}
+	if spec.FlagFormat != "" {
+		comp.FlagFormat = spec.FlagFormat
+	}
+	if err := s.st.UpdateCompetition(comp); err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if spec.APIToken != "" {
+		if err := s.st.SetCompetitionToken(comp.ID, spec.APIToken); err != nil {
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	s.comp.InvalidateListCache(comp.ID)
+	s.audit(r, "competition.guide.apply", comp.ID, spec.GuideHash)
+	writeJSON(w, http.StatusOK, map[string]any{"competition": comp, "parsed": spec})
+}
+
+func (s *Server) handleCompetitionUsage(w http.ResponseWriter, r *http.Request) {
+	comp, err := s.st.GetCompetition(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "赛事不存在")
+		return
+	}
+	usage := s.comp.RequestUsage(comp.ID)
+	tasks, _ := s.st.ListTasks(comp.ProjectID, 1000)
+	taskCount, workerRequests, plannerRequests, tokens := 0, 0, 0, 0
+	for _, t := range tasks {
+		if t.Options.CompetitionID != comp.ID {
+			continue
+		}
+		taskCount++
+		workerRequests += t.AITurns
+		tokens += t.TokensTotal
+		if t.AITurns > 0 {
+			// Planner is one request per task; cached plans remove it in v3.3.
+			plannerRequests++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"competition_id": comp.ID,
+		"remote":         usage,
+		"remote_total":   usage.Total(),
+		"model": map[string]any{
+			"tasks": taskCount, "worker_requests": workerRequests,
+			"planner_requests_upper_bound":   plannerRequests,
+			"estimated_requests_upper_bound": workerRequests + plannerRequests,
+			"tokens_total":                   tokens,
+		},
+		"cache_ttl_seconds": int(s.comp.CacheTTL() / time.Second),
+	})
 }
 
 func fallbackText(v, def string) string {

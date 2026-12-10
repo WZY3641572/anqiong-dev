@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"anqiong/internal/competition"
 	"anqiong/internal/model"
 )
 
@@ -22,6 +23,7 @@ type autopilotState struct {
 	Done          int       `json:"done"`
 	Active        int       `json:"active"`
 	MaxConcurrent int       `json:"max_concurrent"`
+	RetryFailed   bool      `json:"retry_failed"`
 	StartedAt     time.Time `json:"started_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 	LastError     string    `json:"last_error,omitempty"`
@@ -48,6 +50,7 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 		MaxChallenges int  `json:"max_challenges"`
 		MaxConcurrent int  `json:"max_concurrent"`
 		StopOnFail    bool `json:"stop_on_fail"`
+		RetryFailed   bool `json:"retry_failed"`
 	}
 	_ = decode(r, &in)
 	if in.MaxChallenges < 0 {
@@ -66,6 +69,9 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "赛事不存在")
 		return
 	}
+	if spec := competition.ParseGuide(comp.GuideText); spec.MaxConcurrent > 0 && in.MaxConcurrent > spec.MaxConcurrent {
+		in.MaxConcurrent = spec.MaxConcurrent
+	}
 	challenges, err := s.st.ListChallenges(competitionID)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, err.Error())
@@ -73,9 +79,13 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	}
 	pending := 0
 	for _, ch := range challenges {
-		if ch.Status != model.ChallengeSolved {
-			pending++
+		if ch.Status == model.ChallengeSolved {
+			continue
 		}
+		if ch.Status == model.ChallengeFailed && !in.RetryFailed {
+			continue
+		}
+		pending++
 	}
 	if pending == 0 {
 		fail(w, http.StatusBadRequest, "没有待解题的题目")
@@ -98,7 +108,7 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	state := &autopilotState{
 		Running: true, Competition: competitionID, Total: len(challenges), Done: 0,
-		MaxConcurrent: in.MaxConcurrent, StartedAt: now, UpdatedAt: now,
+		MaxConcurrent: in.MaxConcurrent, RetryFailed: in.RetryFailed, StartedAt: now, UpdatedAt: now,
 	}
 	for _, ch := range challenges {
 		if ch.Status == model.ChallengeSolved {
@@ -112,7 +122,7 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	s.autosStop[competitionID] = cancel
 	s.autoMu.Unlock()
 
-	go s.runAutopilot(ctx, comp, state, in.MaxChallenges, in.MaxConcurrent, in.StopOnFail)
+	go s.runAutopilot(ctx, comp, state, in.MaxChallenges, in.MaxConcurrent, in.StopOnFail, in.RetryFailed)
 	writeJSON(w, http.StatusAccepted, state)
 }
 
@@ -145,7 +155,7 @@ func (s *Server) handleStopAutopilot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "running": running, "stopping": stopping})
 }
 
-func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, state *autopilotState, maxChallenges, maxConcurrent int, stopOnFail bool) {
+func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, state *autopilotState, maxChallenges, maxConcurrent int, stopOnFail, retryFailed bool) {
 	defer func() {
 		s.autoMu.Lock()
 		state.Running = false
@@ -161,6 +171,10 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	if maxConcurrent <= 0 {
 		maxConcurrent = 3
 	}
+	if err := s.comp.CheckGuideHealth(ctx, comp.ID); err != nil {
+		s.setAutoError(state, "VPN 健康检查失败，未启动任何题目: "+err.Error())
+		return
+	}
 	challenges, err := s.st.ListChallenges(comp.ID)
 	if err != nil {
 		s.setAutoError(state, "读取题目失败: "+err.Error())
@@ -168,9 +182,13 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	}
 	queue := make([]*model.CompetitionChallenge, 0, len(challenges))
 	for _, ch := range challenges {
-		if ch.Status != model.ChallengeSolved {
-			queue = append(queue, ch)
+		if ch.Status == model.ChallengeSolved {
+			continue
 		}
+		if ch.Status == model.ChallengeFailed && !retryFailed {
+			continue
+		}
+		queue = append(queue, ch)
 	}
 	type job struct {
 		ch   *model.CompetitionChallenge

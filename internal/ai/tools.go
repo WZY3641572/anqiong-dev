@@ -11,8 +11,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"anqiong/internal/competition"
 	"anqiong/internal/model"
 	"anqiong/internal/scan"
 )
@@ -22,6 +24,14 @@ type toolHandler func(ctx context.Context, args json.RawMessage) (string, bool, 
 type Registry struct {
 	defs     []map[string]any
 	handlers map[string]toolHandler
+
+	httpMu    sync.Mutex
+	httpCache map[string]httpCacheEntry
+}
+
+type httpCacheEntry struct {
+	at     time.Time
+	result string
 }
 
 func (r *Registry) Definitions() []map[string]any { return r.defs }
@@ -44,6 +54,57 @@ func (r *Registry) Execute(ctx context.Context, name, args string) (result strin
 	return handler(ctx, json.RawMessage(args))
 }
 
+const httpCacheTTL = 20 * time.Second
+
+func httpCacheKey(method, rawURL string, headers map[string]string) string {
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(method)
+	b.WriteString(" ")
+	b.WriteString(rawURL)
+	for _, k := range keys {
+		b.WriteString("\n")
+		b.WriteString(strings.ToLower(k))
+		b.WriteString(":")
+		b.WriteString(headers[k])
+	}
+	return b.String()
+}
+
+func (r *Registry) cachedHTTP(key string) (string, bool) {
+	r.httpMu.Lock()
+	defer r.httpMu.Unlock()
+	entry, ok := r.httpCache[key]
+	if !ok || time.Since(entry.at) > httpCacheTTL {
+		return "", false
+	}
+	return entry.result, true
+}
+
+func (r *Registry) storeHTTP(key, result string) {
+	r.httpMu.Lock()
+	defer r.httpMu.Unlock()
+	if len(r.httpCache) > 64 {
+		for k := range r.httpCache {
+			delete(r.httpCache, k)
+			if len(r.httpCache) <= 48 {
+				break
+			}
+		}
+	}
+	r.httpCache[key] = httpCacheEntry{at: time.Now(), result: result}
+}
+
+func (r *Registry) clearHTTPCache() {
+	r.httpMu.Lock()
+	r.httpCache = map[string]httpCacheEntry{}
+	r.httpMu.Unlock()
+}
+
 func toolDef(name, desc string, props map[string]any, required []string) map[string]any {
 	params := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
 	if len(required) > 0 {
@@ -58,7 +119,7 @@ func toolDef(name, desc string, props map[string]any, required []string) map[str
 }
 
 func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Task, logf func(level, format string, args ...any)) *Registry {
-	reg := &Registry{handlers: map[string]toolHandler{}}
+	reg := &Registry{handlers: map[string]toolHandler{}, httpCache: map[string]httpCacheEntry{}}
 	fetcher := scan.NewFetcher(scope, 8*time.Second, "quiet")
 	taskPorts, taskPortLimited := taskPortSet(task)
 	portAllowed := func(rawURL string) error {
@@ -391,6 +452,28 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		return "已阻断能力 " + c.Name, false, ""
 	}
 
+	reg.defs = append(reg.defs, toolDef("read_competition_guide",
+		"读取当前赛事的指南/准考证执行契约。返回 API 基址、并发上限、flag 格式、VPN 健康检查、地址生命周期和规则摘录；绝不会返回赛事 token。执行契约已注入上下文，只有需要核对完整规则时才调用，不要为了“先读一遍”额外发模型请求。",
+		map[string]any{}, nil))
+	reg.handlers["read_competition_guide"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		compID := strings.TrimSpace(task.Options.CompetitionID)
+		if compID == "" {
+			return "当前任务不是赛事任务，没有参赛指南。", false, ""
+		}
+		comp, err := r.st.GetCompetition(compID)
+		if err != nil {
+			return "读取赛事指南失败: " + err.Error(), false, ""
+		}
+		if strings.TrimSpace(comp.GuideText) == "" {
+			return "赛事未配置指南；只按题面、目标和 flag 格式执行。", false, ""
+		}
+		raw := comp.GuideText
+		if spec := competition.ParseGuide(raw); spec.APIToken != "" {
+			raw = strings.ReplaceAll(raw, spec.APIToken, "***")
+		}
+		return competition.GuideContract(comp.GuideText) + "\n\n指南原文（token 已脱敏，仅供理解）：\n" + truncate(raw, 6000), false, ""
+	}
+
 	reg.defs = append(reg.defs, toolDef("http_request", "对授权范围内 URL 发起 HTTP 请求。支持全方法（GET/HEAD/OPTIONS/POST/PUT/PATCH/DELETE）、自定义头、原始 body、base64 body 与 multipart 文件上传；Cookie 由会话 jar 自动保持。",
 		map[string]any{
 			"method":       map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}},
@@ -490,6 +573,20 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if len(body) > 64*1024 {
 			return "ERROR: 请求 body 超过 64KB", false, ""
 		}
+		cacheKey := ""
+		switch method {
+		case "GET", "HEAD", "OPTIONS":
+			if len(body) == 0 {
+				cacheKey = httpCacheKey(method, in.URL, headers)
+				if cached, ok := reg.cachedHTTP(cacheKey); ok {
+					return "[CACHE HIT 20s] 相同请求在 20 秒内已完成，未重复访问目标。\n" + cached, false, ""
+				}
+			}
+		default:
+			// Login/state-changing requests invalidate the short-lived read
+			// cache: a cached pre-login page must not be served after login.
+			reg.clearHTTPCache()
+		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		follow := true
@@ -516,7 +613,11 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			}
 			cookieText = "\n[cookie jar] " + strings.Join(lines, "; ")
 		}
-		return fmt.Sprintf("HTTP %d（%s）\n%s%s\n\n%s", resp.Status, resp.Duration.Round(time.Millisecond), header, cookieText, truncate(string(resp.Body), 12000)), false, ""
+		resultText := fmt.Sprintf("HTTP %d（%s）\n%s%s\n\n%s", resp.Status, resp.Duration.Round(time.Millisecond), header, cookieText, truncate(string(resp.Body), 12000))
+		if cacheKey != "" {
+			reg.storeHTTP(cacheKey, resultText)
+		}
+		return resultText, false, ""
 	}
 
 	reg.defs = append(reg.defs, toolDef("http_raw",
