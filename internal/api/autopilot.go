@@ -314,13 +314,16 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			if latest != nil && latest.Status == model.ChallengeSolved {
 				s.incAutoDone(state)
 				s.setAutoError(state, "")
+				// Winning approaches are worth propagating too: the next
+				// same-category challenge starts from the proven path.
+				s.recordCompetitionLesson(comp.ID, j.ch, id, true)
 			} else {
 				msg := "未拿到 flag 或未提交成功"
 				if latest != nil && latest.LastError != "" {
 					msg = latest.LastError
 				}
 				s.setAutoError(state, "「"+j.ch.Title+"」"+msg)
-				s.recordCompetitionLesson(comp.ID, j.ch, id)
+				s.recordCompetitionLesson(comp.ID, j.ch, id, false)
 				if stopOnFail {
 					for aid := range active {
 						s.engine.Stop(aid)
@@ -396,11 +399,12 @@ func (s *Server) incAutoDone(state *autopilotState) {
 
 var lessonFlagRE = regexp.MustCompile(`(?i)(FLAG|CTF|ACTF)\{[^}\s]{0,120}\}`)
 
-// recordCompetitionLesson stores one short, flag-free failure note per
-// challenge. The next challenge on the same competition gets it as
-// PromptExtra, so a category that already failed does not consume the same
-// tokens twice. Lessons are advisory; the guide and live evidence still win.
-func (s *Server) recordCompetitionLesson(compID string, ch *model.CompetitionChallenge, taskID string) {
+// recordCompetitionLesson stores one short, flag-free note per challenge —
+// both failures (what dead-ends to avoid) and successes (the proven path).
+// The next challenge on the same competition gets them as PromptExtra, so a
+// category does not consume the same tokens twice. Lessons are advisory; the
+// guide and live evidence still win.
+func (s *Server) recordCompetitionLesson(compID string, ch *model.CompetitionChallenge, taskID string, solved bool) {
 	if strings.TrimSpace(compID) == "" || ch == nil {
 		return
 	}
@@ -420,17 +424,40 @@ func (s *Server) recordCompetitionLesson(compID string, ch *model.CompetitionCha
 		detail = detail[:220] + "…"
 	}
 	if detail == "" {
-		detail = "未产出一句话结论"
+		if solved {
+			detail = "flag 提交成功（任务未留存结论）"
+		} else {
+			detail = "未产出一句话结论"
+		}
+	}
+	if !solved {
+		// Drop the engine's boilerplate stop reasons; they carry no reuse value.
+		for _, noise := range []string{
+			"连续 4 次重复同一个动作且没有新增证据，已停止该路径；建议人工换攻击面或补充前置能力。",
+			"连续 10 轮工具调用没有产生新的证据，已停止该路径；建议人工换攻击面或补充前置能力。",
+			"已达到模型请求预算",
+			"已达到 token 预算",
+			"已达到时间预算",
+		} {
+			detail = strings.TrimSpace(strings.Replace(detail, noise, "", 1))
+		}
+		if detail == "" {
+			detail = "预算耗尽或重复动作止损，未拿到 flag"
+		}
 	}
 	category := strings.TrimSpace(ch.Category)
 	if category == "" {
 		category = "未分类"
 	}
-	entry := fmt.Sprintf("- [%s] %s：%s", category, ch.Title, detail)
-	prefix := "- [" + category + "] " + ch.Title + "："
+	mark := "✗"
+	if solved {
+		mark = "✓"
+	}
+	entry := fmt.Sprintf("- [%s] %s（%s）：%s", category, ch.Title, mark, detail)
+	prefix := "- [" + category + "] " + ch.Title + "（" + mark + "）："
 	replaced := false
 	for i, line := range lines {
-		if strings.HasPrefix(line, prefix) {
+		if strings.HasPrefix(line, prefix) || strings.HasPrefix(line, "- ["+category+"] "+ch.Title+"（") {
 			lines[i] = entry
 			replaced = true
 			break
@@ -444,3 +471,4 @@ func (s *Server) recordCompetitionLesson(compID string, ch *model.CompetitionCha
 	}
 	_ = s.st.SetSetting(key, strings.Join(lines, "\n"))
 }
+

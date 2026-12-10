@@ -697,7 +697,7 @@ func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *mode
 		extra = append(extra, pb)
 	}
 	if lessons := s.competitionLessons(comp.ID); lessons != "" {
-		extra = append(extra, "【本赛事已失败路径（不要重复；换攻击面或换入口）】\n"+lessons)
+		extra = append(extra, "【本赛事已验证路径（✓=已成功可复用，✗=已失败勿重踩；均不保证本题适用，以实时证据为准）】\n"+lessons)
 	}
 	if len(extra) > 0 {
 		opts.PromptExtra = strings.Join(extra, "\n\n")
@@ -867,6 +867,31 @@ func fallbackText(v, def string) string {
 		return def
 	}
 	return strings.TrimSpace(v)
+}
+
+// handleGetGuide returns the parsed ticket spec without the token, plus the
+// exact contract the solver injects. A 404 here previously looked like a
+// missing feature because the route only existed for POST.
+func (s *Server) handleGetGuide(w http.ResponseWriter, r *http.Request) {
+	comp, err := s.st.GetCompetition(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, "赛事不存在")
+		return
+	}
+	if strings.TrimSpace(comp.GuideText) == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"parsed": nil, "contract": "", "has_guide": false})
+		return
+	}
+	spec := competition.ParseGuide(comp.GuideText)
+	// The parsed spec never carries the token (json:"-"), but the raw hash
+	// confirms which version of the ticket is live.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"parsed":     spec,
+		"contract":   competition.GuideContract(comp.GuideText),
+		"has_guide":  true,
+		"guide_hash": spec.GuideHash,
+		"updated_at": comp.UpdatedAt,
+	})
 }
 
 func boolPtr(v bool) *bool { return &v }
