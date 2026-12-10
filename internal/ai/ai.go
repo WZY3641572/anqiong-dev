@@ -287,6 +287,11 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	seenEvidence := map[string]bool{}
 	staleRounds := 0
 	nudged := false
+	// 3.5: a repeated action means one attack surface is exhausted, not that the
+	// challenge is unsolvable. Each rotation switches technique category and the
+	// task only ends after several rotations produce nothing.
+	rotations := 0
+	maxRotations := 4
 	for turns < maxTurns {
 		if ctx.Err() != nil {
 			return finalSummary, stats, ctx.Err()
@@ -340,25 +345,33 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			attemptKey := name + "\x00" + args
 			attempts[attemptKey]++
 			budgetNote := ""
-			if attempts[attemptKey] >= 2 {
-				// Two identical actions with an identical answer are pure waste.
-				// Keep a third attempt only when the target actually changed its
-				// response (a retry after a 5xx is legitimate).
-				budgetNote = "重复同一个动作且响应没有变化，已停止该路径；建议换攻击面或补充前置能力。"
-				if attempts[attemptKey] >= 4 {
-					finalSummary = "连续 4 次重复同一个动作且没有新增证据，已停止该路径；建议人工换攻击面或补充前置能力。"
-					logf("warn", "重复动作止损：%s", name)
+			if attempts[attemptKey] >= 2 && name != "submit_flag" && name != "finish" {
+				rotations++
+				if rotations > maxRotations {
+					finalSummary = "已轮换全部攻击面且无新增证据，收题；建议人工补充前置能力。"
+					logf("warn", "攻击面轮换耗尽：%s", task.Name)
 					break
 				}
+				budgetNote = rotationHint(rotations)
 			}
 			logf("ai", "调用工具 %s", name)
 			result, done, summary := registry.Execute(ctx, name, args)
 			if attempts[attemptKey] >= 2 {
 				prev, ok := lastResult[attemptKey]
 				if ok && prev == result {
-					finalSummary = budgetNote
-					logf("warn", "同动作同响应止损：%s", name)
-					break
+					// Same call, byte-identical answer: pause this path, but keep
+					// the task alive with a mandated surface change. 3.4.5 ended
+					// the whole task here and lost 088/055/063/042 with budget
+					// still available.
+					if budgetNote == "" {
+						rotations++
+					}
+					logf("warn", "同动作同响应，切换攻击面（第 %d 次）：%s", rotations, name)
+					if rotations > maxRotations {
+						finalSummary = "连续重复同一动作且无新证据，已轮换全部攻击面，收题；建议人工补充前置能力。"
+						break
+					}
+					budgetNote = rotationHint(rotations)
 				}
 			}
 			lastResult[attemptKey] = result
@@ -390,6 +403,11 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				"tool": name, "args": truncate(eventArgs, 800), "result": truncate(result, 1600),
 			}})
 			logf("ai", "工具 %s 返回 %d 字节", name, len(result))
+			if budgetNote != "" && !done {
+				// Inject the surface-change order in-band so the next request
+				// already sees it; without this the model just repeats again.
+				messages = append(messages, ChatMessage{Role: "user", Content: budgetNote})
+			}
 			if done {
 				break
 			}
@@ -401,16 +419,16 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		// challenge that was already 14 turns in, because usage was only
 		// written when the task ended.
 		_ = r.st.SetTaskUsage(task.ID, stats.PromptTokens, stats.CompletionTokens, stats.TotalTokens, turns, toolCalls)
-		if staleRounds >= 6 && !nudged {
+		if staleRounds >= 5 && !nudged {
 			nudged = true
 			messages = append(messages, ChatMessage{
 				Role:    "user",
-				Content: "最近 6 轮工具调用没有产生新的证据。停止重复同一路径：换一个入口、换一个参数、换一个漏洞类，或直接基于已取得的响应构造利用。若已确认不可达，直接输出结论，不要继续空转。",
+				Content: "最近 5 轮工具调用没有产生新的证据。停止重复同一路径：换一个入口、换一个参数、换一个漏洞类，或直接基于已取得的响应构造利用。若已确认不可达，直接声明该面排除并进入下一个攻击面。",
 			})
 			logf("warn", "连续 %d 轮无新证据，已注入换路提示", staleRounds)
 		}
-		if staleRounds >= 10 {
-			finalSummary = "连续 10 轮工具调用没有产生新的证据，已停止该路径；建议人工换攻击面或补充前置能力。"
+		if staleRounds >= 16 {
+			finalSummary = "连续 16 轮工具调用没有产生新的证据，已收题；建议人工换攻击面或补充前置能力。"
 			logf("warn", "连续无新证据止损：%s", task.Name)
 			break
 		}
@@ -437,6 +455,22 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		finalSummary = "智能体未返回结论，请检查模型配置或人工复核资产与漏洞数据。"
 	}
 	return finalSummary, stats, nil
+}
+
+// rotationHint returns a concrete order to change attack surface instead of
+// retrying the same request. Categories are ordered so consecutive rotations
+// cover genuinely different techniques rather than synonyms of the last one.
+func rotationHint(n int) string {
+	surfaces := []string{
+		"认证与会话：默认/弱口令、用户名枚举、JWT 算法混淆或未校验签名、Cookie/会话伪造、越权 IDOR",
+		"注入类：SQLi（报错/布尔/时间盲注）、NoSQL 注入、命令注入、LDAP/XPath 注入、SSTI（按引擎选 payload）",
+		"文件与路径：任意文件读取/路径穿越、文件上传绕过（后缀/MIME/魔术字节/解析竞争）、备份与源码泄露",
+		"服务端请求与实体：SSRF（含 gopher 打内网）、XXE（外部实体/盲 XXE）、开放重定向、请求走私",
+		"反序列化与表达式：PHP/Java/Python 反序列化链、SpEL/OGNL 表达式注入、模板沙箱逃逸",
+		"业务与逻辑：价格/数量篡改、验证码复用、并发竞争、支付回调伪造、邀请与积分滥用、调试接口残留",
+	}
+	idx := (n - 1) % len(surfaces)
+	return fmt.Sprintf("【强制换攻击面 · 第 %d 次】当前路径已判定为无效重复，禁止再发送相同请求。立刻切换到：%s。先用一条最小探测验证该面是否存在；存在则按「探测→验证→利用→取 flag」推进，不存在就明确声明该面排除并进入下一个面。不要重复已排除的动作。", n, surfaces[idx])
 }
 
 // formatAttempts renders durable tool history for the planner and worker.

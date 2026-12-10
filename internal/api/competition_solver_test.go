@@ -30,7 +30,7 @@ func TestTargetPortOptionsUsesTicketPort(t *testing.T) {
 func TestChallengeBudgetsShrinkWithDeadline(t *testing.T) {
 	full := model.TaskOptions{}
 	setChallengeBudgetsWithDeadline(&full, 300, 0)
-	if full.TokenBudget != 600_000 || full.MaxModelRequests != 26 {
+	if full.TokenBudget != 900_000 || full.MaxModelRequests != 32 {
 		t.Fatalf("full budget=%+v", full)
 	}
 	tight := model.TaskOptions{}

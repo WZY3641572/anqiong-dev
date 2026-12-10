@@ -284,19 +284,23 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				}
 				s.setAutoError(state, "启动「"+ch.Title+"」失败: "+errMsg)
 				consecutiveStartFails++
-				// A start that fails is one remote request wasted. Three in a
-				// row means the evaluation service is down or the ticket is
-				// stale — draining the queue here once burned 104 start calls
-				// in the 62387 run before the service finished provisioning.
-				if consecutiveStartFails >= 3 {
+				// A start that fails is one remote request wasted, but three in a
+				// row is still too small a sample to throw the queue away. 3.4.5
+				// drained the whole queue on three errors; 3.5 keeps the challenge
+				// at the head, pauses a minute, and only gives up on a long,
+				// clearly systemic streak.
+				if consecutiveStartFails >= 12 {
+					s.setAutoError(state, "连续 12 次启动失败，判定赛事服务不可用，停止派题: "+errMsg)
 					queue = nil
 					return
 				}
+				queue = append([]*model.CompetitionChallenge{ch}, queue...)
+				backpressureUntil = time.Now().Add(60 * time.Second)
 				if stopOnFail {
 					queue = nil
 					return
 				}
-				continue
+				return
 			}
 			consecutiveStartFails = 0
 			active[task.ID] = &job{ch: ch, task: task}
@@ -317,7 +321,26 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		}
 		fill()
 		if len(active) == 0 {
-			break
+			// An empty active set is only terminal when nothing is left to try.
+			// 3.4.5 broke out of the loop here unconditionally, so any early
+			// return from fill() — 45s backpressure, a transient start error, or
+			// the 4-minute guard — silently ended the run with a full queue.
+			// That is exactly how 62387 stopped twice (19:38 and 20:59) with 28
+			// challenges still pending.
+			if len(queue) == 0 {
+				return
+			}
+			if left := remainingNow(); remaining > 0 && left < 3*time.Minute {
+				s.setAutoError(state, "赛程剩余不足 3 分钟，停止派题")
+				return
+			}
+			select {
+			case <-ctx.Done():
+				s.setAutoError(state, "自动解题已停止")
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
 		}
 		finished := make([]string, 0, len(active))
 		for id := range active {

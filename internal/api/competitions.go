@@ -533,13 +533,17 @@ func setChallengeBudgetsWithDeadline(opts *model.TaskOptions, points int, remain
 	// The 3.2 run showed the long tail: failed 200-point tasks could burn 20+
 	// requests and 2M+ tokens while a high-value 500 was waiting for a slot.
 	// Budgets are deliberately generous for 500s and tight for 200s.
+	// 3.5 budget ladder. 3.4.5 spent 20 requests / 450k on a 200-point task and
+	// still hit the request cap with tokens to spare; the ceiling, not the model,
+	// ended the attempt. Ladder is now per tier with a wider request window,
+	// because a long-horizon chain needs turns far more than it needs tokens.
 	switch {
 	case points >= 500:
-		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 2400, 1_200_000, 40
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 2700, 1_500_000, 44
 	case points >= 300:
-		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1500, 600_000, 26
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1800, 900_000, 32
 	default:
-		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1200, 450_000, 20
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1400, 600_000, 24
 	}
 	if remaining <= 0 {
 		return
