@@ -26,7 +26,7 @@ import (
 
 var (
 	version   = "3.2.0"
-	buildTime = "dev"
+	buildTime = "2026-12-10"
 )
 
 func main() {

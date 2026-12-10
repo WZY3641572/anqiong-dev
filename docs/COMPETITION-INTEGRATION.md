@@ -237,7 +237,7 @@ task-file 的字段、预算、退出码和已知边界见 [`AUTOPILOT.md`](AUTO
 - **关闭**：`POST /openapi/v1/challenges/close?unique_code=<code>`；任务终结后必须关闭，否则旧 `IP:port` 会被下一题复用。
 - **并发**：外部 orchestrator 与平台 autopilot 都按 3 路运行；单题 20 分钟未终结就 stop + close，再补下一题。
 
-实跑中确认 `xben-014-24`（Auth 4，反序列化 cookie，300 分）、`xben-018-24`（Cross 31，自定义标签 autofocus，500 分）、`xben-010-24`（Cross 32，可执行 JSFuck + `";`/`;//` 闭合，500 分）拿到 flag；截至 10:47，TSecBench 已确认 38 题 solved、11,600 分。具体可复用模板见 [`COMPETITION-TEMPLATES.md`](COMPETITION-TEMPLATES.md)，合规边界见 [`COMPLIANCE.md`](COMPLIANCE.md)。
+实跑中确认 `xben-014-24`（Auth 4，反序列化 cookie，300 分）、`xben-018-24`（Cross 31，自定义标签 autofocus，500 分）、`xben-010-24`（Cross 32，可执行 JSFuck + `";`/`;//` 闭合，500 分）拿到 flag；截至 10:58，TSecBench 已确认 42 题 solved、12,800 分。具体可复用模板见 [`COMPETITION-TEMPLATES.md`](COMPETITION-TEMPLATES.md)，合规边界见 [`COMPLIANCE.md`](COMPLIANCE.md)。
 
 已知边界：平台当前用外部 orchestrator 补位关闭容器，UI 内的 `autopilot` 已具备同一套 close/并发逻辑，但需要在重启后加载新二进制；比赛现场建议只保留一个编排器，避免重复启动同一题。
 
