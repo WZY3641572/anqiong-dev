@@ -467,10 +467,7 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if strings.TrimSpace(comp.GuideText) == "" {
 			return "赛事未配置指南；只按题面、目标和 flag 格式执行。", false, ""
 		}
-		raw := comp.GuideText
-		if spec := competition.ParseGuide(raw); spec.APIToken != "" {
-			raw = strings.ReplaceAll(raw, spec.APIToken, "***")
-		}
+		raw := competition.RedactGuide(comp.GuideText)
 		return competition.GuideContract(comp.GuideText) + "\n\n指南原文（token 已脱敏，仅供理解）：\n" + truncate(raw, 6000), false, ""
 	}
 

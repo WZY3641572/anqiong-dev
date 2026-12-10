@@ -70,6 +70,10 @@ func TestParseGuidePrefersBenchmarkBaseAndContract(t *testing.T) {
 	if strings.Contains(contract, spec.APIToken) {
 		t.Fatal("contract leaked token")
 	}
+	redacted := RedactGuide(sampleTicket)
+	if strings.Contains(redacted, spec.APIToken) || !strings.Contains(redacted, "***") {
+		t.Fatal("redacted guide still leaks token")
+	}
 	if !strings.Contains(contract, "最多 3") || !strings.Contains(contract, "复用") {
 		t.Fatalf("contract = %s", contract)
 	}

@@ -287,6 +287,18 @@ func ApplyGuide(d *model.CompetitionDraft, spec *GuideSpec) {
 	}
 }
 
+// RedactGuide removes the actual ticket token before the guide is sent to an
+// external model or shown in a tool result. The platform still owns the secret
+// in the database and injects it only into competition API requests.
+func RedactGuide(text string) string {
+	spec := ParseGuide(text)
+	out := text
+	if spec.APIToken != "" {
+		out = strings.ReplaceAll(out, spec.APIToken, "***")
+	}
+	return out
+}
+
 // GuideContract is the safe, compact contract included in every solver prompt.
 // It intentionally never contains the token; the platform owns API credentials.
 func GuideContract(text string) string {

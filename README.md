@@ -45,7 +45,7 @@
 | 漏洞复核 | 独立复核状态（未复核 / 已独立验证 / 本轮未复现 / 待补证）、复核说明与复核人/时间留痕；高危确认闸门、复核请求/响应/负对照副本、待复核队列；报告输出复核计数与逐条结论 |
 | 外部模板 | Nuclei JSONL 适配器（安装后可选启用） |
 | AI 智能体 | OpenAI 兼容接口；Planner / Executor / Summarizer 角色路由；多模型顺序失败切换；Planner 只读前置规划并落库 `intents` + Worker 工具执行；动作工具 `http_request/port_scan/path_scan/run_checks/record_finding` 带 `intent_id`，工具级能力闸门强制启动意图；3.1 增加 `exec_command`、文件读写、`scope_check`、HTTP 全方法/原始重放/multipart/cookie jar；持久 `task_attempts` 防止重启后重复失败路径 |
-| 赛事域（3.2.0） | 外部赛事接入：AI 对话读取准考证/参赛指南/VPN 配置，自动建赛事项目、适配 OpenVPN/WireGuard（只路由赛事网段）、按通用 REST/CTFd/TSecBench 适配器同步题目/启动容器/关闭容器、单题或最多 3 路并发 AI 解题、提交 flag；新增无头 `autopilot`、8 小时/2M token 预算、动态目标导入、任务级断点续跑、开卷题面与赛事网络范围预检；见 `docs/COMPETITION-INTEGRATION.md`、`docs/AUTOPILOT.md`、`docs/COMPETITION-TEMPLATES.md`、`docs/COMPLIANCE.md` |
+| 赛事域（3.3.0） | 外部赛事接入：AI 对话读取准考证/参赛指南/VPN 配置，自动建赛事项目、适配 OpenVPN/WireGuard（只路由赛事网段）、按通用 REST/CTFd/TSecBench 适配器同步题目/启动容器/关闭容器、单题或最多 3 路并发 AI 解题、提交 flag；3.3 增加指南确定性解析、API 用量/缓存、模型请求预算、Planner 缓存与 HTTP 读缓存；见 `docs/AGENT-V3.3.md`、`docs/COMPETITION-INTEGRATION.md`、`docs/AUTOPILOT.md`、`docs/COMPETITION-TEMPLATES.md`、`docs/COMPLIANCE.md` |
 | 研究状态 | `facts` 事实版本（observed/verified/refuted/stale）、`capabilities` 能力（active/blocked/expired）与 `intents` 意图（planned/blocked/running/done/failed/abandoned）；失效能力自动阻断 Planner 假设，动作工具拒绝未启动意图；项目「研究状态」页展示事实/能力/意图；见 `docs/USER-GUIDE.md` |
 | 实时协同 | SSE 日志、进度、漏洞、报告事件；任务停止 / 复测 / 重新研判 |
 | 利用链闭环 | 中高危确认自动开链，0→6 深度记录 payload/证据/结论；blocked 需 ≥3 变体，open 链阻断交付，连续无打穿提示止损；见 `docs/CHAIN.md` |

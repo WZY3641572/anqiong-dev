@@ -694,7 +694,7 @@ func competitionSituation(comp *model.Competition, ch *model.CompetitionChalleng
 	}
 	if comp != nil && comp.GuideText != "" {
 		b.WriteString(competition.GuideContract(comp.GuideText))
-		b.WriteString("\n指南原文（仅供理解规则，平台已代替你执行 API 调用）：\n" + truncate(comp.GuideText, 1800) + "\n")
+		b.WriteString("\n指南原文（token 已脱敏，仅供理解规则；平台已代替你执行 API 调用）：\n" + truncate(competition.RedactGuide(comp.GuideText), 1800) + "\n")
 	}
 	return b.String()
 }
