@@ -360,6 +360,9 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			finalSummary = strings.TrimSpace(msg.Content)
 			break
 		}
+		// turnNotes 收集本回合要追加的提示，等所有 tool 响应写完后统一追加。
+		// 直接插在 tool 响应之间会破坏 tool_call 配对，部分 endpoint 直接返回 400。
+		var turnNotes []string
 		for _, call := range msg.ToolCalls {
 			toolCalls++
 			stats.ToolCalls = toolCalls
@@ -450,7 +453,9 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			logf("ai", "工具 %s 返回 %d 字节", name, len(result))
 			// 确定性 flag 捕获：不依赖模型自觉。实测有一道题已经拿到 flag，
 			// 模型继续探索后直接以散文收尾，flag 从未进入事实库，等于白做。
-			if name != "submit_flag" {
+			// 只从目标响应里抓 flag。内部检索类工具会回放项目里其他题的历史结论，
+			// 从那里抓会把别的题的 flag 当成本题战果（赛事里就是一次浪费的提交）。
+			if name == "http_request" || name == "http_raw" || name == "run_checks" {
 				for _, fl := range extractFlagStrings(result) {
 					if seenFlags[fl] {
 						continue
@@ -467,17 +472,19 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 						CreatedBy:  "harness",
 					})
 					directive := "【harness 已捕获 flag】" + fl + "。如果这是本题 flag：赛事模式下立即调用 submit_flag 提交；普通任务调用 finish 并在结论里原文引用。不要再继续无意义的探测。"
-					messages = append(messages, ChatMessage{Role: "user", Content: directive})
+					turnNotes = append(turnNotes, directive)
 				}
 			}
 			if budgetNote != "" && !done {
-				// Inject the surface-change order in-band so the next request
-				// already sees it; without this the model just repeats again.
-				messages = append(messages, ChatMessage{Role: "user", Content: budgetNote})
+				// 换面/重规划指令也延后到本回合 tool 响应写完再追加。
+				turnNotes = append(turnNotes, budgetNote)
 			}
 			if done {
 				break
 			}
+		}
+		for _, note := range turnNotes {
+			messages = append(messages, ChatMessage{Role: "user", Content: note})
 		}
 		if finalSummary != "" {
 			break
