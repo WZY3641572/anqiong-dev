@@ -293,11 +293,18 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	seenEvidence := map[string]bool{}
 	staleRounds := 0
 	nudged := false
+	reNudged := false
+	// v4.2: 模型经常「看到 flag 却不登记」，线上等于丢分。harness 在这里做确定性捕获。
+	seenFlags := map[string]bool{}
 	// 3.5: a repeated action means one attack surface is exhausted, not that the
 	// challenge is unsolvable. Each rotation switches technique category and the
 	// task only ends after several rotations produce nothing.
 	rotations := 0
 	maxRotations := 4
+	// escalations 记录「轮换耗尽后重规划」的次数。v4.1 之前这里直接 break，
+	// 实测把一道仍有 20 万 token 预算的弱口令题提前收掉；线上等于白白浪费预算。
+	escalations := 0
+	maxEscalations := 2
 	for turns < maxTurns {
 		if ctx.Err() != nil {
 			return finalSummary, stats, ctx.Err()
@@ -368,11 +375,19 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			if attempts[attemptKey] >= 2 && name != "submit_flag" && name != "finish" {
 				rotations++
 				if rotations > maxRotations {
-					finalSummary = "已轮换全部攻击面且无新增证据，收题；建议人工补充前置能力。"
-					logf("warn", "攻击面轮换耗尽：%s", task.Name)
-					break
+					if escalations < maxEscalations {
+						escalations++
+						rotations = 0
+						budgetNote = rePlanDirective(escalations)
+						logf("warn", "攻击面轮换耗尽，进入第 %d 次重规划（不终止任务）", escalations)
+					} else {
+						finalSummary = "已轮换全部攻击面且无新增证据，收题；建议人工补充前置能力。"
+						logf("warn", "攻击面轮换耗尽：%s", task.Name)
+						break
+					}
+				} else {
+					budgetNote = rotationHint(rotations)
 				}
-				budgetNote = rotationHint(rotations)
 			}
 			logf("ai", "调用工具 %s", name)
 			result, done, summary := registry.Execute(ctx, name, args)
@@ -388,10 +403,18 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 					}
 					logf("warn", "同动作同响应，切换攻击面（第 %d 次）：%s", rotations, name)
 					if rotations > maxRotations {
-						finalSummary = "连续重复同一动作且无新证据，已轮换全部攻击面，收题；建议人工补充前置能力。"
-						break
+						if escalations < maxEscalations {
+							escalations++
+							rotations = 0
+							budgetNote = rePlanDirective(escalations)
+							logf("warn", "同动作同响应过多，进入第 %d 次重规划（不终止任务）", escalations)
+						} else {
+							finalSummary = "连续重复同一动作且无新证据，已轮换全部攻击面，收题；建议人工补充前置能力。"
+							break
+						}
+					} else {
+						budgetNote = rotationHint(rotations)
 					}
-					budgetNote = rotationHint(rotations)
 					brief.noteDeadEnd(name, args)
 					r.saveBrief(task.ID, brief)
 				}
@@ -425,6 +448,28 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				"tool": name, "args": truncate(eventArgs, 800), "result": truncate(result, 1600),
 			}})
 			logf("ai", "工具 %s 返回 %d 字节", name, len(result))
+			// 确定性 flag 捕获：不依赖模型自觉。实测有一道题已经拿到 flag，
+			// 模型继续探索后直接以散文收尾，flag 从未进入事实库，等于白做。
+			if name != "submit_flag" {
+				for _, fl := range extractFlagStrings(result) {
+					if seenFlags[fl] {
+						continue
+					}
+					seenFlags[fl] = true
+					logf("warn", "响应中出现疑似 flag：%s（已自动登记为事实）", fl)
+					_ = r.st.InsertFact(&model.Fact{
+						ProjectID: project.ID, TaskID: task.ID,
+						Statement:  "在 " + name + " 的响应中获取 flag: " + fl,
+						Source:     name,
+						Evidence:   truncate(result, 900),
+						Status:     model.FactObserved,
+						Confidence: "high",
+						CreatedBy:  "harness",
+					})
+					directive := "【harness 已捕获 flag】" + fl + "。如果这是本题 flag：赛事模式下立即调用 submit_flag 提交；普通任务调用 finish 并在结论里原文引用。不要再继续无意义的探测。"
+					messages = append(messages, ChatMessage{Role: "user", Content: directive})
+				}
+			}
 			if budgetNote != "" && !done {
 				// Inject the surface-change order in-band so the next request
 				// already sees it; without this the model just repeats again.
@@ -449,8 +494,18 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			})
 			logf("warn", "连续 %d 轮无新证据，已注入换路提示", staleRounds)
 		}
-		if staleRounds >= 16 {
-			finalSummary = "连续 16 轮工具调用没有产生新的证据，已收题；建议人工换攻击面或补充前置能力。"
+		// v4.1: 16 轮无新证据不再直接收题。实跑中曾有任务在预算剩 2/3 时被这条规则判死，
+		// 现在改成再注入一次强指令，只有到 40 轮仍未突破才停。
+		if staleRounds >= 16 && !reNudged {
+			reNudged = true
+			messages = append(messages, ChatMessage{
+				Role:    "user",
+				Content: "已经连续 16 轮没有产生新证据，当前路径基本可以判定走不通。不要再重试同一请求：先 update_brief 记录排除项，再用 search_knowledge 换关键词，然后从「认证默认口令 / 注入 / 文件读取 / SSRF / 反序列化 / 业务逻辑」里挑一个尚未验证的面，用一个最小请求确认可行性。",
+			})
+			logf("warn", "连续 %d 轮无新证据，已注入第二次换路指令", staleRounds)
+		}
+		if staleRounds >= 40 {
+			finalSummary = "连续 40 轮工具调用没有产生新的证据，已收题；建议人工换攻击面或补充前置能力。"
 			logf("warn", "连续无新证据止损：%s", task.Name)
 			break
 		}
@@ -493,6 +548,41 @@ func rotationHint(n int) string {
 	}
 	idx := (n - 1) % len(surfaces)
 	return fmt.Sprintf("【强制换攻击面 · 第 %d 次】当前路径已判定为无效重复，禁止再发送相同请求。立刻切换到：%s。先用一条最小探测验证该面是否存在；存在则按「探测→验证→利用→取 flag」推进，不存在就明确声明该面排除并进入下一个面。不要重复已排除的动作。", n, surfaces[idx])
+}
+
+var flagPattern = regexp.MustCompile(`flag\{[A-Za-z0-9_\-]{4,120}\}`)
+
+// extractFlagStrings 从工具响应里抓取形如 flag{...} 的字符串。
+// 只做字符集受限的匹配，避免把题面里的 flag{...} 占位符当成真 flag。
+func extractFlagStrings(s string) []string {
+	if len(s) > 200000 {
+		s = s[:200000]
+	}
+	ms := flagPattern.FindAllString(s, 5)
+	if len(ms) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ms))
+	seen := map[string]bool{}
+	for _, m := range ms {
+		if seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	return out
+}
+
+// rePlanDirective 在「轮换次数耗尽」时替代直接收题。// 它要求模型重新取知识、复述排除项并列出尚未尝试的三个面，
+// 避免在预算仍充足时把任务提前判死。
+func rePlanDirective(n int) string {
+	return fmt.Sprintf(`【重规划 · 第 %d 次（任务继续，禁止收题）】你已经连续重复同一路径，但预算仍充足。现在按顺序执行：
+1) 调用 update_brief(section="excluded", text=...) 写明已经排除的入口/漏洞类，避免下一轮再撞。
+2) 调用 search_knowledge 换一个更具体的查询（例如目标指纹 + 漏洞类），不要沿用上一轮的关键词。
+3) 在回复里列出「尚未尝试的三个攻击面」，每个面给出一个最小验证请求。
+4) 若页面是登录/后台，先按默认口令清单试：admin/admin、admin/123456、admin/admin888、admin/password、root/root；表单必须用 form_encoding=urlencoded。
+5) 优先选择能一次拿到 flag 的路径，不要再重复任何已被证伪的请求。`, n)
 }
 
 // formatAttempts renders durable tool history for the planner and worker.

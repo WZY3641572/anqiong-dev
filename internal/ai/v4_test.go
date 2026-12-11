@@ -185,3 +185,14 @@ func TestHTTPRequestFormURLEncoded(t *testing.T) {
 		t.Fatalf("content-type = %q, want urlencoded", gotCT)
 	}
 }
+
+func TestExtractFlagStrings(t *testing.T) {
+	in := `响应: flag{bench_weak_cred_dcb20f7b} 以及占位符 flag{...} 和非法 flag{a b}`
+	got := extractFlagStrings(in)
+	if len(got) != 1 || got[0] != "flag{bench_weak_cred_dcb20f7b}" {
+		t.Fatalf("extractFlagStrings = %v, want only the real flag", got)
+	}
+	if len(extractFlagStrings("no flag here")) != 0 {
+		t.Fatal("should not match plain text")
+	}
+}
