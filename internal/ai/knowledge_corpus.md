@@ -159,6 +159,22 @@
 
 陷阱：`X-Forwarded-For` 可能被多层代理覆盖；逻辑漏洞要多请求几次确认幂等性。
 
+## 弱口令与默认口令
+
+识别：登录框、后台入口、运维/中间件管理页（`/admin`、`/login`、phpMyAdmin、Druid、Actuator）。
+
+探测：先按默认口令清单顺序试，不要一上来就写字典：`admin/admin`、`admin/123456`、`admin/admin888`、`admin/password`、`admin/P@ssw0rd`、`admin/12345678`、`root/root`、`test/test`、`guest/guest`。
+
+编码：HTML `<form method=post>` 必须用 `application/x-www-form-urlencoded`（工具里传 `form` 字段）；只有前端是 fetch/axios 发 JSON 时才用 JSON body，编码错了会一直「登录失败」。
+
+验证：成功通常是 302 + `Set-Cookie`；返回同一页面且 Content-Length 不变即失败。
+
+利用：进入后台后找用户管理、系统设置、备份导出页取密钥；同源其他端口可再试同一组口令。
+
+取 flag：后台首页、系统设置、备份/导出页。
+
+陷阱：口令试错可能触发锁定，单账号控制在 5 次内；不要把一个目标泄漏的口令直接套到另一个目标，先确认是否同一套系统。
+
 ## XSS 与后台机器人
 
 识别：搜索回显、留言、个人资料、反馈表单；题目提到「管理员会访问你的链接」。

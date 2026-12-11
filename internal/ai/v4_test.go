@@ -1,9 +1,17 @@
 package ai
 
 import (
+	"context"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"anqiong/internal/events"
+	"anqiong/internal/model"
+	"anqiong/internal/scan"
+	"anqiong/internal/store"
 )
 
 func TestSearchKnowledgeFindsRightCard(t *testing.T) {
@@ -19,6 +27,7 @@ func TestSearchKnowledgeFindsRightCard(t *testing.T) {
 		{"反序列化 phpggc", "反序列化"},
 		{"路径穿越 读 /etc/passwd", "路径穿越"},
 		{"越权 IDOR 遍历 order_id", "越权"},
+		{"弱口令 登录 默认口令 运维后台 admin", "弱口令"},
 	}
 	for _, c := range cases {
 		got := searchKnowledge(c.query, 3)
@@ -128,5 +137,51 @@ func TestCondenseHistoryKeepsTailAndActions(t *testing.T) {
 	}
 	if len(out[1].Content) > 6000 {
 		t.Fatalf("checkpoint too large: %d bytes", len(out[1].Content))
+	}
+}
+
+// TestHTTPRequestFormURLEncoded 防止回归：传统表单必须默认 urlencoded，
+// 否则服务端读不到 username/password（曾导致弱口令题被判失败）。
+func TestHTTPRequestFormURLEncoded(t *testing.T) {
+	var gotUser, gotPass, gotCT string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		gotUser = r.PostFormValue("username")
+		gotPass = r.PostFormValue("password")
+		gotCT = r.Header.Get("Content-Type")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	project := &model.Project{ID: "p1", Name: "表单编码", Authorized: true, Targets: []string{srv.URL}, MandateStrength: "active", AuthorizationBasis: "LAB"}
+	task := &model.Task{ID: "t1", Name: "表单", Mode: "ai"}
+	in := &model.Intent{ProjectID: "p1", TaskID: "t1", Title: "登录", Action: "POST /login", Status: model.IntentPlanned}
+	if err := st.InsertIntent(in); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := scan.NewScope(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st, hub: events.NewHub()}
+	reg := r.tools(scope, project, task, func(level, format string, args ...any) {})
+	if out, _, _ := reg.Execute(context.Background(), "start_intent", `{"id":"`+in.ID+`"}`); strings.Contains(out, "ERROR") {
+		t.Fatalf("start_intent: %s", out)
+	}
+	args := `{"method":"POST","url":"` + srv.URL + `/login","form":{"username":"admin","password":"123456"},"intent_id":"` + in.ID + `"}`
+	if out, _, _ := reg.Execute(context.Background(), "http_request", args); strings.Contains(out, "ERROR") {
+		t.Fatalf("http_request: %s", out)
+	}
+	if gotUser != "admin" || gotPass != "123456" {
+		t.Fatalf("server saw username=%q password=%q, want admin/123456 (ct=%q)", gotUser, gotPass, gotCT)
+	}
+	if !strings.Contains(gotCT, "application/x-www-form-urlencoded") {
+		t.Fatalf("content-type = %q, want urlencoded", gotCT)
 	}
 }

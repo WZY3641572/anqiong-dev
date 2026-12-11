@@ -315,9 +315,19 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if limit <= 0 || limit > 120 {
 			limit = 80
 		}
-		state, err := r.st.GetResearch(project.ID, "")
+		// v4.1: 先取本任务记录。整场赛事是一个 project，项目级汇总会混入其他题目的
+		// 事实与凭据（实测单次返回 39KB，且诱导模型把 A 题口令套到 B 题）。
+		state, err := r.st.GetResearch(project.ID, task.ID)
 		if err != nil {
 			return "ERROR: " + err.Error(), false, ""
+		}
+		scope := "task"
+		if len(state.Facts) == 0 && len(state.Capabilities) == 0 && len(state.Intents) == 0 {
+			state, err = r.st.GetResearch(project.ID, "")
+			if err != nil {
+				return "ERROR: " + err.Error(), false, ""
+			}
+			scope = "project"
 		}
 		if len(state.Facts) > limit {
 			state.Facts = state.Facts[:limit]
@@ -328,9 +338,25 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if len(state.Intents) > limit {
 			state.Intents = state.Intents[:limit]
 		}
-		return toJSON(map[string]any{"facts": state.Facts, "capabilities": state.Capabilities, "intents": state.Intents,
+		facts := make([]map[string]string, 0, len(state.Facts))
+		for _, f := range state.Facts {
+			facts = append(facts, map[string]string{"id": f.ID, "status": f.Status, "statement": clip(f.Statement, 220)})
+		}
+		caps := make([]map[string]string, 0, len(state.Capabilities))
+		for _, c := range state.Capabilities {
+			caps = append(caps, map[string]string{"id": c.ID, "status": c.Status, "name": clip(c.Name, 80), "kind": c.Kind, "entry": clip(c.Entry, 120)})
+		}
+		plans := make([]map[string]string, 0, len(state.Intents))
+		for _, in := range state.Intents {
+			plans = append(plans, map[string]string{"id": in.ID, "status": in.Status, "title": clip(in.Title, 100), "blocked_reason": clip(in.BlockedReason, 100)})
+		}
+		out := map[string]any{"scope": scope, "facts": facts, "capabilities": caps, "intents": plans,
 			"counts": state.FactStatus, "intent_status": state.IntentStatus, "blocked_capabilities": state.Blocked,
-			"blocked_intents": state.BlockedPlans}), false, ""
+			"blocked_intents": state.BlockedPlans}
+		if scope == "project" {
+			out["warning"] = "本任务暂无独立记录，以上为项目级汇总，可能来自其他目标；其中的口令/会话/路径不可直接套用到当前目标。"
+		}
+		return clip(toJSON(out), 9000), false, ""
 	}
 
 	reg.defs = append(reg.defs, toolDef("record_fact", "记录一条观察到的事实（observed）或已被证据推翻的事实（refuted）。不能自证 verified；verified 由人工复核。",
@@ -482,7 +508,9 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			"body":         map[string]any{"type": "string", "description": "请求 body，最大 64KB"},
 			"body_base64":  map[string]any{"type": "string", "description": "二进制 body 的 base64；与 body 二选一"},
 			"content_type": map[string]any{"type": "string", "description": "Content-Type，可留空"},
-			"form":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "multipart 文本字段"},
+			"form":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "表单文本字段；默认 multipart，传统登录页请配 form_encoding=urlencoded"},
+			"form_encoding": map[string]any{"type": "string", "enum": []string{"multipart", "urlencoded"},
+				"description": "form 编码方式。HTML <form method=post> 默认是 application/x-www-form-urlencoded，必须选 urlencoded；只有上传文件或明确要求 multipart 时才用 multipart"},
 			"files": map[string]any{"type": "array", "items": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -504,6 +532,7 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			BodyBase64  string            `json:"body_base64"`
 			ContentType string            `json:"content_type"`
 			Form        map[string]string `json:"form"`
+			FormEncoding string           `json:"form_encoding"`
 			Files       []struct {
 				Field         string `json:"field"`
 				Filename      string `json:"filename"`
@@ -538,7 +567,21 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			headers["Content-Type"] = in.ContentType
 		}
 		var body []byte
-		if len(in.Form) > 0 || len(in.Files) > 0 {
+		// v4.1: 传统 HTML 表单只认 application/x-www-form-urlencoded。
+		// 之前 form 永远走 multipart，服务端读不到 username/password，
+		// 实测把一道正确口令的弱口令题打成失败。现在默认 urlencoded，
+		// 仅当带文件或显式要求 multipart 时才用 multipart。
+		lowCT := strings.ToLower(in.ContentType)
+		useMultipart := len(in.Files) > 0 || strings.EqualFold(strings.TrimSpace(in.FormEncoding), "multipart") ||
+			strings.Contains(lowCT, "multipart/form-data")
+		if len(in.Form) > 0 && !useMultipart {
+			vals := url.Values{}
+			for k, v := range in.Form {
+				vals.Set(k, v)
+			}
+			body = []byte(vals.Encode())
+			headers["Content-Type"] = "application/x-www-form-urlencoded"
+		} else if len(in.Form) > 0 || len(in.Files) > 0 {
 			var buf bytes.Buffer
 			mw := multipart.NewWriter(&buf)
 			for k, v := range in.Form {
@@ -1173,4 +1216,16 @@ func urlPort(raw string) int {
 		return 443
 	}
 	return 80
+}
+
+// clip 按字符（rune）截断，避免中文被字节切断；用于把工具返回值压到可控体积。
+func clip(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }
