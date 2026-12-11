@@ -25,6 +25,9 @@ type Registry struct {
 	defs     []map[string]any
 	handlers map[string]toolHandler
 
+	// taskID binds brief persistence to the running task.
+	taskID string
+
 	httpMu    sync.Mutex
 	httpCache map[string]httpCacheEntry
 }
@@ -933,6 +936,11 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 	}
 
 	r.registerExecTools(reg, scope, task, intentGate, logf)
+	// Retrieval and local computation are the two capabilities that separate the
+	// top of the leaderboard from the middle; both are stateless and safe to
+	// expose on every task.
+	r.registerKnowledge(reg)
+	r.registerCompute(reg)
 	return reg
 }
 

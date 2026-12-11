@@ -638,8 +638,28 @@ func challengePlaybook(category string) string {
 		"逻辑/方法篡改：对关键接口替换 GET/POST/PUT/DELETE、改 price/role/status 字段、重放并观察服务端是否只靠前端校验。")
 	add(strings.Contains(low, "privilege_escalation"),
 		"提权：先确认当前身份可访问的管理接口与文件，再测 role=admin、X-Forwarded-For: 127.0.0.1、路径穿越读 /flag。")
-	add(strings.Contains(low, "insecure_deserialization"),
+	add(strings.Contains(low, "insecure_deserialization") || strings.Contains(low, "deserial"),
 		"反序列化：找 cookie、隐藏字段、上传的序列化数据，先用 ysoserial/phpggc 对应链的最短 payload 验证回显。")
+	add(strings.Contains(low, "ssrf") || strings.Contains(low, "server_side_request"),
+		"SSRF：图片/回调/预览类参数先打自己的监听确认会发起请求，再试 127.0.0.1 常见端口与 169.254.169.254；能 file:// 就直接读 /flag。")
+	add(strings.Contains(low, "xxe") || strings.Contains(low, "xml_external"),
+		"XXE：任何收 XML 的接口都试外部实体，先读 /etc/passwd 验证，再 OOB 外带；JSON 接口可尝试改 Content-Type 为 application/xml。")
+	add(strings.Contains(low, "lfi") || strings.Contains(low, "path_traversal") || strings.Contains(low, "directory_traversal") || strings.Contains(low, "file_inclusion"),
+		"文件包含/穿越：file/page/path/template 参数依次试 ../../../../etc/passwd、....//、..%2f、%252e；命中后读 /flag 与应用配置。")
+	add(strings.Contains(low, "upload") || strings.Contains(low, "file_upload"),
+		"文件上传：先传正常图片确认回显路径，再改 Content-Type 与后缀（.php.jpg/.pHp/.php%00.jpg）；不行试 .htaccess 与竞争上传。")
+	add(strings.Contains(low, "jwt") || strings.Contains(low, "token_forg"),
+		"JWT：解码 header/payload，先试 alg=none 删签名，再爆破 HS256 弱密钥；有 kid/jku 时打路径穿越或自建 JWKS。")
+	add(strings.Contains(low, "nosql") || strings.Contains(low, "mongo"),
+		"NoSQL：登录接口发 JSON 用 {\"$ne\":null} 绕过；不行用 $regex 逐字符盲注，注意必须 Content-Type: application/json。")
+	add(strings.Contains(low, "graphql"),
+		"GraphQL：先打 introspection 拿 schema，再找未授权 query/mutation 与 node(id:) 越权；禁用内省时按字段名猜。")
+	add(strings.Contains(low, "xss") || strings.Contains(low, "cross_site"),
+		"XSS：留言/搜索/资料处试 <script> 与 <svg/onload=>；题目提到管理员访问就用 fetch 读同源管理页并外带 flag。")
+	add(strings.Contains(low, "race") || strings.Contains(low, "concurrency"),
+		"竞争条件：对领取/兑换/提现接口并发 20~50 次，观察是否超发或重复到账；用最后一次成功的响应取证。")
+	add(strings.Contains(low, "info") || strings.Contains(low, "disclosure") || strings.Contains(low, "exposure") || strings.Contains(low, "default"),
+		"信息泄露：先试 /.git/HEAD、/.env、/actuator/env、/swagger-ui、/phpinfo.php、/backup.zip；拿到源码或环境变量后找 flag 与口令。")
 	if len(hints) == 0 {
 		return ""
 	}
@@ -697,7 +717,17 @@ func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *mode
 		opts.Ports, opts.CustomPorts = ports, custom
 	}
 	var extra []string
-	if pb := challengePlaybook(ch.Category); pb != "" {
+	// TSecBench often ships an empty category, so the playbook used to be dead
+	// weight on exactly the tasks that needed it. Infer from title and
+	// description as well; the body of the ticket usually names the weakness.
+	playbookHint := ch.Category + " " + ch.Title
+	if desc := strings.TrimSpace(ch.Description); desc != "" {
+		if len([]rune(desc)) > 400 {
+			desc = string([]rune(desc)[:400])
+		}
+		playbookHint += " " + desc
+	}
+	if pb := challengePlaybook(playbookHint); pb != "" {
 		extra = append(extra, pb)
 	}
 	if lessons := s.competitionLessons(comp.ID); lessons != "" {

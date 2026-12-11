@@ -263,6 +263,12 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		}
 	}
 	registry := r.tools(scope, project, task, logf)
+	registry.bindTask(task.ID)
+	// Durable ledger: reloaded on resume, extended every turn, injected into the
+	// system message so it costs one compact block instead of history replay.
+	brief := r.loadBrief(task.ID)
+	r.registerBrief(registry, brief, logf)
+	baseSystem := messages[0].Content
 	var finalSummary string
 	turns := 0
 	maxTurns := 14
@@ -295,6 +301,20 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	for turns < maxTurns {
 		if ctx.Err() != nil {
 			return finalSummary, stats, ctx.Err()
+		}
+		// Refresh the ledger block on every request. Rewriting the system message
+		// keeps it current without growing the conversation.
+		if block := brief.Render(); block != "" {
+			messages[0].Content = baseSystem + "\n\n" + block
+		}
+		// Deterministic checkpoint. Long runs lose coherence well before they run
+		// out of budget; carrying 40+ raw turns is what makes a 900k-token task
+		// keep re-deriving the same dead end.
+		if len(messages) > 34 {
+			if condensed, ok := condenseHistory(messages, 10); ok {
+				messages = condensed
+				logf("ai", "上下文已压缩为确定性检查点（保留最近 10 条 + 行动摘要）")
+			}
 		}
 		if tokenBudget > 0 && stats.TotalTokens >= tokenBudget {
 			budgetStop = fmt.Sprintf("已达到 token 预算 %d（已用 %d），停止继续推理。", tokenBudget, stats.TotalTokens)
@@ -372,6 +392,8 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 						break
 					}
 					budgetNote = rotationHint(rotations)
+					brief.noteDeadEnd(name, args)
+					r.saveBrief(task.ID, brief)
 				}
 			}
 			lastResult[attemptKey] = result
