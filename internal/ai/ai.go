@@ -445,7 +445,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			}
 			messages = append(messages, ChatMessage{
 				Role: "tool", ToolCallID: call.ID, Name: name,
-				Content: wrapUntrusted(result),
+				Content: wrapUntrusted(compactToolHistory(result)),
 			})
 			r.hub.Publish(model.Event{Type: "ai", TaskID: task.ID, ProjectID: project.ID, Data: map[string]any{
 				"tool": name, "args": truncate(eventArgs, 800), "result": truncate(result, 1600),
@@ -991,6 +991,27 @@ func systemPrompt(project *model.Project, task *model.Task) string {
 func wrapUntrusted(s string) string {
 	nonce := fmt.Sprintf("%d", time.Now().UnixNano())
 	return "<<<UNTRUSTED_TOOL_OUTPUT " + nonce + ">>>\n" + s + "\n<<<END_UNTRUSTED_TOOL_OUTPUT " + nonce + ">>>"
+}
+
+// compactToolHistory keeps a tool response small once it enters the model
+// conversation. The full result is still used for flag capture, evidence and
+// planner/gate decisions; only the transcript copy is capped. Large HTML pages
+// otherwise get replayed on every later turn and dominate prompt tokens.
+func compactToolHistory(s string) string {
+	const maxBytes = 6000
+	if len(s) <= maxBytes {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxBytes {
+		return s
+	}
+	head := 4000
+	tail := 1500
+	if head+tail >= len(r) {
+		return s
+	}
+	return string(r[:head]) + fmt.Sprintf("\n...[中间省略 %d 字，避免重复占用上下文]...\n", len(r)-head-tail) + string(r[len(r)-tail:])
 }
 
 func fallback(v, def string) string {
