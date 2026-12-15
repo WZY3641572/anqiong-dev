@@ -444,6 +444,11 @@ func (s *Store) SetChallengeTarget(challengeID, target, containerID, status, las
 		target, containerID, status, lastError, now(), challengeID)
 }
 
+// SetChallengeDescription persists extra entry points appended at start time.
+func (s *Store) SetChallengeDescription(challengeID, description string) error {
+	return s.exec(`UPDATE competition_challenges SET description=?,updated_at=? WHERE id=?`, description, now(), challengeID)
+}
+
 func (s *Store) SetChallengeSolved(challengeID, preview string) error {
 	return s.exec(`UPDATE competition_challenges SET status=?,flag_preview=?,last_error='',updated_at=? WHERE id=?`,
 		model.ChallengeSolved, preview, now(), challengeID)

@@ -37,6 +37,23 @@ func TestScopeMatching(t *testing.T) {
 	}
 }
 
+func TestScopeIPWithPortTarget(t *testing.T) {
+	project := &model.Project{Authorized: true, Targets: []string{"10.0.190.209:1337"}}
+	scope, err := NewScope(project)
+	if err != nil {
+		t.Fatalf("new scope: %v", err)
+	}
+	if err := scope.CheckHost("10.0.190.209"); err != nil {
+		t.Errorf("bare IP from an IP:port target must be allowed: %v", err)
+	}
+	if err := scope.CheckHostPort("10.0.190.209", 1337); err != nil {
+		t.Errorf("declared port must be allowed: %v", err)
+	}
+	if err := scope.CheckHostPort("10.0.190.209", 80); err == nil {
+		t.Error("port 80 must stay outside the 1337-only target")
+	}
+}
+
 func TestScopePortConstraint(t *testing.T) {
 	project := &model.Project{Authorized: true, Targets: []string{"https://49.233.245.105:443/auth/login"}}
 	scope, err := NewScope(project)

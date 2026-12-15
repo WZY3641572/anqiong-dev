@@ -248,6 +248,36 @@ type Intent struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+// 任务目标：任务总览页维护的短句目标/约束。与 Planner 的 intent 不同，
+// 它不参与能力闸门，只负责「指挥员说要做这件事」以及完成状态的可见性。
+const (
+	GoalKindGoal       = "goal"
+	GoalKindConstraint = "constraint"
+
+	GoalPending = "pending"
+	GoalActive  = "active"
+	GoalDone    = "done"
+	GoalFailed  = "failed"
+	GoalDropped = "dropped"
+)
+
+type TaskGoal struct {
+	ID        string    `json:"id"`
+	ProjectID string    `json:"project_id"`
+	TaskID    string    `json:"task_id"`
+	Text      string    `json:"text"`
+	Kind      string    `json:"kind"`
+	Status    string    `json:"status"`
+	Source    string    `json:"source"`
+	Note      string    `json:"note,omitempty"`
+	// Ref 指向 Planner 意图 ID：Agent 自动拆出的子任务靠它回写状态。
+	Ref       string    `json:"ref,omitempty"`
+	Sort      int       `json:"sort"`
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type Fact struct {
 	ID         string    `json:"id"`
 	ProjectID  string    `json:"project_id"`

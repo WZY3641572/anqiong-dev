@@ -349,6 +349,25 @@ CREATE TABLE IF NOT EXISTS intents (
 CREATE INDEX IF NOT EXISTS idx_intents_project ON intents(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intents_task ON intents(task_id);
 
+-- 任务总览：指挥员在任务运行中追加的短句目标/约束，以及 Agent 自行拆出的子任务。
+CREATE TABLE IF NOT EXISTS task_goals (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	task_id TEXT NOT NULL,
+	text TEXT NOT NULL,
+	kind TEXT NOT NULL DEFAULT 'goal',
+	status TEXT NOT NULL DEFAULT 'pending',
+	source TEXT NOT NULL DEFAULT 'user',
+	note TEXT NOT NULL DEFAULT '',
+	ref TEXT NOT NULL DEFAULT '',
+	sort INTEGER NOT NULL DEFAULT 0,
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_goals_task ON task_goals(task_id, sort, created_at);
+
 -- 赛事域：外部比赛上下文、VPN 配置、题目、flag 提交与聊天附件。
 CREATE TABLE IF NOT EXISTS competitions (
 	id TEXT PRIMARY KEY,

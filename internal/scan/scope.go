@@ -147,6 +147,13 @@ func parseRule(raw string) (rule, error) {
 			}
 		}
 	}
+	// IP:port is the normal shape of a competition container address. The
+	// SplitHostPort step above turns it into a bare IP, so classify it again;
+	// otherwise the rule is stored as a domain and CheckHost rejects every
+	// numeric target with "不在授权范围".
+	if ip := net.ParseIP(value); ip != nil {
+		return rule{kind: ruleHost, value: ip.String(), port: port, path: pathValue}, nil
+	}
 	if strings.ContainsAny(value, " /\\") {
 		return rule{}, fmt.Errorf("无效目标: %s", raw)
 	}

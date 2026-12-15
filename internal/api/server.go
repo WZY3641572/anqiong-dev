@@ -145,6 +145,10 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/tasks/{id}/report/regenerate", s.auth(s.handleRegenerateReport))
 	m.HandleFunc("GET /api/tasks/{id}/assets", s.auth(s.handleTaskAssets))
 	m.HandleFunc("GET /api/tasks/{id}/findings", s.auth(s.handleTaskFindings))
+	m.HandleFunc("GET /api/tasks/{id}/goals", s.auth(s.handleListTaskGoals))
+	m.HandleFunc("POST /api/tasks/{id}/goals", s.auth(s.handleCreateTaskGoal))
+	m.HandleFunc("PATCH /api/tasks/{id}/goals/{gid}", s.auth(s.handleUpdateTaskGoal))
+	m.HandleFunc("DELETE /api/tasks/{id}/goals/{gid}", s.auth(s.handleDeleteTaskGoal))
 
 	m.HandleFunc("GET /api/findings/{id}", s.auth(s.handleGetFinding))
 	m.HandleFunc("PATCH /api/findings/{id}", s.auth(s.handleUpdateFinding))

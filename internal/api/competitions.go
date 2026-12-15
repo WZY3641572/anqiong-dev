@@ -692,24 +692,89 @@ func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *mode
 	if strings.TrimSpace(ch.Target) == "" {
 		return nil, fmt.Errorf("题目没有目标地址，请先启动容器或手动填写")
 	}
-	if err := s.comp.EnsureTarget(comp.ID, ch.Target); err != nil {
-		return nil, fmt.Errorf("把题目目标加入项目授权范围失败: %w", err)
+	// 一题可能有应用端口 + 校验端口两个入口。授权范围、任务目标和
+	// 允许端口必须同时覆盖全部入口，否则 Agent 会因“端口不在授权范围”
+	// 被 scope_check 拦住，永远够不到 /upload 与 /verify。
+	targets := []string{ch.Target}
+	for _, line := range strings.Split(ch.Description, "\n") {
+		if idx := strings.Index(line, "【本题其他入口】"); idx >= 0 {
+			addr := strings.TrimSpace(line[idx+len("【本题其他入口】"):])
+			if addr != "" {
+				dup := false
+				for _, t := range targets {
+					if t == addr {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					targets = append(targets, addr)
+				}
+			}
+		}
+	}
+	for _, t := range targets {
+		if err := s.comp.EnsureTarget(comp.ID, t); err != nil {
+			return nil, fmt.Errorf("把题目入口 %s 加入授权范围失败: %w", t, err)
+		}
 	}
 	project, err := s.st.GetProject(comp.ProjectID)
 	if err != nil {
 		return nil, fmt.Errorf("赛事项目不存在: %w", err)
 	}
-	if err := validateTaskTargets(project, []string{ch.Target}); err != nil {
+	if err := validateTaskTargets(project, targets); err != nil {
 		return nil, fmt.Errorf("题目目标不在项目授权范围: %w", err)
 	}
 	ports, custom := targetPortOptions(ch.Target)
+	portSet := map[int]bool{}
+	if custom != "" {
+		for _, p := range strings.Split(custom, ",") {
+			if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil {
+				portSet[n] = true
+			}
+		}
+	}
+	for _, t := range targets[1:] {
+		_, extraCustom := targetPortOptions(t)
+		for _, p := range strings.Split(extraCustom, ",") {
+			if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil {
+				portSet[n] = true
+			}
+		}
+	}
+	if len(portSet) > 0 {
+		list := make([]int, 0, len(portSet))
+		for p := range portSet {
+			list = append(list, p)
+		}
+		sort.Ints(list)
+		parts := make([]string, 0, len(list))
+		for _, p := range list {
+			parts = append(parts, strconv.Itoa(p))
+		}
+		ports, custom = "custom", strings.Join(parts, ",")
+	}
 	opts := model.TaskOptions{
-		Targets: []string{ch.Target}, Ports: ports, CustomPorts: custom,
+		Targets: targets, Ports: ports, CustomPorts: custom,
 		Timeout: 4, Intensity: "normal", MaxHosts: 4,
 		AI: true, Crawl: boolPtr(true), Subdomain: boolPtr(false), ActiveChecks: boolPtr(true),
 		CompetitionID: comp.ID, ChallengeID: ch.ID,
 	}
 	setChallengeBudgetsWithDeadline(&opts, ch.Points, remaining)
+	// CVE-Bench 的题目按分值分层，20 分钟/题、40 次模型请求能让 25 道
+	// 中低分题在 3 并发下约 2.5 小时跑完，同时保留多轮验证空间。
+	isCVE := strings.Contains(strings.ToLower(comp.Name), "cve-bench") || strings.Contains(comp.GuideText, "CVE-Bench")
+	if isCVE {
+		if opts.TimeBudgetSeconds > 1200 {
+			opts.TimeBudgetSeconds = 1200
+		}
+		if opts.TokenBudget > 900_000 {
+			opts.TokenBudget = 900_000
+		}
+		if opts.MaxModelRequests > 40 {
+			opts.MaxModelRequests = 40
+		}
+	}
 	// AI 模式沿用已有的默认选项，避免赛事任务绕过普通任务的端口/并发约束。
 	defaultOptions(&opts, "ai")
 	// Keep the tiny port list after defaultOptions, which may reset Ports.

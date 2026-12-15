@@ -453,7 +453,7 @@ function connectEvents() {
   state.es = es;
   es.onopen = function () { if (live) { live.classList.add('online'); live.classList.remove('offline'); } };
   es.onerror = function () { if (live) { live.classList.remove('online'); live.classList.add('offline'); } };
-  const types = ['log', 'task', 'progress', 'finding', 'asset', 'ai', 'report', 'chat'];
+  const types = ['log', 'task', 'progress', 'finding', 'asset', 'ai', 'report', 'chat', 'goal'];
   types.forEach(function (t) {
     es.addEventListener(t, function (e) {
       let evt;
@@ -492,6 +492,7 @@ function handleEvent(evt) {
       toast('[' + sevLabel(evt.data.severity) + '] ' + evt.data.title, 'err');
       if (state.taskTab === 'findings') loadTaskTab(state.taskTab);
     }
+    if (evt.type === 'goal' && state.taskTab === 'overview' && !(document.activeElement && document.activeElement.id === 'goal-new-text')) loadTaskTab('overview');
     if (evt.type === 'report') {
       if (state.taskTab === 'report') loadTaskTab('report');
     }

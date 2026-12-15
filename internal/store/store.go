@@ -56,6 +56,10 @@ func Open(dataDir, dbPath string) (*Store, error) {
 	if err := s.ensureColumn("findings", "evidence_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return nil, fmt.Errorf("migrate findings.evidence_hash: %w", err)
 	}
+	// 4.4.0：目标账本新增 ref（关联 Planner 意图），旧库需要补列。
+	if err := s.ensureColumn("task_goals", "ref", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return nil, fmt.Errorf("migrate task_goals.ref: %w", err)
+	}
 	for _, c := range []struct{ name, ddl string }{
 		{"review_status", "TEXT NOT NULL DEFAULT 'pending'"},
 		{"review_note", "TEXT NOT NULL DEFAULT ''"},
@@ -528,6 +532,7 @@ func (s *Store) DeleteTask(taskID string) error {
 		"DELETE FROM chains WHERE task_id=?",
 		"DELETE FROM task_logs WHERE task_id=?",
 		"DELETE FROM task_attempts WHERE task_id=?",
+		"DELETE FROM task_goals WHERE task_id=?",
 		"DELETE FROM findings WHERE task_id=?",
 		"DELETE FROM reports WHERE task_id=?",
 		"DELETE FROM tasks WHERE id=?",

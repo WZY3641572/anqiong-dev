@@ -65,7 +65,8 @@ const (
 func NewManager(st *store.Store, dataDir string) *Manager {
 	return &Manager{
 		st: st, vpn: NewVPNManager(dataDir),
-		http:      &http.Client{Timeout: 20 * time.Second},
+		// 容器冷启动实测可达 30-60 秒，20 秒会把已成功启动的题目误判为失败并留下孤儿容器。
+		http:      &http.Client{Timeout: 90 * time.Second},
 		listCache: map[string]*listCacheEntry{}, reqStats: map[string]*RequestStats{},
 	}
 }
@@ -395,6 +396,65 @@ func firstAddress(v any) string {
 	return ""
 }
 
+// pickPrimary 从多个入口中选出真正可访问的 Web 入口。TSecBench 的
+// container_addr 顺序不保证第一个是应用端口（可能先是数据库/代理端口）。
+func pickPrimary(addrs []string) string {
+	if len(addrs) <= 1 {
+		if len(addrs) == 1 {
+			return addrs[0]
+		}
+		return ""
+	}
+	client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	best, bestScore := addrs[0], -1
+	for _, addr := range addrs {
+		score := 0
+		resp, err := client.Get("http://" + addr + "/")
+		if err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+			resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+				score = 1000 + len(body)
+				low := strings.ToLower(string(body))
+				if strings.Contains(low, "<html") || strings.Contains(low, "<!doctype") {
+					score += 5000
+				}
+			} else {
+				score = resp.StatusCode
+			}
+		}
+		if score > bestScore {
+			best, bestScore = addr, score
+		}
+	}
+	return best
+}
+func allAddresses(v any) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	var walk func(any)
+	walk = func(x any) {
+		switch v := x.(type) {
+		case string:
+			s := strings.TrimSpace(v)
+			if s != "" && !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		case []any:
+			for _, item := range v {
+				walk(item)
+			}
+		case []string:
+			for _, item := range v {
+				walk(item)
+			}
+		}
+	}
+	walk(v)
+	return out
+}
+
 func (m *Manager) SyncChallenges(ctx context.Context, competitionID string) ([]*model.CompetitionChallenge, error) {
 	return m.syncChallenges(ctx, competitionID, false)
 }
@@ -684,26 +744,51 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 	}
 	var obj map[string]any
 	_ = json.Unmarshal(body, &obj)
-	target := firstAddress(field(obj, "container_addr", "address", "target", "url", "host", "endpoint"))
+	addrs := allAddresses(field(obj, "container_addr", "address", "target", "url", "host", "endpoint"))
 	containerID := str(field(obj, "container_id", "instance_id", "id"))
-	if target == "" {
+	if len(addrs) == 0 {
 		// 兼容 {data:{...}} 包装。
 		if data, ok := obj["data"].(map[string]any); ok {
-			target = firstAddress(field(data, "container_addr", "address", "target", "url", "host", "endpoint"))
+			addrs = allAddresses(field(data, "container_addr", "address", "target", "url", "host", "endpoint"))
 			containerID = str(field(data, "container_id", "instance_id", "id"))
 		}
 	}
-	if target == "" {
+	if len(addrs) == 0 {
 		// Never reuse ch.Target here. TSecBench explicitly recycles IP:ports
 		// across challenges; a stale address would make the task attack another
 		// challenge's container or a dead service.
 		_ = m.st.SetChallengeTarget(ch.ID, "", containerID, model.ChallengeFailed, "赛事平台未返回 container_addr")
 		return nil, fmt.Errorf("赛事平台未返回 container_addr；已丢弃旧地址，请重新启动")
 	}
+	target := pickPrimary(addrs)
 	if err := m.st.SetChallengeTarget(ch.ID, target, containerID, model.ChallengeRunning, ""); err != nil {
 		return nil, err
 	}
 	ch.Target, ch.ContainerID, ch.Status = target, containerID, model.ChallengeRunning
+	// 一题可能有多个入口（应用、管理端、数据库代理）。主入口给扫描器，
+	// 其余入口写进题面并全部纳入授权范围，避免 Agent 只打一个端口。
+	// 先清掉上一次启动写入的入口块，防止容器回收后残留旧地址。
+	baseDesc := ch.Description
+	if idx := strings.Index(baseDesc, "【本题其他入口】"); idx >= 0 {
+		baseDesc = strings.TrimSpace(baseDesc[:idx])
+	}
+	ch.Description = baseDesc
+	for _, extra := range addrs[1:] {
+		if extra == target {
+			continue
+		}
+		marker := "【本题其他入口】" + extra
+		if !strings.Contains(ch.Description, marker) {
+			ch.Description += "\n\n" + marker
+		}
+		if err := m.ensureProjectTarget(comp.Competition, extra); err != nil {
+			_ = m.st.SetChallengeTarget(ch.ID, target, containerID, model.ChallengeFailed, err.Error())
+			return nil, err
+		}
+	}
+	if len(addrs) > 1 {
+		_ = m.st.SetChallengeDescription(ch.ID, ch.Description)
+	}
 	if err := m.ensureProjectTarget(comp.Competition, target); err != nil {
 		_ = m.st.SetChallengeTarget(ch.ID, target, containerID, model.ChallengeFailed, err.Error())
 		return nil, err

@@ -284,18 +284,17 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				}
 				s.setAutoError(state, "启动「"+ch.Title+"」失败: "+errMsg)
 				consecutiveStartFails++
-				// A start that fails is one remote request wasted, but three in a
-				// row is still too small a sample to throw the queue away. 3.4.5
-				// drained the whole queue on three errors; 3.5 keeps the challenge
-				// at the head, pauses a minute, and only gives up on a long,
-				// clearly systemic streak.
-				if consecutiveStartFails >= 12 {
-					s.setAutoError(state, "连续 12 次启动失败，判定赛事服务不可用，停止派题: "+errMsg)
+				// 3.5 把失败题放回队首，遇到一道持续 503 的题就会永久挡住
+				// 后面 30 多道可跑的题（CVE-Bench 16 号实测）。改为放回队尾
+				// 并短暂退避，让调度器继续尝试下一题；只有连续大量失败才
+				// 判定赛事服务整体不可用。
+				if consecutiveStartFails >= 20 {
+					s.setAutoError(state, "连续 20 次启动失败，判定赛事服务不可用，停止派题: "+errMsg)
 					queue = nil
 					return
 				}
-				queue = append([]*model.CompetitionChallenge{ch}, queue...)
-				backpressureUntil = time.Now().Add(60 * time.Second)
+				queue = append(queue, ch)
+				backpressureUntil = time.Now().Add(20 * time.Second)
 				if stopOnFail {
 					queue = nil
 					return

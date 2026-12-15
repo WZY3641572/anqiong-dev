@@ -514,7 +514,7 @@ async function pageTasks() {
 
 async function pageTask(id) {
   if (!id) { go('#/tasks'); return; }
-  if (state.taskId !== id) { state.taskTab = 'logs'; state.taskId = id; state.logs = []; state.logCursor = 0; }
+  if (state.taskId !== id) { state.taskTab = 'overview'; state.taskId = id; state.logs = []; state.logCursor = 0; }
   const task = await api('/tasks/' + id);
   const project = await api('/projects/' + task.project_id);
   state.task = task; state.project = project;
@@ -545,7 +545,7 @@ async function pageTask(id) {
       '<div class="task-stat high"><b data-count="' + ((task.counts && task.counts.high) || 0) + '">0</b><span>高危</span></div>' +
       '<div class="task-stat medium"><b data-count="' + ((task.counts && task.counts.medium) || 0) + '">0</b><span>中危</span></div>' +
     '</div>' +
-    '<div class="tabs" id="task-tabs">' + [['logs', '实时日志'], ['findings', '漏洞'], ['assets', '资产'], ['ai', 'AI 分析'], ['report', '报告']].map(function (t) { return '<button class="tab ' + (state.taskTab === t[0] ? 'active' : '') + '" data-ttab="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div><div id="task-tab-content">' + loadingHTML('加载任务数据...') + '</div></div>';
+    '<div class="tabs" id="task-tabs">' + [['overview', '总览'], ['logs', '实时日志'], ['findings', '漏洞'], ['assets', '资产'], ['ai', 'AI 分析'], ['report', '报告']].map(function (t) { return '<button class="tab ' + (state.taskTab === t[0] ? 'active' : '') + '" data-ttab="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div><div id="task-tab-content">' + loadingHTML('加载任务数据...') + '</div></div>';
   document.getElementById('stop-task-btn').addEventListener('click', async function () {
     try { await api('/tasks/' + task.id + '/stop', { method: 'POST' }); toast('已发送停止指令', 'ok'); } catch (e) { toast(e.message, 'err'); }
   });
@@ -584,12 +584,132 @@ function markTaskTab() {
   document.querySelectorAll('[data-ttab]').forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-ttab') === state.taskTab); });
 }
 
+function goalBadge(status) {
+  const map = {
+    pending: ['待处理', '#fbbf24'],
+    active: ['进行中', '#22d3ee'],
+    done: ['已完成', '#34d399'],
+    failed: ['未达成', '#fb7185'],
+    dropped: ['已放弃', '#94a3b8']
+  };
+  const m = map[status] || [status || '未知', '#94a3b8'];
+  return '<span class="badge" style="color:' + m[1] + ';border-color:' + m[1] + '55;background:' + m[1] + '18">' + m[0] + '</span>';
+}
+
+function goalSourceTag(source) {
+  return source === 'agent'
+    ? '<span class="badge" title="智能体自行拆分的子任务">Agent 拆分</span>'
+    : '<span class="badge badge-cyan" title="指挥员在总览页下发">指挥员</span>';
+}
+
+// 任务总览：指挥员可以在一句话级别持续补充目标，不必新建任务。
+// 运行中的任务在下一轮读取，未运行的任务会被自动拉起。
+async function loadOverviewTab(box, task) {
+  const data = await api('/tasks/' + task.id + '/goals');
+  if (!document.getElementById('task-tab-content')) return;
+  const goals = (data && data.goals) || [];
+  const running = !!(data && data.running);
+  const items = goals.filter(function (g) { return g.kind !== 'constraint'; });
+  const cons = goals.filter(function (g) { return g.kind === 'constraint'; });
+  const openCount = items.filter(function (g) { return g.status === 'pending' || g.status === 'active'; }).length;
+  const doneCount = items.filter(function (g) { return g.status === 'done'; }).length;
+  const targets = (task.options && task.options.targets) || (state.project && state.project.targets) || [];
+
+  const rowHTML = function (g) {
+    const finished = g.status === 'done' || g.status === 'failed' || g.status === 'dropped';
+    return '<tr><td><div class="cell-title">' + esc(g.text) + '</div><div class="cell-sub mono">' + esc(g.id) + '</div>' +
+      (g.note ? '<div class="cell-sub">' + esc(g.note) + '</div>' : '') + '</td>' +
+      '<td>' + goalBadge(g.status) + '</td><td>' + goalSourceTag(g.source) + '</td>' +
+      '<td class="muted small nowrap">' + fmtTime(g.updated_at) + '</td>' +
+      '<td class="td-actions"><button class="btn btn-xs" data-goal-done="' + esc(g.id) + '"' + (finished ? ' disabled' : '') + '>' + icon('check') + '</button>' +
+      '<button class="btn btn-xs" data-goal-edit="' + esc(g.id) + '">编辑</button>' +
+      '<button class="btn btn-xs" data-goal-del="' + esc(g.id) + '">删除</button></td></tr>';
+  };
+
+  box.innerHTML =
+    '<div class="card mb-16"><div class="card-head"><div class="card-title">' + icon('flag') + ' 任务描述与目标</div>' +
+      '<span class="badge ' + (running ? 'badge-cyan' : '') + '">' + (running ? '运行中 · 新目标下一轮生效' : '未运行 · 追加目标会自动拉起') + '</span></div>' +
+      '<div class="card-body"><div class="small muted" style="line-height:1.9">任务：<b style="color:var(--text)">' + esc(task.name) + '</b> · 模式 ' + esc(task.mode) + ' · 已消耗 ' + (task.tokens_total || 0) + ' tokens</div>' +
+      '<div class="small muted" style="line-height:1.9">目标：' + esc(targets.join(', ') || '—') + '</div>' +
+      '<div class="small muted" style="line-height:1.9">目标账本：进行/待处理 <b style="color:#22d3ee">' + openCount + '</b> 条，已完成 <b style="color:#34d399">' + doneCount + '</b> 条。' +
+      (running ? '运行中追加的短句会在下一轮注入智能体，完成后自动显示「已完成」。' : '任务未在运行，追加目标后会从当前进度继续。') + '</div>' +
+      '<div class="flex" style="margin-top:10px;gap:8px;flex-wrap:wrap">' +
+        '<input class="input" id="goal-new-text" placeholder="用一句话补充目标，例如：只验证 /admin 的越权，不要扫全站" style="flex:1;min-width:260px" maxlength="300">' +
+        '<select class="select" id="goal-new-kind" style="width:110px"><option value="goal">目标</option><option value="constraint">约束</option></select>' +
+        '<button class="btn btn-sm" id="goal-new-add">' + icon('plus') + ' 添加</button></div>' +
+      '</div></div>' +
+    '<div class="card mb-16"><div class="card-head"><div class="card-title">' + icon('target') + ' 目标与子任务</div>' +
+      '<span class="tiny muted">做完一项标「完成」，智能体也会自己拆分与结项</span></div><div class="card-body tight">' +
+      (items.length ? '<div class="table-wrap"><table class="table"><thead><tr><th>目标</th><th>状态</th><th>来源</th><th>更新</th><th>操作</th></tr></thead><tbody>' +
+        items.map(rowHTML).join('') + '</tbody></table></div>'
+        : emptyBlock('还没有目标', '把总任务拆成可验证的短句随时补充；智能体会在下一轮读取并推进。', 'target')) + '</div></div>' +
+    '<div class="card"><div class="card-head"><div class="card-title">' + icon('shield') + ' 操作约束</div><span class="tiny muted">只注入，不结项</span></div><div class="card-body tight">' +
+      (cons.length ? '<div class="table-wrap"><table class="table"><tbody>' + cons.map(function (g) {
+        return '<tr><td><div class="cell-title">' + esc(g.text) + '</div><div class="cell-sub mono">' + esc(g.id) + ' · ' + esc(g.source === 'agent' ? 'Agent' : '指挥员') + '</div></td>' +
+          '<td class="td-actions"><button class="btn btn-xs" data-goal-edit="' + esc(g.id) + '">编辑</button><button class="btn btn-xs" data-goal-del="' + esc(g.id) + '">删除</button></td></tr>';
+      }).join('') + '</tbody></table></div>'
+        : emptyBlock('没有额外约束', '例如「不要爆破」「只做只读验证」，会随目标一起注入。', 'shield')) + '</div></div>';
+
+  const reload = function () { loadOverviewTab(document.getElementById('task-tab-content'), state.task); };
+  const addBtn = document.getElementById('goal-new-add');
+  const postGoal = async function (text, kind) {
+    addBtn.disabled = true;
+    try {
+      const res = await api('/tasks/' + task.id + '/goals', { method: 'POST', body: { text: text, kind: kind } });
+      toast(res && res.action === 'running' ? '已下发，下一轮生效' : '已下发，任务已拉起', 'ok');
+      reload();
+    } catch (e) { toast(e.message, 'err'); addBtn.disabled = false; }
+  };
+  const submit = function () {
+    const input = document.getElementById('goal-new-text');
+    const text = (input.value || '').trim();
+    if (!text) { toast('先写一句目标', 'err'); return; }
+    const kind = document.getElementById('goal-new-kind').value;
+    if (!running) {
+      confirmAction('任务未运行', '添加目标后会立即重新拉起该任务并继续消耗模型额度。确认继续？', '添加并继续', function () { postGoal(text, kind); });
+      return;
+    }
+    postGoal(text, kind);
+  };
+  if (addBtn) addBtn.addEventListener('click', submit);
+  const inputEl = document.getElementById('goal-new-text');
+  if (inputEl) inputEl.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') submit(); });
+
+  box.querySelectorAll('[data-goal-done]').forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+      try { await api('/tasks/' + task.id + '/goals/' + btn.getAttribute('data-goal-done'), { method: 'PATCH', body: { status: 'done', note: '指挥员标记完成' } }); toast('已标记完成', 'ok'); reload(); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+  });
+  box.querySelectorAll('[data-goal-edit]').forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+      const gid = btn.getAttribute('data-goal-edit');
+      const old = goals.filter(function (g) { return g.id === gid; })[0];
+      const text = window.prompt('修改目标内容', old ? old.text : '');
+      if (text === null) return;
+      if (!text.trim()) { toast('内容不能为空', 'err'); return; }
+      try { await api('/tasks/' + task.id + '/goals/' + gid, { method: 'PATCH', body: { text: text.trim() } }); toast('已更新', 'ok'); reload(); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+  });
+  box.querySelectorAll('[data-goal-del]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      confirmAction('删除目标', '删除后智能体不再看到这条目标，且无法恢复。', '确认删除', async function () {
+        await api('/tasks/' + task.id + '/goals/' + btn.getAttribute('data-goal-del'), { method: 'DELETE' });
+        toast('已删除', 'ok'); reload();
+      });
+    });
+  });
+}
+
 async function loadTaskTab(tab) {
   const box = document.getElementById('task-tab-content');
   if (!box || !state.task) return;
   const task = state.task;
   try {
-    if (tab === 'logs') {
+    if (tab === 'overview') {
+      await loadOverviewTab(box, task);
+    } else if (tab === 'logs') {
       box.innerHTML = '<div class="card"><div class="card-head"><div class="card-title">' + icon('terminal') + ' 实时日志</div><div class="flex"><span class="badge badge-cyan" id="log-count">' + state.logs.length + '</span><button class="btn btn-sm" id="log-refresh">' + icon('refresh') + '</button></div></div><div class="card-body"><div class="log-console" id="log-console"></div></div></div>';
       const con = document.getElementById('log-console');
       if (!state.logs.length) {
