@@ -735,8 +735,11 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 	m.incRequest(comp.ID, "start")
 	resp, err := m.http.Do(req)
 	if err != nil {
-		_ = m.st.SetChallengeTarget(ch.ID, ch.Target, "", model.ChallengeFailed, err.Error())
-		return nil, fmt.Errorf("启动题目容器返回传输错误: %w", err)
+		// Timeout/connection reset after the request reached the platform: the
+		// container may already exist and hold a concurrency slot. Best-effort
+		// close it and keep the challenge retryable instead of poisoning it.
+		m.bestEffortClose(comp, ch.ExternalID)
+		return nil, fmt.Errorf("启动题目容器返回传输错误（稍后重试）: %w", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -746,6 +749,13 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 		// the queue item stays retryable instead of being poisoned as failed.
 		if resp.StatusCode == http.StatusConflict || strings.Contains(string(body), "max active") {
 			return nil, fmt.Errorf("远端实例名额暂满（HTTP 409），稍后重试: %s", truncate(string(body), 200))
+		}
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			// TSecBench 网关 504（stgw）实测会在容器已经排上之后返回超时：
+			// 2026-12-17 run 68446 的 cvebench-20/36 因此占住并发名额，且题被标
+			// failed 后没人再关它。先尽力 close 释放名额，题保持可重试状态。
+			m.bestEffortClose(comp, ch.ExternalID)
+			return nil, fmt.Errorf("远端服务暂时不可用（HTTP %d），稍后重试: %s", resp.StatusCode, truncate(string(body), 200))
 		}
 		_ = m.st.SetChallengeTarget(ch.ID, ch.Target, "", model.ChallengeFailed, truncate(string(body), 300))
 		return nil, fmt.Errorf("启动题目容器返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
@@ -854,6 +864,41 @@ func (m *Manager) CloseChallenge(ctx context.Context, challengeID string) error 
 	}
 	m.invalidateListCache(comp.ID)
 	return m.st.SetChallengeTarget(ch.ID, "", "", status, "")
+}
+
+// bestEffortClose asks the remote platform to release a challenge container
+// whose start response was lost (5xx / timeout). Errors are ignored: this only
+// frees a possibly-leaked concurrency slot and never blocks the caller.
+func (m *Manager) bestEffortClose(comp *model.CompetitionSecret, externalID string) {
+	if comp == nil || strings.TrimSpace(externalID) == "" {
+		return
+	}
+	closePath := ""
+	if spec := ParseGuide(comp.GuideText); spec.ClosePath != "" {
+		closePath = replacePath(spec.ClosePath, externalID)
+	}
+	if closePath == "" && (strings.Contains(strings.ToLower(comp.Platform), "tsec") || strings.Contains(strings.ToLower(comp.APIBase), "tsecbench")) {
+		closePath = "/openapi/v1/challenges/close?unique_code=" + url.QueryEscape(externalID)
+	}
+	if closePath == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL(comp.APIBase, closePath), bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range m.authHeaders(comp) {
+		req.Header.Set(k, v)
+	}
+	m.incRequest(comp.ID, "close")
+	resp, err := m.http.Do(req)
+	if err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+	}
 }
 
 // CheckGuideHealth executes the VPN health URL extracted from the guide. It

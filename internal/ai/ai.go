@@ -335,6 +335,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	}
 	workerTurns := 0
 	workerNo := 1
+	aiFails := 0
 	for turns < maxTurns {
 		if ctx.Err() != nil {
 			return finalSummary, stats, ctx.Err()
@@ -431,8 +432,27 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			Role:       "executor",
 		}, logf)
 		if err != nil {
-			return finalSummary, stats, err
+			// 2026-12-17 全量 run：两题在 12~13 轮遇到推理模型单次输出被隐藏推理
+			// 吃满（16384 仍空 content），这里原样 return 把整道题提前 16 分钟结束。
+			// 单次模型调用失败不应处决整道题：短退避后重试同一轮最多 3 次，并注入
+			// 一条「直接给工具调用」的提醒把模型从长篇推理里拉回来。
+			if ctx.Err() != nil {
+				return finalSummary, stats, err
+			}
+			aiFails++
+			if aiFails > 3 {
+				return finalSummary, stats, err
+			}
+			logf("warn", "模型调用失败（连续第 %d 次），不结束任务，3 秒后重试本轮: %v", aiFails, err)
+			messages = append(messages, ChatMessage{Role: "user", Content: "上一次模型调用未产出可见内容。不要继续进行长篇推理：直接给出下一步的单个工具调用（参数为完整 JSON）；若已取得 flag，立即调用 submit_flag。"})
+			select {
+			case <-ctx.Done():
+				return finalSummary, stats, ctx.Err()
+			case <-time.After(3 * time.Second):
+			}
+			continue
 		}
+		aiFails = 0
 		addAIUsage(&stats, result)
 		msg := result.Message
 		messages = append(messages, msg)

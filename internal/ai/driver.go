@@ -134,14 +134,21 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 			logf("warn", "模型切换到备用端点 %s（%s）", p.Name, p.Model)
 		}
 		res, err := r.complete(ctx, p, opts)
-		// 推理模型（如 glm-5.3-flash）会先用隐藏 reasoning 消耗预算，
-		// 小预算下 content 为空。自动用翻倍预算重试同一端点一次，
-		// 避免 Planner/Worker 因推理模型特性整体失败。
-		if errors.Is(err, ErrReasoningBudget) {
+		// 推理模型（如 glm-5.3-flash / deepseek-v4.1-flash）会先用隐藏 reasoning
+		// 消耗预算，小预算下 content 为空。自动用翻倍预算重试同一端点，最多两次
+		// （8192 → 16384 → 32768）。2026-12-17 全量 run 实测单次重试（16384）
+		// 仍可能被推理吃满，一次失败就结束整道题。
+		budget := opts.MaxTokens
+		for attempt := 0; errors.Is(err, ErrReasoningBudget) && attempt < 2; attempt++ {
+			next := retryBudget(budget)
+			if next <= budget {
+				break
+			}
+			budget = next
 			retryOpts := opts
-			retryOpts.MaxTokens = retryBudget(opts.MaxTokens)
+			retryOpts.MaxTokens = budget
 			if logf != nil {
-				logf("warn", "端点 %s 推理预算耗尽，用 %d tokens 重试", p.Name, retryOpts.MaxTokens)
+				logf("warn", "端点 %s 推理预算耗尽，用 %d tokens 重试（%d/2）", p.Name, retryOpts.MaxTokens, attempt+1)
 			}
 			res, err = r.complete(ctx, p, retryOpts)
 		}
