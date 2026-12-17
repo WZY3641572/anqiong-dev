@@ -283,6 +283,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	// 目标账本与 brief 一样每轮刷新：指挥员在总览页加一句话，下一轮就生效。
 	r.registerGoalTools(registry, project, task, logf)
 	lastGoalRev := goalsRevision(goals)
+	lastLedger := ""
 	baseSystem := messages[0].Content
 	var finalSummary string
 	turns := 0
@@ -368,8 +369,10 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			workerNo++
 			logf("ai", "Worker #%d 启动：上下文已重置（第 %d 轮起，brief/目标/历史尝试承接进度）", workerNo, turns+1)
 		}
-		// Refresh the ledger block on every request. Rewriting the system message
-		// keeps it current without growing the conversation.
+		// Refresh the ledger block on every request. The system message is kept
+		// byte-stable so the provider prompt cache can reuse the whole prefix
+		// (system + history); the dynamic ledger rides in an appended user note
+		// that is only emitted when its content actually changes.
 		if latest, err := r.st.ListTaskGoals(task.ID); err == nil {
 			goals = latest
 		}
@@ -383,7 +386,11 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			blocks = append(blocks, block)
 		}
 		if len(blocks) > 0 {
-			messages[0].Content = baseSystem + "\n\n" + strings.Join(blocks, "\n\n")
+			ledger := "【作战态势·自动刷新】\n" + strings.Join(blocks, "\n\n")
+			if ledger != lastLedger {
+				messages = append(messages, ChatMessage{Role: "user", Content: ledger})
+				lastLedger = ledger
+			}
 		}
 		// 目标集合变化时补一条 user 消息：system 块在长上下文里可能被压缩，
 		// 指挥员的新指令不能只靠它传递。
