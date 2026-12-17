@@ -60,6 +60,14 @@ func Open(dataDir, dbPath string) (*Store, error) {
 	if err := s.ensureColumn("task_goals", "ref", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return nil, fmt.Errorf("migrate task_goals.ref: %w", err)
 	}
+	// 4.6.0：执行回执。派发前登记调用意图（status=pending），结果落库后才写终态；
+	// 进程中途退出遗留的 pending 会在下次启动转为 pending_reconcile（待核对）。
+	if err := s.ensureColumn("task_attempts", "status", "TEXT NOT NULL DEFAULT 'ok'"); err != nil {
+		return nil, fmt.Errorf("migrate task_attempts.status: %w", err)
+	}
+	if err := s.ensureColumn("task_attempts", "duration_ms", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return nil, fmt.Errorf("migrate task_attempts.duration_ms: %w", err)
+	}
 	for _, c := range []struct{ name, ddl string }{
 		{"review_status", "TEXT NOT NULL DEFAULT 'pending'"},
 		{"review_note", "TEXT NOT NULL DEFAULT ''"},
@@ -579,33 +587,135 @@ func (s *Store) ListLogs(taskID string, afterID int64, limit int) ([]*model.Task
 }
 
 // RecordAttempt stores a bounded action/result pair. This is the durable
-// counterpart to the in-memory repeat detector in the agent loop.
+// counterpart to the in-memory repeat detector in the agent loop. Kept for
+// compatibility; v4.6.0 uses BeginAttempt / FinishAttempt for receipts.
 func (s *Store) RecordAttempt(projectID, taskID, tool, args, result string) error {
 	args = clipText(args, 1200)
 	result = clipText(result, 1600)
-	_, err := s.db.Exec("INSERT INTO task_attempts(project_id,task_id,tool,args,result,created_at) VALUES(?,?,?,?,?,?)",
+	_, err := s.db.Exec("INSERT INTO task_attempts(project_id,task_id,tool,args,result,status,created_at) VALUES(?,?,?,?,?,'ok',?)",
 		projectID, taskID, tool, args, result, now())
 	return err
 }
+
+// BeginAttempt 在工具真正执行前登记「调用意图」（status=pending），返回回执号。
+// 这是 v4.6.0 可信执行层的「先记账后执行」：进程若在工具执行中途崩溃/被杀，
+// 这条记录会以 pending 留在库里，下次运行转成 pending_reconcile，由新 worker
+// 核对后再决定是否重试，而不是被悄悄自动重放。
+func (s *Store) BeginAttempt(projectID, taskID, tool, args string) (int64, error) {
+	args = clipText(args, 1200)
+	res, err := s.db.Exec("INSERT INTO task_attempts(project_id,task_id,tool,args,result,status,created_at) VALUES(?,?,?,?,'','pending',?)",
+		projectID, taskID, tool, args, now())
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// FinishAttempt 在工具返回后写入结果与回执终态（ok/denied/error/timeout）。
+func (s *Store) FinishAttempt(id int64, result, status string, durationMs int64) error {
+	if status == "" {
+		status = "ok"
+	}
+	result = clipText(result, 1600)
+	if durationMs < 0 {
+		durationMs = 0
+	}
+	_, err := s.db.Exec("UPDATE task_attempts SET result=?,status=?,duration_ms=? WHERE id=?", result, status, durationMs, id)
+	return err
+}
+
+// MarkStaleAttempts 把上次运行遗留的 pending 调用意图标成 pending_reconcile
+// （结果未知、待核对）。只须在任务真正开始运行时调用一次。
+func (s *Store) MarkStaleAttempts(taskID string) (int64, error) {
+	res, err := s.db.Exec("UPDATE task_attempts SET status='pending_reconcile' WHERE task_id=? AND status='pending'", taskID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func scanAttemptRows(rows interface{ Scan(dest ...any) error }) (*model.TaskAttempt, error) {
+	var a model.TaskAttempt
+	var stamp string
+	if err := rows.Scan(&a.ID, &a.ProjectID, &a.TaskID, &a.Tool, &a.Args, &a.Result, &a.Status, &a.DurationMs, &stamp); err != nil {
+		return nil, err
+	}
+	a.CreatedAt = ts(stamp)
+	return &a, nil
+}
+
+const attemptColumns = "id,project_id,task_id,tool,args,result,status,duration_ms,created_at"
 
 func (s *Store) ListAttempts(taskID string, limit int) ([]*model.TaskAttempt, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 40
 	}
-	rows, err := s.db.Query("SELECT id,project_id,task_id,tool,args,result,created_at FROM task_attempts WHERE task_id=? ORDER BY id DESC LIMIT ?", taskID, limit)
+	rows, err := s.db.Query("SELECT "+attemptColumns+" FROM task_attempts WHERE task_id=? ORDER BY id DESC LIMIT ?", taskID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []*model.TaskAttempt{}
 	for rows.Next() {
-		var a model.TaskAttempt
-		var stamp string
-		if err := rows.Scan(&a.ID, &a.ProjectID, &a.TaskID, &a.Tool, &a.Args, &a.Result, &stamp); err != nil {
+		a, err := scanAttemptRows(rows)
+		if err != nil {
 			return nil, err
 		}
-		a.CreatedAt = ts(stamp)
-		out = append(out, &a)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ListReconcileAttempts 返回上次中断遗留、结果未知的调用意图（待核对）。
+func (s *Store) ListReconcileAttempts(taskID string, limit int) ([]*model.TaskAttempt, error) {
+	if limit <= 0 || limit > 20 {
+		limit = 5
+	}
+	rows, err := s.db.Query("SELECT "+attemptColumns+" FROM task_attempts WHERE task_id=? AND status='pending_reconcile' ORDER BY id DESC LIMIT ?", taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.TaskAttempt{}
+	for rows.Next() {
+		a, err := scanAttemptRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// SearchAttempts 在本任务的历史尝试里做不区分大小写的全文检索（扫描最近 400 条）。
+// 对标 ARTEX 的「worker 可检索其他 worker 轨迹」：没写成事实的报错和响应片段
+// 仍能按关键词找回，不必重复请求。
+func (s *Store) SearchAttempts(taskID, query string, limit int) ([]*model.TaskAttempt, error) {
+	if limit <= 0 || limit > 20 {
+		limit = 8
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	rows, err := s.db.Query("SELECT "+attemptColumns+" FROM task_attempts WHERE task_id=? ORDER BY id DESC LIMIT 400", taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.TaskAttempt{}
+	for rows.Next() {
+		a, err := scanAttemptRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		if q != "" &&
+			!strings.Contains(strings.ToLower(a.Tool), q) &&
+			!strings.Contains(strings.ToLower(a.Args), q) &&
+			!strings.Contains(strings.ToLower(a.Result), q) {
+			continue
+		}
+		out = append(out, a)
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, rows.Err()
 }
@@ -617,7 +727,13 @@ func clipText(s string, max int) string {
 	if max <= 0 {
 		return ""
 	}
-	return s[:max] + "…"
+	cut := max
+	// 回退到 UTF-8 字符边界，避免把中文字符截成半个字节序列（SQLite 读取时
+	// 会报 Could not decode to UTF-8）。
+	for cut > 0 && s[cut]&0xC0 == 0x80 {
+		cut--
+	}
+	return s[:cut] + "…"
 }
 
 func (s *Store) UpsertAsset(a *model.Asset) (string, error) {

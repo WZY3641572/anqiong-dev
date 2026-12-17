@@ -175,13 +175,16 @@ type TaskLog struct {
 // process restart, so an autopilot task resumed tomorrow can see yesterday's
 // failed paths instead of replaying the same request forever.
 type TaskAttempt struct {
-	ID        int64     `json:"id"`
-	ProjectID string    `json:"project_id"`
-	TaskID    string    `json:"task_id"`
-	Tool      string    `json:"tool"`
-	Args      string    `json:"args"`
-	Result    string    `json:"result"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        int64  `json:"id"`
+	ProjectID string `json:"project_id"`
+	TaskID    string `json:"task_id"`
+	Tool      string `json:"tool"`
+	Args      string `json:"args"`
+	Result    string `json:"result"`
+	// Status 是 v4.6.0 执行回执终态：pending（已登记未回执）/ ok / denied / error / timeout / pending_reconcile（上次中断待核对）。
+	Status     string    `json:"status,omitempty"`
+	DurationMs int64     `json:"duration_ms,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 type Asset struct {

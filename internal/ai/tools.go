@@ -27,6 +27,9 @@ type Registry struct {
 
 	// taskID binds brief persistence to the running task.
 	taskID string
+	// policy 是统一工具网关的策略门（v4.6.0）：任何工具在分发到 handler 之前
+	// 先过这里。nil 表示不启用。
+	policy func(name, args string) error
 
 	httpMu    sync.Mutex
 	httpCache map[string]httpCacheEntry
@@ -46,6 +49,12 @@ func (r *Registry) Execute(ctx context.Context, name, args string) (result strin
 	}
 	if strings.TrimSpace(args) == "" {
 		args = "{}"
+	}
+	// v4.6.0 统一网关策略门：先于 handler 执行，不依赖单个工具自觉检查。
+	if r.policy != nil {
+		if err := r.policy(name, args); err != nil {
+			return "ERROR: 策略拒绝: " + err.Error(), false, ""
+		}
 	}
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -122,7 +131,7 @@ func toolDef(name, desc string, props map[string]any, required []string) map[str
 }
 
 func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Task, logf func(level, format string, args ...any)) *Registry {
-	reg := &Registry{handlers: map[string]toolHandler{}, httpCache: map[string]httpCacheEntry{}}
+	reg := &Registry{handlers: map[string]toolHandler{}, httpCache: map[string]httpCacheEntry{}, policy: toolGatewayPolicy}
 	fetcher := scan.NewFetcher(scope, 8*time.Second, "quiet")
 	taskPorts, taskPortLimited := taskPortSet(task)
 	portAllowed := func(rawURL string) error {
@@ -402,6 +411,50 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		}
 		logf("ai", "记录事实[%s]: %s", f.Status, f.Statement)
 		return "已记录事实 " + f.ID, false, ""
+	}
+
+	// v4.6.0：执行轨迹全文检索（对标 ARTEX「worker 可检索其他 worker 轨迹」）。
+	// 没写成事实的报错、路径、响应片段也能按关键词找回，不必重复请求。
+	reg.defs = append(reg.defs, toolDef("search_attempts", "全文检索本任务此前的工具调用与响应（跨 worker、跨重启，最多回溯 400 条）。找不到线索或怀疑之前见过某个报错/路径/参数时先查这里，不要重复已经做过的请求。",
+		map[string]any{
+			"query": map[string]any{"type": "string", "description": "关键词（不区分大小写，匹配工具名/参数/响应）"},
+			"limit": map[string]any{"type": "integer", "description": "最多返回条数，默认 8，最大 20"},
+		}, []string{"query"}))
+	reg.handlers["search_attempts"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "ERROR: 参数错误", false, ""
+		}
+		if strings.TrimSpace(in.Query) == "" {
+			return "ERROR: query 不能为空", false, ""
+		}
+		hits, err := r.st.SearchAttempts(task.ID, in.Query, in.Limit)
+		if err != nil {
+			return "ERROR: 检索失败: " + err.Error(), false, ""
+		}
+		if len(hits) == 0 {
+			return "未找到匹配的历史尝试。", false, ""
+		}
+		type hit struct {
+			Receipt string `json:"receipt"`
+			Tool    string `json:"tool"`
+			Args    string `json:"args"`
+			Result  string `json:"result"`
+			Status  string `json:"status"`
+		}
+		out := make([]hit, 0, len(hits))
+		for _, a := range hits {
+			out = append(out, hit{
+				Receipt: fmt.Sprintf("R%d", a.ID), Tool: a.Tool,
+				Args:   clipRunes(strings.ReplaceAll(a.Args, "\n", " "), 200),
+				Result: clipRunes(strings.ReplaceAll(a.Result, "\n", " "), 600),
+				Status: a.Status,
+			})
+		}
+		return clip(toJSON(out), 6000), false, ""
 	}
 
 	reg.defs = append(reg.defs, toolDef("record_capability", "记录一个已验证可用的身份/会话/访问能力。只记录能力标识与入口，不记录明文口令或 token；默认 active。",
@@ -1084,15 +1137,17 @@ func rawHost(raw string) string {
 	return ""
 }
 
+// intentDependencyError 检查意图依赖的能力是否仍然 active。旧意图里可能残留
+// Planner 写进来的工具名（如 http_request），先经 cleanRequires 剔除再判定。
 func (r *Runner) intentDependencyError(in *model.Intent) error {
-	if len(in.Requires) == 0 {
+	if len(cleanRequires(in.Requires)) == 0 {
 		return nil
 	}
 	caps, err := r.st.ListCapabilities(in.ProjectID, "", 200)
 	if err != nil {
 		return fmt.Errorf("读取能力失败: %w", err)
 	}
-	for _, req := range in.Requires {
+	for _, req := range cleanRequires(in.Requires) {
 		req = strings.TrimSpace(req)
 		if req == "" {
 			continue

@@ -22,6 +22,7 @@ func TestWorkerSessionResetsContext(t *testing.T) {
 	var mu sync.Mutex
 	var workerRequests []chatRequest
 	workerTurn := 0
+	concludeCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req chatRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -32,6 +33,14 @@ func TestWorkerSessionResetsContext(t *testing.T) {
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if len(req.Tools) == 0 {
+			// v4.6.0 双阶段收尾：worker 到点后平台会发一条不带工具的 conclude 请求。
+			for _, m := range req.Messages {
+				if strings.Contains(m.Content, "Worker 收尾 conclude") {
+					concludeCalls++
+					io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"【收尾】已确认：首页标题 demo（回执 R1）；已试无效：无；推断：登录口可能是 /login；下一步：Worker2 先验证登录口"},"finish_reason":"stop"}],"usage":{"total_tokens":8}}`)
+					return
+				}
+			}
 			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"hypotheses\":[{\"priority\":1,\"goal\":\"验证入口\",\"precondition\":\"无\",\"action\":\"读取首页\",\"stop_condition\":\"拿到标题\",\"negative_control\":\"不存在路径返回 404\"}],\"gaps\":[]}"},"finish_reason":"stop"}],"usage":{"total_tokens":10}}`)
 			return
 		}
@@ -82,8 +91,30 @@ func TestWorkerSessionResetsContext(t *testing.T) {
 	if !strings.Contains(joined, "Worker 交接") {
 		t.Fatalf("worker 2 missing handoff note: %s", joined)
 	}
-	if !strings.Contains(joined, "上一 Worker 交接") || !strings.Contains(joined, "先看一下目标账本") {
-		t.Fatalf("worker 2 missing previous conclusion: %s", joined)
+	if !strings.Contains(joined, "上一 Worker 交接") || !strings.Contains(joined, "Worker2 先验证登录口") {
+		t.Fatalf("worker 2 missing v4.6.0 conclude handoff: %s", joined)
+	}
+	if concludeCalls != 1 {
+		t.Fatalf("expected exactly 1 conclude request before reset, got %d", concludeCalls)
+	}
+	// v4.6.0 执行回执：工具消息带【回执 R# · ok · 耗时】头，尝试表落库为 ok。
+	foundReceipt := false
+	for _, m := range workerRequests[2].Messages {
+		if m.Role == "tool" && strings.Contains(m.Content, "【回执 R") && strings.Contains(m.Content, "· ok ·") {
+			foundReceipt = true
+		}
+	}
+	if !foundReceipt {
+		t.Fatalf("tool message missing receipt header")
+	}
+	attempts, err := r.st.ListAttempts("t1", 20)
+	if err != nil || len(attempts) < 6 {
+		t.Fatalf("attempts not recorded: n=%d err=%v", len(attempts), err)
+	}
+	for _, a := range attempts {
+		if a.Status != "ok" {
+			t.Fatalf("attempt %d status = %q, want ok", a.ID, a.Status)
+		}
 	}
 	// The old worker's tool output must not be replayed into the new context.
 	if strings.Contains(second.Messages[1].Content, "UNTRUSTED_TOOL_OUTPUT") {
