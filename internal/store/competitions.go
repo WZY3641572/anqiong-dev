@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"anqiong/internal/id"
@@ -67,7 +68,7 @@ func (s *Store) CreateCompetition(c *model.Competition, apiToken string) error {
 	if c.TokenHeader == "" {
 		c.TokenHeader = "Authorization"
 	}
-	if c.TokenPrefix == "" {
+	if c.TokenPrefix == "" && (c.TokenHeader == "" || strings.EqualFold(c.TokenHeader, "Authorization")) {
 		c.TokenPrefix = "Bearer"
 	}
 	if c.SubmitMethod == "" {

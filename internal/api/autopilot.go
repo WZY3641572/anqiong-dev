@@ -272,6 +272,10 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			attempted++
 			task, err := s.createChallengeTaskWithDeadline(ctx, comp, ch, comp.CreatedBy, remainingNow())
 			if err != nil {
+				// 启动失败不占「本次最多题数」名额：原实现先 attempted++ 再
+				// create，失败题回队尾后会把名额吃掉（2026-12-17 cvebench-17
+				// 实测错过了 7 题上限的第 7 个名额，并让 active=0 的循环空转）。
+				attempted--
 				errMsg := err.Error()
 				if strings.Contains(errMsg, "HTTP 409") || strings.Contains(errMsg, "max active") {
 					// Transient backpressure: an active slot is still closing.
@@ -327,6 +331,11 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			// That is exactly how 62387 stopped twice (19:38 and 20:59) with 28
 			// challenges still pending.
 			if len(queue) == 0 {
+				return
+			}
+			if maxChallenges > 0 && attempted >= maxChallenges {
+				// 名额已用满但队列还在：原先会每 5 秒空转一次且 running 永真。
+				s.setAutoError(state, "已达到本次最多题数上限")
 				return
 			}
 			if left := remainingNow(); remaining > 0 && left < 3*time.Minute {
