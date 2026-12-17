@@ -25,8 +25,8 @@ import (
 )
 
 var (
-	version   = "4.4.0"
-	buildTime = "2026-12-15"
+	version   = "4.5.0"
+	buildTime = "2026-12-17"
 )
 
 func main() {

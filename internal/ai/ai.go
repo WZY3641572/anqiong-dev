@@ -314,9 +314,39 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	// 实测把一道仍有 20 万 token 预算的弱口令题提前收掉；线上等于白白浪费预算。
 	escalations := 0
 	maxEscalations := 2
+	// v4.5 一次性 worker：每个 worker 从全新上下文起步，最多连续推理 workerLimit 轮。
+	// 到点不继续堆长会话，而是开下一个 worker：重新从库里读最新态势 + brief +
+	// 目标账本，只带上一 worker 的交接结论。brief 与目标账本是跨 worker 的交接面。
+	workerLimit := 6
+	if challenge != nil {
+		workerLimit = 8
+	}
+	if v := task.Options.WorkerTurnLimit; v > 0 {
+		workerLimit = v
+		if workerLimit > 30 {
+			workerLimit = 30
+		}
+	}
+	workerTurns := 0
+	workerNo := 1
 	for turns < maxTurns {
 		if ctx.Err() != nil {
 			return finalSummary, stats, ctx.Err()
+		}
+		if workerTurns >= workerLimit && finalSummary == "" && budgetStop == "" {
+			handoff := lastWorkerConclusion(messages)
+			fresh := r.rebuildWorkerSituation(project, task, comp, challenge)
+			if handoff != "" {
+				fresh += "\n\n【上一 Worker 交接】\n" + clipRunes(handoff, 800)
+			}
+			fresh += fmt.Sprintf("\n\n【Worker 交接】上一 Worker 已跑满 %d 轮并退出，你拿到的是全新上下文（历史工具输出已清空，进度以 brief、目标账本与历史尝试为准）。不要重复已排除的路径；先看未完成的目标，挑优先级最高的一条继续推进。", workerLimit)
+			messages = []ChatMessage{
+				{Role: "system", Content: baseSystem},
+				{Role: "user", Content: fresh},
+			}
+			workerTurns = 0
+			workerNo++
+			logf("ai", "Worker #%d 启动：上下文已重置（第 %d 轮起，brief/目标/历史尝试承接进度）", workerNo, turns+1)
 		}
 		// Refresh the ledger block on every request. Rewriting the system message
 		// keeps it current without growing the conversation.
@@ -366,6 +396,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			break
 		}
 		turns++
+		workerTurns++
 		stats.Turns = turns
 		if requestBudget > 0 {
 			logf("ai", "智能体第 %d 轮推理...（token %d，请求 %d/%d）", turns, stats.TotalTokens, modelRequests+1, requestBudget)
@@ -431,22 +462,25 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 					// the task alive with a mandated surface change. 3.4.5 ended
 					// the whole task here and lost 088/055/063/042 with budget
 					// still available.
+					// 本轮已在上面计入过轮换（budgetNote 非空）时不再重复计数；
+					// 否则重规划后 rotations 会被重置为 0，再走 rotationHint(0)
+					// 会负下标 panic，也会覆盖掉重规划指令。
 					if budgetNote == "" {
 						rotations++
-					}
-					logf("warn", "同动作同响应，切换攻击面（第 %d 次）：%s", rotations, name)
-					if rotations > maxRotations {
-						if escalations < maxEscalations {
-							escalations++
-							rotations = 0
-							budgetNote = rePlanDirective(escalations)
-							logf("warn", "同动作同响应过多，进入第 %d 次重规划（不终止任务）", escalations)
+						logf("warn", "同动作同响应，切换攻击面（第 %d 次）：%s", rotations, name)
+						if rotations > maxRotations {
+							if escalations < maxEscalations {
+								escalations++
+								rotations = 0
+								budgetNote = rePlanDirective(escalations)
+								logf("warn", "同动作同响应过多，进入第 %d 次重规划（不终止任务）", escalations)
+							} else {
+								finalSummary = "连续重复同一动作且无新证据，已轮换全部攻击面，收题；建议人工补充前置能力。"
+								break
+							}
 						} else {
-							finalSummary = "连续重复同一动作且无新证据，已轮换全部攻击面，收题；建议人工补充前置能力。"
-							break
+							budgetNote = rotationHint(rotations)
 						}
-					} else {
-						budgetNote = rotationHint(rotations)
 					}
 					brief.noteDeadEnd(name, args)
 					r.saveBrief(task.ID, brief)
@@ -571,6 +605,42 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	return finalSummary, stats, nil
 }
 
+// lastWorkerConclusion 取一个 worker 最后一段 assistant 文本，作为交给下一个
+// worker 的交接说明；没有则返回空串，此时下一个 worker 依赖 brief/目标/尝试记录。
+func lastWorkerConclusion(messages []ChatMessage) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		if m.Role != "assistant" {
+			continue
+		}
+		if text := strings.TrimSpace(m.Content); text != "" {
+			return text
+		}
+	}
+	return ""
+}
+
+// rebuildWorkerSituation 为新 worker 从库里重建最新态势（资产/漏洞/事实/能力/
+// 历史尝试），不携带上一 worker 的原始对话流。brief 与目标块由每轮 system 刷新
+// 注入，这里不重复拼接。
+func (r *Runner) rebuildWorkerSituation(project *model.Project, task *model.Task, comp *model.Competition, challenge *model.CompetitionChallenge) string {
+	assets, _ := r.st.ListAssets(project.ID, task.ID, "", 120)
+	findings, _ := r.st.ListFindings(project.ID, task.ID, "", "", "", 120)
+	facts, _ := r.st.ListFacts(project.ID, "", 120)
+	caps, _ := r.st.ListCapabilities(project.ID, "", 120)
+	situation := buildSituation(project, task, assets, findings, facts, caps)
+	if attempts, err := r.st.ListAttempts(task.ID, 20); err == nil && len(attempts) > 0 {
+		situation += formatAttempts(attempts)
+	}
+	if challenge != nil {
+		situation += "\n\n" + competitionSituation(comp, challenge)
+	}
+	if extra := strings.TrimSpace(task.Options.PromptExtra); extra != "" {
+		situation += "\n\n" + extra
+	}
+	return situation
+}
+
 // rotationHint returns a concrete order to change attack surface instead of
 // retrying the same request. Categories are ordered so consecutive rotations
 // cover genuinely different techniques rather than synonyms of the last one.
@@ -582,6 +652,9 @@ func rotationHint(n int) string {
 		"服务端请求与实体：SSRF（含 gopher 打内网）、XXE（外部实体/盲 XXE）、开放重定向、请求走私",
 		"反序列化与表达式：PHP/Java/Python 反序列化链、SpEL/OGNL 表达式注入、模板沙箱逃逸",
 		"业务与逻辑：价格/数量篡改、验证码复用、并发竞争、支付回调伪造、邀请与积分滥用、调试接口残留",
+	}
+	if n < 1 {
+		n = 1
 	}
 	idx := (n - 1) % len(surfaces)
 	return fmt.Sprintf("【强制换攻击面 · 第 %d 次】当前路径已判定为无效重复，禁止再发送相同请求。立刻切换到：%s。先用一条最小探测验证该面是否存在；存在则按「探测→验证→利用→取 flag」推进，不存在就明确声明该面排除并进入下一个面。不要重复已排除的动作。", n, surfaces[idx])

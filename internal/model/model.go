@@ -152,7 +152,10 @@ type TaskOptions struct {
 	// It includes the planner and the final summarizer, so it is deliberately
 	// a hard outer bound, not "worker turns".
 	MaxModelRequests int  `json:"max_model_requests,omitempty"`
-	Resume           bool `json:"resume,omitempty"`
+	// WorkerTurnLimit 是单个一次性 worker 允许连续推理的最大轮数（v4.5）。
+	// 0 表示默认：普通任务 6 轮，赛事任务 8 轮；到点换新 worker 并重置上下文。
+	WorkerTurnLimit int `json:"worker_turn_limit,omitempty"`
+	Resume          bool `json:"resume,omitempty"`
 	// PromptExtra carries competition-level lessons and a category playbook
 	// into the solver prompt. It is written by the platform, not by a user
 	// request, and never contains credentials.
