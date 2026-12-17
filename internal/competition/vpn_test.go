@@ -92,3 +92,23 @@ func TestVPNRuntimeProfileNotStarted(t *testing.T) {
 		t.Fatal("new manager should have no profile")
 	}
 }
+
+func TestVPNLogFatalIgnoresPushOptionsNoise(t *testing.T) {
+	log := `2026-12-17 10:27:02 PUSH: Received control message: 'PUSH_REPLY,route 10.254.1.0 255.255.255.0'
+2026-12-17 10:27:02 Options error: option 'route' cannot be used in this context ([PUSH-OPTIONS])
+2026-12-17 10:27:02 Options error: option 'route' cannot be used in this context ([PUSH-OPTIONS])
+2026-12-17 10:27:02 Initialization Sequence Completed
+`
+	if vpnLogFatal(log) {
+		t.Fatal("PUSH-OPTIONS route noise must not be treated as fatal")
+	}
+	if !vpnLogFatal("Options error: --remote is missing\n") {
+		t.Fatal("real options error must be fatal")
+	}
+	if !vpnLogFatal("2026-12-17 Exiting due to fatal error\n") {
+		t.Fatal("fatal exit must be detected")
+	}
+	if !vpnLogFatal("AUTH_FAILED: auth failure\n") {
+		t.Fatal("auth failure must be fatal")
+	}
+}

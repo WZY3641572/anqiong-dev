@@ -163,10 +163,18 @@ func (m *Manager) CreateFromDraft(ctx context.Context, draft *model.CompetitionD
 	if err := m.st.CreateProject(project); err != nil {
 		return nil, fmt.Errorf("创建赛事项目失败: %w", err)
 	}
+	// TSecBench 用 BENCHMARK_TOKEN 请求头且原始 token（不带 Bearer）。空
+	// token_prefix 不能再被 fallback 成 "Bearer"，否则同步题目固定 404
+	// task_not_found（2026-12-17 实测）。
+	tokenHeader := fallback(draft.TokenHeader, "Authorization")
+	tokenPrefix := fallback(draft.TokenPrefix, "Bearer")
+	if strings.EqualFold(strings.TrimSpace(tokenHeader), "BENCHMARK_TOKEN") {
+		tokenPrefix = strings.TrimSpace(draft.TokenPrefix)
+	}
 	comp := &model.Competition{
 		Name: name, Platform: fallback(draft.Platform, "TSecBench"), ProjectID: project.ID,
-		APIBase: strings.TrimSpace(draft.APIBase), TokenHeader: fallback(draft.TokenHeader, "Authorization"),
-		TokenPrefix: fallback(draft.TokenPrefix, "Bearer"), ListPath: strings.TrimSpace(draft.ListPath),
+		APIBase: strings.TrimSpace(draft.APIBase), TokenHeader: tokenHeader,
+		TokenPrefix: tokenPrefix, ListPath: strings.TrimSpace(draft.ListPath),
 		StartPath: strings.TrimSpace(draft.StartPath), SubmitPath: strings.TrimSpace(draft.SubmitPath),
 		SubmitMethod: fallback(draft.SubmitMethod, "POST"), SubmitContentType: fallback(draft.SubmitContentType, "application/json"),
 		SubmitBody: strings.TrimSpace(draft.SubmitBody), SubmitSuccessField: draft.SubmitSuccessField,

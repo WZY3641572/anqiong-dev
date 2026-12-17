@@ -452,11 +452,11 @@ func (v *VPNManager) Start(profile *model.VPNProfile, config, username, password
 	case <-time.After(4 * time.Second):
 	}
 	// 有些 OpenVPN 在打印 "Options error" 后不会立刻退出；不能只凭进程存活就报成功。
-	msg := strings.ToLower(v.tail(logPath, 20))
-	for _, fatal := range []string{"options error", "cannot open tun/tap", "exiting due to fatal error", "auth failure"} {
-		if strings.Contains(msg, fatal) {
-			return fmt.Errorf("%s", v.tail(logPath, 8))
-		}
+	// 但 PUSH-OPTIONS 上下文里的 "Options error: option 'route' cannot be used
+	// in this context" 是服务端推送 route 而客户端配置了 route-nopull 时的正常噪声
+	// （2026-12-17 TSecBench CVE-Bench 实测），进程仍在正常建链，不能判为致命。
+	if vpnLogFatal(v.tail(logPath, 40)) {
+		return fmt.Errorf("%s", v.tail(logPath, 8))
 	}
 	return nil
 }
@@ -512,6 +512,25 @@ func (v *VPNManager) Tail(lines int) string {
 	path := v.logPath
 	v.mu.Unlock()
 	return v.tail(path, lines)
+}
+
+// vpnLogFatal reports whether an OpenVPN startup log contains a fatal error.
+// "Options error" lines inside PUSH-OPTIONS (e.g. "option 'route' cannot be
+// used in this context" when the pushed routes conflict with route-nopull)
+// are benign noise from the server push and must not fail the connection.
+func vpnLogFatal(raw string) bool {
+	for _, line := range strings.Split(raw, "\n") {
+		low := strings.ToLower(line)
+		if strings.Contains(low, "[push-options]") {
+			continue
+		}
+		for _, fatal := range []string{"options error", "cannot open tun/tap", "exiting due to fatal error", "auth failure"} {
+			if strings.Contains(low, fatal) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func rewriteAuthUserPass(config, authPath string) string {
