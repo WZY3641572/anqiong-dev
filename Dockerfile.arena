@@ -62,10 +62,10 @@ RUN if [ "$INSTALL_CTF_PY_TOOLS" = "1" ]; then \
 COPY --from=tools /out/tools/ffuf /usr/local/bin/ffuf
 COPY --from=tools /out/tools/nuclei /usr/local/bin/nuclei
 RUN mkdir -p /opt/nuclei-templates \
-    && ( curl --http1.1 -fsSL --retry 3 --retry-delay 2 --retry-all-errors \
+    && ( curl --http1.1 -fsSL --max-time 90 --connect-timeout 15 \
          "https://codeload.github.com/projectdiscovery/nuclei-templates/tar.gz/refs/heads/main" -o /tmp/templates.tar.gz \
          && tar -xzf /tmp/templates.tar.gz -C /opt/nuclei-templates --strip-components=1 && rm -f /tmp/templates.tar.gz \
-         || echo "[warn] nuclei-templates 下载失败，运行时不依赖模板库也可工作" )
+         || echo "[warn] nuclei-templates 下载超时/失败，已跳过；运行时不依赖模板库也可工作" )
 
 WORKDIR /app
 COPY --from=build /out/anqiong /app/anqiong
