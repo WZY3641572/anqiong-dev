@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -15,18 +16,20 @@ import (
 
 	"anqiong/internal/ai"
 	"anqiong/internal/api"
+	"anqiong/internal/arena"
 	"anqiong/internal/autopilot"
 	"anqiong/internal/competition"
 	"anqiong/internal/config"
 	"anqiong/internal/engine"
 	"anqiong/internal/events"
 	"anqiong/internal/lab"
+	"anqiong/internal/selfcheck"
 	"anqiong/internal/store"
 )
 
 var (
-	version   = "4.6.6"
-	buildTime = "2026-12-17"
+	version   = "4.7.0"
+	buildTime = "2026-12-18"
 )
 
 func main() {
@@ -34,12 +37,30 @@ func main() {
 		runAutopilot(os.Args[2:])
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "arena" {
+		runArena(os.Args[2:])
+		return
+	}
 	addr := flag.String("addr", "", "监听地址，例如 0.0.0.0:8787")
 	dataDir := flag.String("data", "", "数据目录")
 	showVersion := flag.Bool("version", false, "显示版本")
+	selfcheckFlag := flag.Bool("selfcheck", false, "运行环境自检并输出 JSON 后退出")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("anqiong %s (%s)\n", version, buildTime)
+		return
+	}
+	if *selfcheckFlag {
+		dir := *dataDir
+		if dir == "" {
+			dir = os.Getenv("ANQIONG_DATA_DIR")
+		}
+		rep := selfcheck.Run(version, dir)
+		out, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(out))
+		if !rep.OK {
+			os.Exit(1)
+		}
 		return
 	}
 	if *addr != "" {
@@ -146,6 +167,44 @@ func runAutopilot(args []string) {
 	}); err != nil {
 		log.Fatalf("autopilot 失败: %v", err)
 	}
+}
+
+// runArena 是「阿里 Agent 攻防挑战赛」等单题串行赛制的无头入口。
+// 官方调度网关协议公布前，支持 --mock 在本地用 Mock 调度器验证完整状态机
+// （多 flag 账本、提示宝箱购买与注入、唯一一次 reset、切题）。
+func runArena(args []string) {
+	fs := flag.NewFlagSet("arena", flag.ExitOnError)
+	mock := fs.Bool("mock", false, "使用内置 Mock 调度器跑通状态机演示")
+	dataDir := fs.String("data", "", "数据目录")
+	showVersion := fs.Bool("version", false, "显示版本")
+	_ = fs.Parse(args)
+	if *showVersion {
+		fmt.Printf("anqiong arena %s (%s)\n", version, buildTime)
+		return
+	}
+	if *dataDir != "" {
+		os.Setenv("ANQIONG_DATA_DIR", *dataDir)
+	}
+	logf := func(level, format string, a ...any) {
+		payload := map[string]any{"ts": time.Now().Format(time.RFC3339), "level": level, "msg": fmt.Sprintf(format, a...)}
+		b, _ := json.Marshal(payload)
+		fmt.Println(string(b))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if *mock {
+		ok, logs := arena.RunMock(ctx, logf)
+		for _, l := range logs {
+			fmt.Println(l)
+		}
+		if !ok {
+			os.Exit(1)
+		}
+		return
+	}
+	// 真实调度模式：HTTP 客户端与状态机已就绪（internal/arena），引擎求解器
+	// 与官方字段映射待 2027-01-11 调试窗口的官方接入文档/样题对齐后接入。
+	log.Fatal("arena 真实调度模式待官方接入文档公布后接线；当前请用 `anqiong arena --mock` 验证状态机")
 }
 
 func printBanner(cfg *config.Config, needsSetup bool) {

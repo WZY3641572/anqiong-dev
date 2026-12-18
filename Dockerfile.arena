@@ -1,0 +1,72 @@
+# 阿里 Agent 攻防挑战赛 专用离线镜像（linux/amd64，<4GB）。
+# 约束依据官方参赛手册：容器禁外网、8C/16G/30G、保留 /etc/passwd /etc/group /bin/bash。
+# 构建： docker build -f Dockerfile.arena -t anqiong-arena:5.0.0 .
+# 导出： docker save anqiong-arena:5.0.0 | gzip > agent.tar.gz
+# 自检： docker run --rm anqiong-arena:5.0.0 /app/anqiong --selfcheck
+
+ARG GO_VERSION=1.27
+FROM golang:${GO_VERSION}-alpine AS build
+
+ARG VERSION=4.7.0
+ARG BUILD_TIME=2026-12-18
+
+WORKDIR /src
+ENV CGO_ENABLED=0
+ENV GOOS=linux
+ENV GOARCH=amd64
+ENV GOFLAGS=-trimpath
+ENV GOPROXY=https://goproxy.cn,direct
+
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.buildTime=${BUILD_TIME}" -o /out/anqiong ./cmd/anqiong
+
+# 离线取证/利用工具：构建阶段下载，运行时零外网依赖。
+FROM debian:12-slim AS runtime
+
+ARG FFUF_VERSION=2.1.0
+ARG NUCLEI_VERSION=3.3.7
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash ca-certificates curl wget jq netcat-openbsd dnsutils \
+        nmap sqlmap file binutils gdb strace procps less \
+        python3 python3-pip git tar unzip xz-utils openssl \
+        libcap2-bin \
+    && pip3 install --no-cache-dir --break-system-packages \
+        pwntools requests z3-solver pycryptodome \
+    && apt-get purge -y --auto-remove python3-pip \
+    && rm -rf /var/lib/apt/lists/* /root/.cache/pip
+
+# ffuf / nuclei 二进制与 nuclei 模板库（离线可用）。
+RUN mkdir -p /opt/tools /opt/nuclei-templates \
+    && curl -fsSL "https://github.com/ffuf/ffuf/releases/download/v${FFUF_VERSION}/ffuf_${FFUF_VERSION}_linux_amd64.tar.gz" \
+       | tar -xz -C /opt/tools ffuf \
+    && curl -fsSL "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_amd64.zip" -o /tmp/nuclei.zip \
+    && unzip -q /tmp/nuclei.zip nuclei -d /opt/tools && rm -f /tmp/nuclei.zip \
+    && git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates.git /opt/nuclei-templates \
+    && rm -rf /opt/nuclei-templates/.git \
+    && chmod +x /opt/tools/*
+
+WORKDIR /app
+COPY --from=build /out/anqiong /app/anqiong
+COPY scripts/arena-entrypoint.sh /app/arena-entrypoint.sh
+RUN chmod +x /app/arena-entrypoint.sh /app/anqiong \
+    && mkdir -p /app/data \
+    && /app/anqiong --selfcheck --data /app/data >/dev/null
+
+# 正赛全部参数由平台注入环境变量（队伍 token、调度网关、模型网关、模型 id 等），
+# 镜像内不保存任何密钥。
+ENV ANQIONG_BIND=0.0.0.0:8787 \
+    ANQIONG_DATA_DIR=/app/data \
+    ARENA_ROLE=auto \
+    PATH="/opt/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+EXPOSE 8787
+VOLUME ["/app/data"]
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
+  CMD /app/anqiong --selfcheck --data /app/data >/dev/null || exit 1
+
+ENTRYPOINT ["/app/arena-entrypoint.sh"]
