@@ -37,15 +37,26 @@ RUN apk add --no-cache git \
 FROM debian:12-slim AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# 构建机在国内时直连 deb.debian.org 很慢，改用阿里云镜像源加速（仅构建期使用）。
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
         bash ca-certificates curl wget jq netcat-openbsd dnsutils \
         nmap sqlmap file binutils gdb strace procps less \
-        python3 python3-pip git tar unzip xz-utils openssl \
+        python3 git tar unzip xz-utils openssl \
         libcap2-bin \
-    && pip3 install --no-cache-dir --break-system-packages \
-        pwntools requests z3-solver pycryptodome \
-    && apt-get purge -y --auto-remove python3-pip \
-    && rm -rf /var/lib/apt/lists/* /root/.cache/pip
+    && rm -rf /var/lib/apt/lists/*
+
+# 逆向/密码学 Python 工具链按需安装（体积较大，P1 阶段默认开启）：
+#   docker build -f Dockerfile.arena --build-arg INSTALL_CTF_PY_TOOLS=1 ...
+ARG INSTALL_CTF_PY_TOOLS=0
+RUN if [ "$INSTALL_CTF_PY_TOOLS" = "1" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends python3-pip \
+      && pip3 install --no-cache-dir --break-system-packages \
+         -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
+         pwntools requests z3-solver pycryptodome \
+      && apt-get purge -y --auto-remove python3-pip \
+      && rm -rf /var/lib/apt/lists/* /root/.cache/pip; \
+    fi
 
 # nuclei 模板库（离线可用；构建期网络受限时降级但不阻塞镜像构建）。
 COPY --from=tools /out/tools/ffuf /usr/local/bin/ffuf
