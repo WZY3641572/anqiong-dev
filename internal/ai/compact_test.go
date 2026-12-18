@@ -32,3 +32,19 @@ func TestCompactToolHistory(t *testing.T) {
 		t.Fatalf("compacted runes = %d, want <= 6000", len([]rune(got)))
 	}
 }
+
+func TestCompactToolHistoryStripsHTMLNoise(t *testing.T) {
+	page := "<!doctype html><html><head><style>" + strings.Repeat("body{color:red}", 800) +
+		"</style><script>" + strings.Repeat("var x=1;", 1200) +
+		"</script></head><body><!-- " + strings.Repeat("comment ", 300) + " --><h1>登录</h1><p>flag{html_kept_body_1}</p></body></html>"
+	got := compactToolHistory(page)
+	if strings.Contains(got, "var x=1") || strings.Contains(got, "comment") || strings.Contains(got, "color:red") {
+		t.Fatalf("html noise was not stripped: %s", got[:120])
+	}
+	if !strings.Contains(got, "flag{html_kept_body_1}") || !strings.Contains(got, "登录") {
+		t.Fatalf("body evidence lost: %s", got)
+	}
+	if len([]rune(got)) > 6000 {
+		t.Fatalf("compacted runes = %d, want <= 6000", len([]rune(got)))
+	}
+}

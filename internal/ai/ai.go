@@ -469,6 +469,41 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		}
 		// turnNotes 收集本回合要追加的提示，等所有 tool 响应写完后统一追加。
 		// 直接插在 tool 响应之间会破坏 tool_call 配对，部分 endpoint 直接返回 400。
+		// 同一回合内多个只读 HTTP 调用并行执行：模型经常一次给出 2~5 个
+		// 独立探测请求（不同路径/参数），串行执行白白拉长单题耗时。
+		type preExecResult struct {
+			result  string
+			done    bool
+			summary string
+			dur     time.Duration
+		}
+		preExec := map[string]preExecResult{}
+		if len(msg.ToolCalls) >= 2 && allParallelSafeTools(msg.ToolCalls) {
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			for _, call := range msg.ToolCalls {
+				call := call
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					started := time.Now()
+					var pr preExecResult
+					func() {
+						defer func() {
+							if rec := recover(); rec != nil {
+								pr = preExecResult{result: fmt.Sprintf("ERROR: 工具执行异常: %v", rec)}
+							}
+						}()
+						pr.result, pr.done, pr.summary = registry.Execute(ctx, call.Function.Name, call.Function.Arguments)
+					}()
+					pr.dur = time.Since(started)
+					mu.Lock()
+					preExec[call.ID] = pr
+					mu.Unlock()
+				}()
+			}
+			wg.Wait()
+		}
 		var turnNotes []string
 		for _, call := range msg.ToolCalls {
 			toolCalls++
@@ -507,8 +542,16 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			if attemptErr != nil {
 				logf("warn", "调用意图登记失败: %v", attemptErr)
 			}
-			result, done, summary := registry.Execute(ctx, name, args)
-			callDur := time.Since(callStart)
+			var result string
+			var done bool
+			var summary string
+			var callDur time.Duration
+			if pre, ok := preExec[call.ID]; ok {
+				result, done, summary, callDur = pre.result, pre.done, pre.summary, pre.dur
+			} else {
+				result, done, summary = registry.Execute(ctx, name, args)
+				callDur = time.Since(callStart)
+			}
 			callStatus := receiptStatus(result, done)
 			if attemptID > 0 {
 				_ = r.st.FinishAttempt(attemptID, result, callStatus, callDur.Milliseconds())
@@ -603,6 +646,28 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 						Confidence: "high",
 						CreatedBy:  "harness",
 					})
+					// 赛事模式：harness 直接代为提交，不再等模型多走一轮。模型在
+					// 拿到含 flag 的响应后可能正好撞上请求/时间/轮次上限而没机会
+					// 调用 submit_flag，这一轮的差距就是白丢的分。提交是幂等的，
+					// 模型随后仍手动调用 submit_flag 也不会重复计分。
+					if r.flags != nil && task.Options.CompetitionID != "" && task.Options.ChallengeID != "" {
+						sub, err := r.flags.SubmitFlag(ctx, task.Options.CompetitionID, task.Options.ChallengeID, fl)
+						if err == nil && sub != nil && sub.Verdict == model.SubmissionAccepted {
+							logf("warn", "harness 自动提交 flag 被接受：%s", fl)
+							turnNotes = append(turnNotes, "【harness 已自动提交 flag 并被赛事平台接受】"+fl+"。题目已完成，不要再调用 submit_flag 或继续探测，直接输出最终结论。")
+							finalSummary = "flag 已提交并被赛事平台接受。"
+							done = true
+							break
+						}
+						if err == nil && sub != nil {
+							logf("warn", "harness 自动提交未被接受（verdict=%s）：%s", sub.Verdict, fl)
+							turnNotes = append(turnNotes, "【harness 已自动提交候选 flag】"+fl+"，平台判定 "+sub.Verdict+"（"+truncate(sub.Message, 200)+"）。若该串只是误报可忽略；若确认是正确 flag 的变体，请按平台要求的完整格式再次调用 submit_flag。")
+							continue
+						}
+						if err != nil {
+							logf("warn", "harness 自动提交失败：%v", err)
+						}
+					}
 					directive := "【harness 已捕获 flag】" + fl + "。如果这是本题 flag：赛事模式下立即调用 submit_flag 提交；普通任务调用 finish 并在结论里原文引用。不要再继续无意义的探测。"
 					turnNotes = append(turnNotes, directive)
 				}
@@ -1263,6 +1328,26 @@ func systemPrompt(project *model.Project, task *model.Task) string {
 任务：%s（模式 %s）。`, strings.Join(project.Targets, ", "), project.Authorized, task.Name, task.Mode)
 }
 
+// parallelSafeToolNames 是同一回合可以并发执行的只读网络工具。写状态类
+// 工具（intent/fact/submit_flag/finish）与能力闸门相关工具保持串行，避免
+// 改变审计顺序或让后续调用依赖同回合内尚未生效的状态。
+var parallelSafeToolNames = map[string]bool{
+	"http_request": true,
+	"http_raw":     true,
+}
+
+func allParallelSafeTools(calls []ToolCall) bool {
+	if len(calls) < 2 {
+		return false
+	}
+	for _, c := range calls {
+		if !parallelSafeToolNames[c.Function.Name] {
+			return false
+		}
+	}
+	return true
+}
+
 func wrapUntrusted(s string) string {
 	nonce := untrustedNonce()
 	return "<<<UNTRUSTED_TOOL_OUTPUT " + nonce + ">>>\n" + s + "\n<<<END_UNTRUSTED_TOOL_OUTPUT " + nonce + ">>>"
@@ -1281,12 +1366,48 @@ func compactToolHistory(s string) string {
 	if len(r) <= maxBytes {
 		return s
 	}
+	// HTML 页面先剥掉脚本/样式/注释再截断：这类内容占页面体量的大头却几乎
+	// 不含有效证据，剥完往往能整页保留，证据反而比硬截断更完整、更省 token。
+	if html := shrinkHTML(s); html != "" && len([]rune(html)) < len(r) {
+		s = html
+		r = []rune(s)
+		if len(r) <= maxBytes {
+			return s
+		}
+	}
 	head := 4000
 	tail := 1500
 	if head+tail >= len(r) {
 		return s
 	}
 	return string(r[:head]) + fmt.Sprintf("\n...[中间省略 %d 字，避免重复占用上下文]...\n", len(r)-head-tail) + string(r[len(r)-tail:])
+}
+
+var (
+	htmlScriptRe  = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
+	htmlStyleRe   = regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`)
+	htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
+	htmlSpaceRe   = regexp.MustCompile(`[ \t\r\f\v]+`)
+	htmlBlankRe   = regexp.MustCompile(`\n\s*\n+`)
+)
+
+// shrinkHTML 返回去掉脚本、样式、注释并压缩空白后的文本；非 HTML 内容返回空串。
+func shrinkHTML(s string) string {
+	head := s
+	if len(head) > 4096 {
+		head = head[:4096]
+	}
+	lower := strings.ToLower(head)
+	if !strings.Contains(lower, "<html") && !strings.Contains(lower, "<!doctype html") && !strings.Contains(lower, "<body") {
+		return ""
+	}
+	out := htmlCommentRe.ReplaceAllString(s, " ")
+	out = htmlScriptRe.ReplaceAllString(out, " ")
+	out = htmlStyleRe.ReplaceAllString(out, " ")
+	out = htmlSpaceRe.ReplaceAllString(out, " ")
+	out = strings.ReplaceAll(out, "\r", "")
+	out = htmlBlankRe.ReplaceAllString(out, "\n")
+	return strings.TrimSpace(out)
 }
 
 func fallback(v, def string) string {
