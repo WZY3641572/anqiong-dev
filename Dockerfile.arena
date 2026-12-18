@@ -22,11 +22,19 @@ RUN go mod download
 COPY . .
 RUN go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.buildTime=${BUILD_TIME}" -o /out/anqiong ./cmd/anqiong
 
-# 离线取证/利用工具：构建阶段下载，运行时零外网依赖。
-FROM debian:12-slim AS runtime
+# 通过 Go 模块代理构建 ffuf / nuclei（比 GitHub Release 下载稳定，构建期一次性完成）。
+FROM golang:${GO_VERSION}-alpine AS tools
+ARG FFUF_VERSION=v2.1.0
+ARG NUCLEI_VERSION=v3.3.7
+ENV CGO_ENABLED=0
+ENV GOPROXY=https://goproxy.cn,direct
+ENV GOBIN=/out/tools
+RUN apk add --no-cache git \
+    && go install github.com/ffuf/ffuf/v2@${FFUF_VERSION} \
+    && go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@${NUCLEI_VERSION}
 
-ARG FFUF_VERSION=2.1.0
-ARG NUCLEI_VERSION=3.3.7
+# 离线取证/利用工具：构建阶段安装，运行时零外网依赖。
+FROM debian:12-slim AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -39,15 +47,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get purge -y --auto-remove python3-pip \
     && rm -rf /var/lib/apt/lists/* /root/.cache/pip
 
-# ffuf / nuclei 二进制与 nuclei 模板库（离线可用）。
-RUN mkdir -p /opt/tools /opt/nuclei-templates \
-    && curl -fsSL "https://github.com/ffuf/ffuf/releases/download/v${FFUF_VERSION}/ffuf_${FFUF_VERSION}_linux_amd64.tar.gz" \
-       | tar -xz -C /opt/tools ffuf \
-    && curl -fsSL "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_amd64.zip" -o /tmp/nuclei.zip \
-    && unzip -q /tmp/nuclei.zip nuclei -d /opt/tools && rm -f /tmp/nuclei.zip \
-    && git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates.git /opt/nuclei-templates \
-    && rm -rf /opt/nuclei-templates/.git \
-    && chmod +x /opt/tools/*
+# nuclei 模板库（离线可用；构建期网络受限时降级但不阻塞镜像构建）。
+COPY --from=tools /out/tools/ffuf /usr/local/bin/ffuf
+COPY --from=tools /out/tools/nuclei /usr/local/bin/nuclei
+RUN mkdir -p /opt/nuclei-templates \
+    && ( curl --http1.1 -fsSL --retry 3 --retry-delay 2 --retry-all-errors \
+         "https://codeload.github.com/projectdiscovery/nuclei-templates/tar.gz/refs/heads/main" -o /tmp/templates.tar.gz \
+         && tar -xzf /tmp/templates.tar.gz -C /opt/nuclei-templates --strip-components=1 && rm -f /tmp/templates.tar.gz \
+         || echo "[warn] nuclei-templates 下载失败，运行时不依赖模板库也可工作" )
 
 WORKDIR /app
 COPY --from=build /out/anqiong /app/anqiong
@@ -61,7 +68,7 @@ RUN chmod +x /app/arena-entrypoint.sh /app/anqiong \
 ENV ANQIONG_BIND=0.0.0.0:8787 \
     ANQIONG_DATA_DIR=/app/data \
     ARENA_ROLE=auto \
-    PATH="/opt/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 EXPOSE 8787
 VOLUME ["/app/data"]
