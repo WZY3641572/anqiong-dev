@@ -418,10 +418,10 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 
 	// v4.6.0：执行轨迹全文检索（对标 ARTEX「worker 可检索其他 worker 轨迹」）。
 	// 没写成事实的报错、路径、响应片段也能按关键词找回，不必重复请求。
-	reg.defs = append(reg.defs, toolDef("search_attempts", "全文检索本任务此前的工具调用与响应（跨 worker、跨重启，最多回溯 400 条）。找不到线索或怀疑之前见过某个报错/路径/参数时先查这里，不要重复已经做过的请求。",
+	reg.defs = append(reg.defs, toolDef("search_attempts", "定向回查本任务此前的工具调用与响应（跨 worker、跨重启，最多回溯 400 条）。仅在确知要找某个具体报错/路径/参数时使用；每轮最多 1~2 次，同一关键词不要重复检索；禁止用猜测性关键词刷检索。",
 		map[string]any{
-			"query": map[string]any{"type": "string", "description": "关键词（不区分大小写，匹配工具名/参数/响应）"},
-			"limit": map[string]any{"type": "integer", "description": "最多返回条数，默认 8，最大 20"},
+			"query": map[string]any{"type": "string", "description": "具体关键词（不区分大小写，匹配工具名/参数/响应）"},
+			"limit": map[string]any{"type": "integer", "description": "最多返回条数，默认 6，最大 12"},
 		}, []string{"query"}))
 	reg.handlers["search_attempts"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
@@ -433,6 +433,12 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		}
 		if strings.TrimSpace(in.Query) == "" {
 			return "ERROR: query 不能为空", false, ""
+		}
+		if in.Limit <= 0 {
+			in.Limit = 6
+		}
+		if in.Limit > 12 {
+			in.Limit = 12
 		}
 		hits, err := r.st.SearchAttempts(task.ID, in.Query, in.Limit)
 		if err != nil {
@@ -452,12 +458,12 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		for _, a := range hits {
 			out = append(out, hit{
 				Receipt: fmt.Sprintf("R%d", a.ID), Tool: a.Tool,
-				Args:   clipRunes(strings.ReplaceAll(a.Args, "\n", " "), 200),
-				Result: clipRunes(strings.ReplaceAll(a.Result, "\n", " "), 600),
+				Args:   clipRunes(strings.ReplaceAll(a.Args, "\n", " "), 160),
+				Result: clipRunes(strings.ReplaceAll(a.Result, "\n", " "), 400),
 				Status: a.Status,
 			})
 		}
-		return clip(toJSON(out), 6000), false, ""
+		return clip(toJSON(out), 3600), false, ""
 	}
 
 	reg.defs = append(reg.defs, toolDef("record_capability", "记录一个已验证可用的身份/会话/访问能力。只记录能力标识与入口，不记录明文口令或 token；默认 active。",

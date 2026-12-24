@@ -842,6 +842,11 @@ func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *mode
 	if lessons := s.competitionLessonsFor(comp.ID, ch.Title); lessons != "" {
 		extra = append(extra, "【本赛事已验证路径（✓=已成功可复用，✗=已失败勿重踩；均不保证本题适用，以实时证据为准）】\n"+lessons)
 	}
+	// Carry the same challenge's prior task brief/facts/recent actions across
+	// redeploy or partial-flag retries; competition facts are task-scoped.
+	if handoff := s.priorTaskHandoff(project.ID, ch); handoff != "" {
+		extra = append(extra, handoff)
+	}
 	if len(extra) > 0 {
 		opts.PromptExtra = strings.Join(extra, "\n\n")
 	}
