@@ -151,10 +151,19 @@ type TaskOptions struct {
 	// MaxModelRequests caps chat-completion requests for one competition task.
 	// It includes the planner and the final summarizer, so it is deliberately
 	// a hard outer bound, not "worker turns".
-	MaxModelRequests int  `json:"max_model_requests,omitempty"`
+	MaxModelRequests int `json:"max_model_requests,omitempty"`
+	// 动态预算（v4.9.0）：UnlimitedBudget 时 TokenBudget/MaxModelRequests 只作为
+	// 软参考，不硬停；SoftTokenBudget/SoftRequestBudget 由赛事总预算池按难度
+	// 权重动态分配，接近软上限时由 Agent 自行判断是否调用 request_budget 追加。
+	UnlimitedBudget      bool  `json:"unlimited_budget,omitempty"`
+	SoftTokenBudget      int   `json:"soft_token_budget,omitempty"`
+	SoftRequestBudget    int   `json:"soft_request_budget,omitempty"`
+	MaxTimeBudgetSeconds int   `json:"max_time_budget_seconds,omitempty"`
+	BudgetPoolTotal      int64 `json:"budget_pool_total,omitempty"`
+	BudgetPoolRemaining  int64 `json:"budget_pool_remaining,omitempty"`
 	// WorkerTurnLimit 是单个一次性 worker 允许连续推理的最大轮数（v4.5）。
 	// 0 表示默认：普通任务 6 轮，赛事任务 8 轮；到点换新 worker 并重置上下文。
-	WorkerTurnLimit int `json:"worker_turn_limit,omitempty"`
+	WorkerTurnLimit int  `json:"worker_turn_limit,omitempty"`
 	Resume          bool `json:"resume,omitempty"`
 	// PromptExtra carries competition-level lessons and a category playbook
 	// into the solver prompt. It is written by the platform, not by a user
@@ -268,14 +277,14 @@ const (
 )
 
 type TaskGoal struct {
-	ID        string    `json:"id"`
-	ProjectID string    `json:"project_id"`
-	TaskID    string    `json:"task_id"`
-	Text      string    `json:"text"`
-	Kind      string    `json:"kind"`
-	Status    string    `json:"status"`
-	Source    string    `json:"source"`
-	Note      string    `json:"note,omitempty"`
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	TaskID    string `json:"task_id"`
+	Text      string `json:"text"`
+	Kind      string `json:"kind"`
+	Status    string `json:"status"`
+	Source    string `json:"source"`
+	Note      string `json:"note,omitempty"`
 	// Ref 指向 Planner 意图 ID：Agent 自动拆出的子任务靠它回写状态。
 	Ref       string    `json:"ref,omitempty"`
 	Sort      int       `json:"sort"`

@@ -1242,6 +1242,18 @@ func (s *Store) SetSetting(key, value string) error {
 	return err
 }
 
+// CompetitionTokenSpend 汇总某赛事下所有历史任务（含重启后的旧任务）已消耗
+// 的模型 token，用于动态预算池的剩余量计算。
+func (s *Store) CompetitionTokenSpend(competitionID string) int64 {
+	if strings.TrimSpace(competitionID) == "" {
+		return 0
+	}
+	var total int64
+	pattern := `%"competition_id":"` + competitionID + `"%`
+	_ = s.queryRow("SELECT COALESCE(SUM(tokens_total),0) FROM tasks WHERE options_json LIKE ?", pattern).Scan(&total)
+	return total
+}
+
 func (s *Store) AddAudit(userID, action, target, detail, ip string) {
 	_ = s.exec("INSERT INTO audit_logs(user_id,action,target,detail,ip,ts) VALUES(?,?,?,?,?,?)",
 		userID, action, target, detail, ip, now())

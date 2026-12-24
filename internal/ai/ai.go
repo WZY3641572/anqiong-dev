@@ -274,7 +274,8 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			}})
 		}
 	}
-	registry := r.tools(scope, project, task, logf)
+	budgetCtl := newTaskBudgetCtl(task)
+	registry := r.tools(scope, project, task, logf, budgetCtl)
 	registry.bindTask(task.ID)
 	// Durable ledger: reloaded on resume, extended every turn, injected into the
 	// system message so it costs one compact block instead of history replay.
@@ -284,6 +285,9 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	r.registerGoalTools(registry, project, task, logf)
 	lastGoalRev := goalsRevision(goals)
 	lastLedger := ""
+	if block := budgetCtl.promptBlock(); block != "" {
+		messages[0].Content = strings.TrimRight(messages[0].Content, "\n") + "\n\n" + block
+	}
 	baseSystem := messages[0].Content
 	var finalSummary string
 	turns := 0
@@ -294,9 +298,19 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		maxTurns = 200
 		maxToolCalls = 400
 	}
+	if task.Options.UnlimitedBudget {
+		// 本周实验模式：token/请求不设硬上限，轮次与工具调用只保留一个很高的
+		// 安全天花板，真正约束来自单题时间上限与平台容器寿命。
+		maxTurns = 600
+		maxToolCalls = 1600
+	}
 	tokenBudget := task.Options.TokenBudget
 	timeBudget := time.Duration(task.Options.TimeBudgetSeconds) * time.Second
 	requestBudget := task.Options.MaxModelRequests
+	// flexMode：动态预算/本周不限量模式，不允许“重复次数/无新证据”这类
+	// 死板逻辑直接收题；改为强制重规划、换攻击面，把是否结束交给时间线与
+	// Agent 自己对剩余攻击面的判断。
+	flexMode := task.Options.UnlimitedBudget || task.Options.SoftTokenBudget > 0
 	startedAI := time.Now()
 	toolCalls := 0
 	budgetStop := ""
@@ -410,6 +424,10 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				messages = condensed
 				logf("ai", "上下文已压缩为确定性检查点（保留最近 10 条 + 行动摘要）")
 			}
+		}
+		if note := budgetCtl.checkpoint(stats.TotalTokens, modelRequests, time.Since(startedAI), timeBudget); note != "" {
+			messages = append(messages, ChatMessage{Role: "user", Content: note})
+			logf("ai", "注入动态预算思考提醒（token %d，请求 %d，已用 %s）", stats.TotalTokens, modelRequests, time.Since(startedAI).Round(time.Second))
 		}
 		if tokenBudget > 0 && stats.TotalTokens >= tokenBudget {
 			budgetStop = fmt.Sprintf("已达到 token 预算 %d（已用 %d），停止继续推理。", tokenBudget, stats.TotalTokens)
@@ -533,7 +551,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			if attempts[attemptKey] >= 2 && name != "submit_flag" && name != "finish" {
 				rotations++
 				if rotations > maxRotations {
-					if escalations < maxEscalations {
+					if escalations < maxEscalations || flexMode {
 						escalations++
 						rotations = 0
 						budgetNote = rePlanDirective(escalations)
@@ -587,7 +605,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 						rotations++
 						logf("warn", "同动作同响应，切换攻击面（第 %d 次）：%s", rotations, name)
 						if rotations > maxRotations {
-							if escalations < maxEscalations {
+							if escalations < maxEscalations || flexMode {
 								escalations++
 								rotations = 0
 								budgetNote = rePlanDirective(escalations)
@@ -716,6 +734,10 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		for _, note := range turnNotes {
 			messages = append(messages, ChatMessage{Role: "user", Content: note})
 		}
+		if extra := budgetCtl.takeExtraTime(); extra > 0 {
+			timeBudget += extra
+			logf("ai", "动态预算追加生效：+%s，当前单题时间上限 %s", extra.Round(time.Second), timeBudget.Round(time.Second))
+		}
 		if finalSummary != "" {
 			break
 		}
@@ -742,9 +764,21 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			logf("warn", "连续 %d 轮无新证据，已注入第二次换路指令", staleRounds)
 		}
 		if staleRounds >= 40 {
-			finalSummary = "连续 40 轮工具调用没有产生新的证据，已收题；建议人工换攻击面或补充前置能力。"
-			logf("warn", "连续无新证据止损：%s", task.Name)
-			break
+			if flexMode {
+				// 动态预算模式：不把“40 轮无新证据”当作不可解判决。强制换
+				// 攻击面并重置计数，继续挖掘直到时间线或 Agent 自己确认收束。
+				escalations++
+				rotations = 0
+				staleRounds = 0
+				nudged = false
+				reNudged = false
+				messages = append(messages, ChatMessage{Role: "user", Content: rePlanDirective(escalations) + "\n\n当前仍处于动态预算模式：时间/预算尚在，禁止用重复次数自行收题；若确认所有攻击面都已排除，请先用 finish 说明证据再结束。"})
+				logf("warn", "连续无新证据但处于动态预算模式，第 %d 次强制重规划，不终止任务", escalations)
+			} else {
+				finalSummary = "连续 40 轮工具调用没有产生新的证据，已收题；建议人工换攻击面或补充前置能力。"
+				logf("warn", "连续无新证据止损：%s", task.Name)
+				break
+			}
 		}
 	}
 	if finalSummary == "" && budgetStop == "" && (requestBudget <= 0 || modelRequests < requestBudget) {

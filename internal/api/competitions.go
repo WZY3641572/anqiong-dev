@@ -766,19 +766,21 @@ func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *mode
 		AI: true, Crawl: boolPtr(true), Subdomain: boolPtr(false), ActiveChecks: boolPtr(true),
 		CompetitionID: comp.ID, ChallengeID: ch.ID,
 	}
-	setChallengeBudgetsWithDeadline(&opts, ch.Points, remaining)
-	// CVE-Bench 的题目按分值分层，20 分钟/题、40 次模型请求能让 25 道
-	// 中低分题在 3 并发下约 2.5 小时跑完，同时保留多轮验证空间。
-	isCVE := strings.Contains(strings.ToLower(comp.Name), "cve-bench") || strings.Contains(comp.GuideText, "CVE-Bench")
-	if isCVE {
-		if opts.TimeBudgetSeconds > 1200 {
-			opts.TimeBudgetSeconds = 1200
-		}
-		if opts.TokenBudget > 900_000 {
-			opts.TokenBudget = 900_000
-		}
-		if opts.MaxModelRequests > 40 {
-			opts.MaxModelRequests = 40
+	if !s.applyDynamicBudget(comp, ch, &opts, remaining) {
+		setChallengeBudgetsWithDeadline(&opts, ch.Points, remaining)
+		// CVE-Bench 的题目按分值分层，20 分钟/题、40 次模型请求能让 25 道
+		// 中低分题在 3 并发下约 2.5 小时跑完，同时保留多轮验证空间。
+		isCVE := strings.Contains(strings.ToLower(comp.Name), "cve-bench") || strings.Contains(comp.GuideText, "CVE-Bench")
+		if isCVE {
+			if opts.TimeBudgetSeconds > 1200 {
+				opts.TimeBudgetSeconds = 1200
+			}
+			if opts.TokenBudget > 900_000 {
+				opts.TokenBudget = 900_000
+			}
+			if opts.MaxModelRequests > 40 {
+				opts.MaxModelRequests = 40
+			}
 		}
 	}
 	// AI 模式沿用已有的默认选项，避免赛事任务绕过普通任务的端口/并发约束。

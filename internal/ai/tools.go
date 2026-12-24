@@ -130,7 +130,7 @@ func toolDef(name, desc string, props map[string]any, required []string) map[str
 	}
 }
 
-func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Task, logf func(level, format string, args ...any)) *Registry {
+func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Task, logf func(level, format string, args ...any), budget ...*taskBudgetCtl) *Registry {
 	reg := &Registry{handlers: map[string]toolHandler{}, httpCache: map[string]httpCacheEntry{}, policy: toolGatewayPolicy}
 	fetcher := scan.NewFetcher(scope, 8*time.Second, "quiet")
 	taskPorts, taskPortLimited := taskPortSet(task)
@@ -578,15 +578,15 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		}, []string{"method", "url"}))
 	reg.handlers["http_request"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
-			Method      string            `json:"method"`
-			URL         string            `json:"url"`
-			Headers     map[string]string `json:"headers"`
-			Body        string            `json:"body"`
-			BodyBase64  string            `json:"body_base64"`
-			ContentType string            `json:"content_type"`
-			Form        map[string]string `json:"form"`
-			FormEncoding string           `json:"form_encoding"`
-			Files       []struct {
+			Method       string            `json:"method"`
+			URL          string            `json:"url"`
+			Headers      map[string]string `json:"headers"`
+			Body         string            `json:"body"`
+			BodyBase64   string            `json:"body_base64"`
+			ContentType  string            `json:"content_type"`
+			Form         map[string]string `json:"form"`
+			FormEncoding string            `json:"form_encoding"`
+			Files        []struct {
 				Field         string `json:"field"`
 				Filename      string `json:"filename"`
 				ContentBase64 string `json:"content_base64"`
@@ -1044,6 +1044,9 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 	// expose on every task.
 	r.registerKnowledge(reg)
 	r.registerCompute(reg)
+	if len(budget) > 0 && budget[0] != nil {
+		registerBudgetTool(reg, task, budget[0], logf)
+	}
 	return reg
 }
 
