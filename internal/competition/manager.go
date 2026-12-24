@@ -1038,8 +1038,16 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 	flagHash := hashFlag(flag)
 	if prevs, err := m.st.ListSubmissions(challengeID, 100); err == nil {
 		for _, prev := range prevs {
-			if prev != nil && prev.Verdict == model.SubmissionAccepted && prev.FlagHash != "" && prev.FlagHash == flagHash {
+			if prev == nil || prev.FlagHash == "" || prev.FlagHash != flagHash {
+				continue
+			}
+			if prev.Verdict == model.SubmissionAccepted {
 				return &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, FlagPreview: previewFlag(flag), FlagHash: flagHash, Verdict: model.SubmissionDuplicate, Message: "该 flag 已在本挑战中提交并获接受，属于重复提交；已跳过平台请求，请继续寻找剩余 flag。"}, nil
+			}
+			// TSecBench 对部分“同一 flag_index 的其它生成值”也返回 duplicate
+			// （即使字符串不同）；同一值已被平台判过 duplicate，后续不再请求。
+			if prev.Verdict == model.SubmissionRejected && strings.Contains(strings.ToLower(prev.Message), "duplicate") {
+				return &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, FlagPreview: previewFlag(flag), FlagHash: flagHash, Verdict: model.SubmissionDuplicate, Message: "平台此前已判定该值为重复提交（flag_index 已正确提交过）；已跳过重复请求，请寻找该题其它 flag。"}, nil
 			}
 		}
 	}

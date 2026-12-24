@@ -326,3 +326,37 @@ func TestSubmitAcceptedDoesNotTreatIncorrectAsCorrect(t *testing.T) {
 		t.Fatal("code=0 must not hide an incorrect flag")
 	}
 }
+
+func TestSubmitFlagCachesPlatformDuplicate(t *testing.T) {
+	step := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": "duplicate", "message": "flag_index=0 already correctly submitted"})
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "pace", APIBase: server.URL, SubmitPath: "/submit", TokenHeader: "Authorization", SubmitSuccessField: "correct", SubmitSuccessValue: "true"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "pace-xx", Title: "dup", FlagCount: 3, Status: model.ChallengeRunning}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	sub1, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, "flag{same_value_123}")
+	if err != nil || sub1.Verdict != model.SubmissionRejected {
+		t.Fatalf("first submit should be rejected duplicate: %+v err=%v", sub1, err)
+	}
+	before := step
+	sub2, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, "flag{same_value_123}")
+	if err != nil || sub2.Verdict != model.SubmissionDuplicate || step != before {
+		t.Fatalf("second submit should be skipped locally: sub=%+v err=%v step=%d→%d", sub2, err, before, step)
+	}
+}

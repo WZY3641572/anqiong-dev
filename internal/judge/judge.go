@@ -190,7 +190,7 @@ func fallback(v, def string) string {
 
 func looksRejected(body []byte) bool {
 	text := strings.ToLower(string(body))
-	for _, marker := range []string{"incorrect", "not correct", "rejected", "wrong", "invalid", "错误", "不正确"} {
+	for _, marker := range []string{"incorrect", "not correct", "rejected", "wrong", "invalid", "duplicate", "already correctly submitted", "already submitted", "错误", "不正确"} {
 		if strings.Contains(text, marker) {
 			return true
 		}
