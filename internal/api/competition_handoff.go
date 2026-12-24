@@ -111,7 +111,7 @@ func (s *Server) priorTaskHandoff(projectID string, ch *model.CompetitionChallen
 			if i >= 4 {
 				break
 			}
-			it = strings.Join(strings.Fields(it), " ")
+			it = strings.Join(strings.Fields(sanitizeHandoffValue(it)), " ")
 			if it == "" {
 				continue
 			}
@@ -134,7 +134,7 @@ func (s *Server) priorTaskHandoff(projectID string, ch *model.CompetitionChallen
 		if a == nil || !isHandoffActionTool(a.Tool) || strings.TrimSpace(a.Result) == "" {
 			continue
 		}
-		line := fmt.Sprintf("%s %s → %s", a.Tool, clipHandoff(strings.Join(strings.Fields(a.Args), " "), 140), clipHandoff(strings.Join(strings.Fields(a.Result), " "), 220))
+		line := fmt.Sprintf("%s %s → %s", a.Tool, clipHandoff(strings.Join(strings.Fields(a.Args), " "), 140), clipHandoff(strings.Join(strings.Fields(sanitizeHandoffValue(a.Result)), " "), 220))
 		lines = append(lines, line)
 		if len(lines) >= 3 {
 			break
@@ -160,6 +160,17 @@ func isHandoffActionTool(name string) bool {
 		return true
 	}
 	return false
+}
+
+// sanitizeHandoffValue keeps already-submitted flag values out of the new task's
+// prompt: models otherwise re-submit the accepted flag and waste turns/receipts.
+// It is a display-level redaction only, not a flag-format detector.
+func sanitizeHandoffValue(s string) string {
+	low := strings.ToLower(s)
+	if strings.Contains(low, "flag") && strings.Contains(s, "{") && strings.Contains(s, "}") {
+		return "已出现疑似 flag 值（具体值已隐去，勿重复提交；继续寻找剩余 flag）"
+	}
+	return s
 }
 
 func clipHandoff(s string, maxRunes int) string {

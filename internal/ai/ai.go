@@ -258,7 +258,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			"stage": "planner", "plan": truncate(plan, 2000), "cached": true,
 		}})
 	} else {
-		planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 4096, Role: "planner"}, logf)
+		planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 16384, Role: "planner"}, logf)
 		modelRequests++
 		if planErr != nil {
 			logf("warn", "Planner 前置规划失败，退回单 Agent 流程：%v", planErr)

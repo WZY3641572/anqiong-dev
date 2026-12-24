@@ -15,7 +15,7 @@ func TestPriorTaskHandoffCarriesBriefAndRecentActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if err := st.SetSetting("task_brief:prev-task", `{"facts":["入口是 10.0.0.1:80 的 Pluck CMS"],"excluded":["admin/admin 默认口令失败"],"next":["尝试 update.php 写点"]}`); err != nil {
+	if err := st.SetSetting("task_brief:prev-task", `{"facts":["入口是 10.0.0.1:80 的 Pluck CMS","在 http_raw 响应中获取 flag: flag{test-secret-123}"],"excluded":["admin/admin 默认口令失败"],"next":["尝试 update.php 写点"]}`); err != nil {
 		t.Fatal(err)
 	}
 	id, err := st.BeginAttempt("proj-1", "prev-task", "http_request", `{"method":"GET","url":"http://10.0.0.1/admin.php"}`)
@@ -32,6 +32,9 @@ func TestPriorTaskHandoffCarriesBriefAndRecentActions(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("handoff missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "test-secret-123") {
+		t.Fatalf("handoff must redact previously submitted flag value:\n%s", out)
 	}
 	ch.Status = model.ChallengeSolved
 	if got := s.priorTaskHandoff("proj-1", ch); got != "" {
