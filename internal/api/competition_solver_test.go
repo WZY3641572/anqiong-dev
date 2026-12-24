@@ -27,6 +27,17 @@ func TestTargetPortOptionsUsesTicketPort(t *testing.T) {
 	}
 }
 
+func TestIsModelOutageTask(t *testing.T) {
+	outage := &model.Task{Status: model.TaskFailed, Error: "model_unavailable: 所有模型端点均失败：QUOTA_EXCEEDED"}
+	if !isModelOutageTask(outage) {
+		t.Fatal("model outage task should be detected")
+	}
+	normal := &model.Task{Status: model.TaskFailed, Error: "扫描失败"}
+	if isModelOutageTask(normal) {
+		t.Fatal("ordinary failure must not be treated as model outage")
+	}
+}
+
 func TestChallengeBudgetsShrinkWithDeadline(t *testing.T) {
 	full := model.TaskOptions{}
 	setChallengeBudgetsWithDeadline(&full, 300, 0)

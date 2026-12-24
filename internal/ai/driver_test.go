@@ -149,6 +149,37 @@ func TestCompleteWithFallback(t *testing.T) {
 	}
 }
 
+func TestCompleteWithFallbackMarksModelUnavailable(t *testing.T) {
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		io.WriteString(w, `{"error":{"message":"CodeBuddy quota exceeded","code":"QUOTA_EXCEEDED"}}`)
+	}))
+	defer bad.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := testProvider("openai", bad.URL)
+	p.Name = "quota-dead"
+	p.Enabled = true
+	if err := st.CreateProvider(&p.Provider, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st}
+	_, err = r.completeWithFallback(context.Background(), ChatOptions{Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32}, nil)
+	if err == nil {
+		t.Fatal("expected model unavailable error")
+	}
+	if !IsModelUnavailable(err) {
+		t.Fatalf("error should be classified as model unavailable: %v", err)
+	}
+	if !strings.Contains(err.Error(), ModelUnavailableMarker) {
+		t.Fatalf("error missing marker: %v", err)
+	}
+}
+
 func TestGemini(t *testing.T) {
 	var gotKey, gotPath string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

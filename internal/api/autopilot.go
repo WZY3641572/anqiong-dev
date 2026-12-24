@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"anqiong/internal/ai"
 	"anqiong/internal/competition"
 	"anqiong/internal/model"
 )
@@ -229,6 +230,11 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	attempted := 0
 	consecutiveStartFails := 0
 	var backpressureUntil time.Time
+	// 模型端点整体不可用时进入指数退避：保留题目容器与 solving 状态，等模型
+	// 恢复后再继续。禁止像 12-24 run 75423 那样反复重开 0 token 任务：CodeBuddy
+	// 配额耗尽叠加部分 flag 续跑 key 误用 task ID，35 分钟空转了 407 个任务。
+	var outageUntil time.Time
+	outageLevel := 0
 	startedAt := time.Now()
 	remainingNow := func() time.Duration {
 		if remaining <= 0 {
@@ -241,6 +247,10 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		return left
 	}
 	fill := func() {
+		if time.Now().Before(outageUntil) {
+			// 模型端点正在退避窗口内，不派新题、不烧容器。
+			return
+		}
 		if time.Now().Before(backpressureUntil) {
 			// Remote instance slots are full; retrying immediately would only
 			// burn start requests. The wait loop re-invokes fill every 5s, so
@@ -370,8 +380,40 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		}
 		for _, id := range finished {
 			j := active[id]
+			taskNow, _ := s.st.GetTask(id)
+			if taskNow != nil && taskNow.Status == model.TaskFailed && isModelOutageTask(taskNow) {
+				outageLevel++
+				cooldown := 30 * time.Second
+				for i := 1; i < outageLevel && cooldown < 5*time.Minute; i++ {
+					cooldown *= 2
+				}
+				if cooldown > 5*time.Minute {
+					cooldown = 5 * time.Minute
+				}
+				outageUntil = time.Now().Add(cooldown)
+				latest, _ := s.st.GetChallenge(j.ch.ID)
+				if latest != nil && latest.Status != model.ChallengeSolved {
+					// 基础设施故障：保留容器与 solving 状态，放回队首等待恢复。
+					_ = s.st.SetChallengeTask(j.ch.ID, id, model.ChallengeSolving)
+					queue = append([]*model.CompetitionChallenge{latest}, queue...)
+				}
+				delete(active, id)
+				s.autoMu.Lock()
+				state.Active = len(active)
+				state.Current = ""
+				state.CurrentTitle = ""
+				state.CurrentTask = ""
+				state.UpdatedAt = time.Now().UTC()
+				s.autoMu.Unlock()
+				s.setAutoError(state, fmt.Sprintf("模型服务暂不可用，保留「%s」容器并退避 %s 后重试", j.ch.Title, cooldown))
+				continue
+			}
+			if taskNow != nil && taskNow.Status == model.TaskDone && taskNow.TokensTotal > 0 {
+				outageLevel = 0
+			}
 			latest, _ := s.st.GetChallenge(j.ch.ID)
 			if latest != nil && latest.Status == model.ChallengeSolved {
+				outageLevel = 0
 				s.incAutoDone(state)
 				s.setAutoError(state, "")
 				// Winning approaches are worth propagating too: the next
@@ -393,11 +435,14 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			}
 			// 多 flag 题只拿到部分 flag 时，容器内往往还有未提交的 flag。
 			// 关闭容器等于把剩余 flag 丢掉；保留容器重新排队，让新任务带着
-			// 已提交进度继续找剩余 flag（每题最多续跑 1 次）。
+			// 已提交进度继续找剩余 flag。每个 challenge 在一次 autopilot 运行里
+			// 最多续跑 1 次——旧实现用 task ID 做 key，每次新任务都会获得新的
+			// 续跑额度；2026-12-24 模型配额故障期间据此把 3 道部分 flag 题空转
+			// 了 407 个 0-token 任务（12 个/分钟持续 35 分钟）。
 			if latest != nil && latest.Status != model.ChallengeSolved && latest.FlagCount > 1 &&
 				latest.AcceptedFlags > 0 && latest.AcceptedFlags < latest.FlagCount &&
-				partialRetries[id] < 1 && (remaining <= 0 || remainingNow() > 6*time.Minute) {
-				partialRetries[id]++
+				partialRetries[j.ch.ID] < 1 && (remaining <= 0 || remainingNow() > 6*time.Minute) {
+				partialRetries[j.ch.ID]++
 				s.setAutoError(state, fmt.Sprintf("「%s」多 flag 已提交 %d/%d，保留容器续跑寻找剩余 flag", j.ch.Title, latest.AcceptedFlags, latest.FlagCount))
 				delete(active, id)
 				queue = append([]*model.CompetitionChallenge{latest}, queue...)
@@ -430,6 +475,15 @@ func isTerminalTask(status string) bool {
 		return true
 	}
 	return false
+}
+
+// isModelOutageTask 判断任务失败是否由模型端点整体不可用导致，而非题目本身。
+func isModelOutageTask(t *model.Task) bool {
+	if t == nil {
+		return false
+	}
+	text := strings.ToLower(t.Error + " " + t.AISummary)
+	return strings.Contains(text, ai.ModelUnavailableMarker) || strings.Contains(t.Error, "模型服务暂不可用")
 }
 
 func (s *Server) waitAutoTask(ctx context.Context, taskID string) {

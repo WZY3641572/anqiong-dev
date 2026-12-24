@@ -477,6 +477,15 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			if ctx.Err() != nil {
 				return finalSummary, stats, err
 			}
+			// 模型池已整体不可用（配额耗尽/限流/上游 5xx）：不再在任务内部反复
+			// 空转几秒后假装正常结束；立即返回基础设施错误，由 autopilot 保留
+			// 容器并指数退避，模型恢复后继续同一题。2026-12-24 run 75423 实测：
+			// CodeBuddy 配额耗尽后旧逻辑把 29 道题在 2 分钟内全部做成 0 token
+			// 的“已完成”，并把多 flag 题误标为 failed。
+			if IsModelUnavailable(err) {
+				logf("error", "模型端点全部不可用，保留容器交由调度层退避重试: %v", err)
+				return finalSummary, stats, err
+			}
 			aiFails++
 			if aiFails > 3 {
 				return finalSummary, stats, err

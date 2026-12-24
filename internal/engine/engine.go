@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"anqiong/internal/ai"
 	"anqiong/internal/config"
 	"anqiong/internal/events"
 	"anqiong/internal/model"
@@ -184,13 +185,20 @@ func (m *Manager) run(taskID string) {
 		}
 	}
 
+	modelOutage := false
 	finish := func(status, summary, errMsg string) {
 		counts, _ := m.st.Counts(project.ID, taskID)
 		_ = m.st.SetTaskCounts(taskID, counts)
 		_ = m.st.FinishTask(taskID, status, summary, errMsg)
 		if task.Options.CompetitionID != "" && task.Options.ChallengeID != "" {
 			if ch, err := m.st.GetChallenge(task.Options.ChallengeID); err == nil && ch.Status != model.ChallengeSolved {
-				_ = m.st.SetChallengeTask(ch.ID, taskID, model.ChallengeFailed)
+				if modelOutage {
+					// 模型基础设施故障不是题目失败：保留 solving 与容器，交给
+					// autopilot 退避后继续同一容器，避免误关容器、误记失败经验。
+					_ = m.st.SetChallengeTask(ch.ID, taskID, model.ChallengeSolving)
+				} else {
+					_ = m.st.SetChallengeTask(ch.ID, taskID, model.ChallengeFailed)
+				}
 			}
 		}
 		latest, _ := m.st.GetTask(taskID)
@@ -711,6 +719,11 @@ func (m *Manager) run(taskID string) {
 			aiCancel()
 			if err != nil {
 				logf("warn", "AI 研判失败: %v", err)
+				if ai.IsModelUnavailable(err) {
+					modelOutage = true
+					finish(model.TaskFailed, "模型服务暂不可用，保留容器等待调度层退避重试", ai.ModelUnavailableMarker+": "+err.Error())
+					return
+				}
 			} else if strings.TrimSpace(summary) != "" {
 				_ = m.st.SetTaskAISummary(taskID, summary)
 				logf("ai", "AI 研判完成，已生成分析结论")

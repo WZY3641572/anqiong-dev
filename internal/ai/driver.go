@@ -17,6 +17,22 @@ import (
 	"anqiong/internal/model"
 )
 
+// ErrModelUnavailable 表示所有启用模型端点均调用失败（配额耗尽、限流、上游
+// 5xx/网络故障等）。调度层据此进入退避、保留容器，而不是假装任务已完成。
+var ErrModelUnavailable = errors.New("模型服务暂不可用")
+
+// ModelUnavailableMarker 写入任务 error 字段，供跨包（autopilot/API）判断
+// 本次失败是基础设施故障而非解题失败。
+const ModelUnavailableMarker = "model_unavailable"
+
+// IsModelUnavailable 判断错误是否属于模型端点整体不可用。
+func IsModelUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrModelUnavailable) || strings.Contains(strings.ToLower(err.Error()), ModelUnavailableMarker)
+}
+
 // APIError 保留上游状态码，供多模型失败切换判断是否值得换端点。
 type APIError struct {
 	Provider string
@@ -121,8 +137,8 @@ func retryBudget(current int) int {
 // 鉴权/参数错误也继续尝试，避免某个坏端点拖死整个任务。
 func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, logf func(level, format string, args ...any)) (*ChatResult, error) {
 	providers, err := r.st.EnabledProviders()
-	if err != nil {
-		return nil, fmt.Errorf("未配置可用模型，请在「设置 → 模型」添加 OpenAI 兼容端点")
+	if err != nil || len(providers) == 0 {
+		return nil, fmt.Errorf("%w [%s]: 未配置可用模型，请在「设置 → 模型」添加 OpenAI 兼容端点", ErrModelUnavailable, ModelUnavailableMarker)
 	}
 	providers = r.filterRoleProviders(providers, opts.Role)
 	var failures []string
@@ -165,7 +181,7 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 			}
 		}
 	}
-	return nil, fmt.Errorf("所有模型端点均失败：%s", strings.Join(failures, " | "))
+	return nil, fmt.Errorf("%w [%s]：所有模型端点均失败：%s", ErrModelUnavailable, ModelUnavailableMarker, strings.Join(failures, " | "))
 }
 
 func (r *Runner) filterRoleProviders(providers []*model.ProviderSecret, role string) []*model.ProviderSecret {
