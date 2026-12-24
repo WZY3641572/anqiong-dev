@@ -131,6 +131,13 @@ func (m *Manager) IsRunning(taskID string) bool {
 	return ok
 }
 
+func shouldUpdateChallengeAfterTask(ch *model.CompetitionChallenge, taskID string) bool {
+	if ch == nil || ch.Status == model.ChallengeSolved {
+		return false
+	}
+	return ch.TaskID == "" || ch.TaskID == taskID
+}
+
 func taskTimeoutForOptions(opts model.TaskOptions) time.Duration {
 	taskTimeout := 60 * time.Minute
 	if opts.CompetitionID == "" {
@@ -209,7 +216,9 @@ func (m *Manager) run(taskID string) {
 		_ = m.st.SetTaskCounts(taskID, counts)
 		_ = m.st.FinishTask(taskID, status, summary, errMsg)
 		if task.Options.CompetitionID != "" && task.Options.ChallengeID != "" {
-			if ch, err := m.st.GetChallenge(task.Options.ChallengeID); err == nil && ch.Status != model.ChallengeSolved {
+			if ch, err := m.st.GetChallenge(task.Options.ChallengeID); err == nil && shouldUpdateChallengeAfterTask(ch, taskID) {
+				// 仅当赛事题目仍指向本任务时才更新状态，避免迟到/幽灵旧任务
+				// 收尾时覆盖 autopilot 已经创建的接替任务归属。
 				if modelOutage {
 					// 模型基础设施故障不是题目失败：保留 solving 与容器，交给
 					// autopilot 退避后继续同一容器，避免误关容器、误记失败经验。

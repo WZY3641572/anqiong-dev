@@ -28,7 +28,7 @@ import (
 )
 
 var (
-	version   = "4.9.10"
+	version   = "4.9.11"
 	buildTime = "2026-12-24"
 )
 
@@ -84,6 +84,15 @@ func main() {
 	eng := engine.NewManager(cfg, st, hub)
 	aiRunner := ai.NewRunner(cfg, st, hub)
 	eng.SetAI(aiRunner)
+	// 先抢占监听端口，再做任何会改写任务状态的恢复动作。否则重复启动的
+	// 第二实例（例如计划任务同时拉起另一份 exe）会在 net.Listen 失败前先执行
+	// Recover()，把正在运行的任务误标为“服务重启，任务中断”，而旧进程仍在内
+	// 存里继续跑，制造幽灵任务与重复 queued 任务。
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		log.Fatalf("监听 %s 失败: %v", cfg.Addr, err)
+	}
+	defer ln.Close()
 	eng.Recover()
 	labMgr := lab.NewManager(cfg, st)
 	if err := labMgr.Ensure(); err != nil {
@@ -99,10 +108,6 @@ func main() {
 		ReadTimeout:       0,
 		WriteTimeout:      0,
 		IdleTimeout:       120 * time.Second,
-	}
-	ln, err := net.Listen("tcp", cfg.Addr)
-	if err != nil {
-		log.Fatalf("监听 %s 失败: %v", cfg.Addr, err)
 	}
 	printBanner(cfg, st.CountUsers() == 0)
 	go func() {

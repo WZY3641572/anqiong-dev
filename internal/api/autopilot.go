@@ -363,7 +363,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		}
 		finished := make([]string, 0, len(active))
 		for id := range active {
-			if t, err := s.st.GetTask(id); err == nil && t != nil && isTerminalTask(t.Status) {
+			if t, err := s.st.GetTask(id); err == nil && t != nil && autoTaskFinished(t.Status, s.engine.IsRunning(id)) {
 				finished = append(finished, id)
 			}
 		}
@@ -475,6 +475,15 @@ func isTerminalTask(status string) bool {
 	return false
 }
 
+// autoTaskFinished 同时参考数据库终态与本进程 engine 的真实运行状态。
+// 外部重复实例（v4.9.10 及更早版本的计划任务旧 exe）可能在 bind 失败前先执行
+// Recover()，把仍在内存里运行的任务误写为 failed。若只看 DB，autopilot 会误以为
+// 任务已结束，立即创建重复 queued 任务；而旧 goroutine 仍占满并发信号量，新任务
+// 一直无法启动。只要本进程 engine 仍在跑该任务，就继续等待其自然收尾。
+func autoTaskFinished(dbStatus string, engineRunning bool) bool {
+	return !engineRunning && isTerminalTask(dbStatus)
+}
+
 // nextOutageCooldown 计算模型故障退避。连续零 token 失败按 30s/1m/2m/4m/5m
 // 递增；如果刚结束的任务本身已有真实推理进度，则视为一次孤立故障，只退避 30s。
 func nextOutageCooldown(level int, productive bool) (int, time.Duration) {
@@ -511,7 +520,7 @@ func (s *Server) waitAutoTask(ctx context.Context, taskID string) {
 		}
 		switch t.Status {
 		case model.TaskDone, model.TaskFailed, model.TaskStopped, model.TaskCanceled:
-			return true
+			return !s.engine.IsRunning(taskID)
 		}
 		return false
 	}
