@@ -150,6 +150,28 @@ func TestCompleteWithFallback(t *testing.T) {
 	}
 }
 
+func TestShouldRetrySameProvider(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"workbuddy busy not quota", &APIError{Status: 429, Message: "模型繁忙，并非账号额度问题"}, true},
+		{"quota exhausted", &APIError{Status: 429, Message: "quota exceeded"}, false},
+		{"quota chinese", &APIError{Status: 403, Message: "配额不足"}, false},
+		{"canceled", context.Canceled, false},
+		{"bad gateway", &APIError{Status: 502, Message: "transport error"}, true},
+	}
+	for _, tc := range cases {
+		if got := shouldRetrySameProvider(tc.err, false); got != tc.want {
+			t.Fatalf("%s: got %v want %v", tc.name, got, tc.want)
+		}
+	}
+	if shouldRetrySameProvider(&APIError{Status: 429, Message: "model busy"}, true) {
+		t.Fatal("streaming response must not be retried after partial output")
+	}
+}
+
 func TestCompleteWithFallbackRetriesTransientBusy(t *testing.T) {
 	oldDelays, oldWait := providerRetryDelays, waitProviderRetry
 	providerRetryDelays = []time.Duration{0}
@@ -160,7 +182,7 @@ func TestCompleteWithFallbackRetriesTransientBusy(t *testing.T) {
 	busyThenOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
 			w.WriteHeader(http.StatusTooManyRequests)
-			io.WriteString(w, `{"error":{"message":"workbuddy: 模型繁忙，请换模型或稍后重试","code":"RATE_LIMIT"}}`)
+			io.WriteString(w, `{"error":{"message":"workbuddy: 模型 deepseek-v4.1-flash 当前请求量饱和（上游 14003 model busy，模型繁忙，请换模型或稍后重试）；此为该模型整体繁忙，并非账号额度问题","code":"RATE_LIMIT"}}`)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

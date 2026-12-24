@@ -161,7 +161,14 @@ func shouldRetrySameProvider(err error, streaming bool) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	for _, terminal := range []string{"quota", "配额", "额度", "余额", "insufficient", "unauthorized", "invalid token"} {
+	// 先认明确的瞬时繁忙/网络信号：WorkBuddy 的 429 文案里带有
+	// “并非账号额度问题”，不能因为出现过“额度”二字就误判成配额耗尽。
+	for _, transient := range []string{"model busy", "请求量饱和", "模型繁忙", "rate_limit", "too many requests", "transport error", "econnreset", "connection reset", "timeout", "temporarily unavailable"} {
+		if strings.Contains(msg, transient) {
+			return true
+		}
+	}
+	for _, terminal := range []string{"quota", "配额", "余额不足", "额度不足", "insufficient", "unauthorized", "invalid token"} {
 		if strings.Contains(msg, terminal) {
 			return false
 		}
