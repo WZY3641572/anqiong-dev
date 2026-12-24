@@ -576,11 +576,17 @@ func (m *Manager) syncChallenges(ctx context.Context, competitionID string, forc
 				}
 			}
 		}
+		flagCount := intField(item, "flag_count", "total_flag_count")
+		if flagCount <= 0 {
+			flagCount = 1
+		}
 		ch := &model.CompetitionChallenge{
 			CompetitionID: competitionID, ExternalID: ext, Title: title,
-			Category:    category,
-			Difficulty:  str(field(item, "difficulty", "level")),
-			Points:      intField(item, "total_score", "points", "score", "value"),
+			Category:     category,
+			Difficulty:   str(field(item, "difficulty", "level")),
+			Points:       intField(item, "total_score", "points", "score", "value"),
+			FlagCount:    flagCount,
+			AcceptedFlags: intField(item, "correct_flag_count"),
 			Description: desc,
 			Target:      target,
 			FlagFormat:  fallback(str(field(item, "flag_format", "flag_type")), comp.FlagFormat),
@@ -1064,7 +1070,26 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 	accepted := adapter.Accepted(comp, resp.StatusCode, respBody)
 	if accepted {
 		sub.Verdict = model.SubmissionAccepted
-		_ = m.st.SetChallengeSolved(ch.ID, sub.FlagPreview)
+		// v4.7.2 单题多 flag：平台返回 correct_flag_count / total_flag_count。
+		// 只有在集齐全部 flag 时才标记 solved；收集到部分 flag 时保持待解，
+		// Agent 继续在同一容器内寻找剩余 flag。
+		correct, total := submitFlagCounts(respBody)
+		if total <= 0 {
+			total = ch.FlagCount
+		}
+		if total <= 0 {
+			total = 1
+		}
+		if correct <= 0 {
+			correct = ch.AcceptedFlags + 1
+		}
+		if correct > total {
+			correct = total
+		}
+		_ = m.st.SetChallengeFlagProgress(ch.ID, correct, total)
+		if correct >= total {
+			_ = m.st.SetChallengeSolved(ch.ID, sub.FlagPreview)
+		}
 		m.invalidateListCache(comp.ID)
 	} else {
 		sub.Verdict = model.SubmissionRejected
@@ -1073,6 +1098,17 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 		return nil, err
 	}
 	return sub, nil
+}
+
+func submitFlagCounts(body []byte) (int, int) {
+	var r struct {
+		CorrectFlagCount int `json:"correct_flag_count"`
+		TotalFlagCount   int `json:"total_flag_count"`
+	}
+	if json.Unmarshal(body, &r) == nil {
+		return r.CorrectFlagCount, r.TotalFlagCount
+	}
+	return 0, 0
 }
 
 func buildSubmitBody(comp *model.CompetitionSecret, ch *model.CompetitionChallenge, flag string) string {

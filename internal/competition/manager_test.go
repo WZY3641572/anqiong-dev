@@ -67,6 +67,45 @@ func TestSubmitFlagMarksChallengeSolved(t *testing.T) {
 	}
 }
 
+func TestSubmitFlagMultiFlagProgress(t *testing.T) {
+	step := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"correct": true, "correct_flag_count": step, "total_flag_count": 3})
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "pace", APIBase: server.URL, SubmitPath: "/submit", SubmitSuccessField: "correct", SubmitSuccessValue: "true"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "pace-18", Title: "多 flag", FlagCount: 3, Status: model.ChallengeRunning}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	for i, flag := range []string{"FLAG{one_1111}", "FLAG{two_2222}", "FLAG{three_3333}"} {
+		sub, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, flag)
+		if err != nil || sub.Verdict != model.SubmissionAccepted {
+			t.Fatalf("submit %d: %+v err=%v", i, sub, err)
+		}
+		got, _ := st.GetChallenge(ch.ID)
+		if i < 2 {
+			if got.Status == model.ChallengeSolved || got.AcceptedFlags != i+1 || got.FlagCount != 3 {
+				t.Fatalf("after flag %d: status=%s accepted=%d total=%d", i, got.Status, got.AcceptedFlags, got.FlagCount)
+			}
+		} else if got.Status != model.ChallengeSolved || got.AcceptedFlags != 3 {
+			t.Fatalf("after all flags: status=%s accepted=%d", got.Status, got.AcceptedFlags)
+		}
+	}
+}
+
 func TestSubmitFlagRejected(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

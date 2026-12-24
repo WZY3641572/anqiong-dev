@@ -101,6 +101,8 @@ type CompetitionChallenge struct {
 	Category      string    `json:"category"`
 	Difficulty    string    `json:"difficulty"`
 	Points        int       `json:"points"`
+	FlagCount     int       `json:"flag_count"`
+	AcceptedFlags int       `json:"correct_flag_count"`
 	Description   string    `json:"description"`
 	Target        string    `json:"target"`
 	FlagFormat    string    `json:"flag_format"`

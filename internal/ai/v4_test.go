@@ -195,4 +195,8 @@ func TestExtractFlagStrings(t *testing.T) {
 	if len(extractFlagStrings("no flag here")) != 0 {
 		t.Fatal("should not match plain text")
 	}
+	upper := extractFlagStrings("token FLAG{pace_upper_1234} leaked")
+	if len(upper) != 1 || upper[0] != "FLAG{pace_upper_1234}" {
+		t.Fatalf("uppercase FLAG not extracted: %v", upper)
+	}
 }

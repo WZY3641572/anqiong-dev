@@ -658,6 +658,15 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 						sub, err := r.flags.SubmitFlag(ctx, task.Options.CompetitionID, task.Options.ChallengeID, fl)
 						if err == nil && sub != nil && sub.Verdict == model.SubmissionAccepted {
 							logf("warn", "harness 自动提交 flag 被接受：%s", fl)
+							if chNow, _ := r.st.GetChallenge(task.Options.ChallengeID); chNow != nil && chNow.FlagCount > 1 && chNow.AcceptedFlags < chNow.FlagCount {
+								remain := chNow.FlagCount - chNow.AcceptedFlags
+								if remain < 1 {
+									remain = 1
+								}
+								turnNotes = append(turnNotes, fmt.Sprintf("【harness 已自动提交 flag 并获接受】%s。本题为多 flag 题：已提交 %d/%d，还剩 %d 个。不要停止或换题，继续利用当前入口寻找剩余 flag，新 flag 会自动提交。", fl, chNow.AcceptedFlags, chNow.FlagCount, remain))
+								logf("warn", "多 flag 题尚未集齐：%s %d/%d，继续解题", task.Options.ChallengeID, chNow.AcceptedFlags, chNow.FlagCount)
+								continue
+							}
 							turnNotes = append(turnNotes, "【harness 已自动提交 flag 并被赛事平台接受】"+fl+"。题目已完成，不要再调用 submit_flag 或继续探测，直接输出最终结论。")
 							finalSummary = "flag 已提交并被赛事平台接受。"
 							done = true
@@ -834,7 +843,7 @@ func rotationHint(n int) string {
 	return fmt.Sprintf("【强制换攻击面 · 第 %d 次】当前路径已判定为无效重复，禁止再发送相同请求。立刻切换到：%s。先用一条最小探测验证该面是否存在；存在则按「探测→验证→利用→取 flag」推进，不存在就明确声明该面排除并进入下一个面。不要重复已排除的动作。", n, surfaces[idx])
 }
 
-var flagPattern = regexp.MustCompile(`flag\{[A-Za-z0-9_\-]{4,120}\}`)
+var flagPattern = regexp.MustCompile(`(?i)flag\{[A-Za-z0-9_\-]{4,120}\}`)
 
 // extractFlagStrings 从工具响应里抓取形如 flag{...} 的字符串。
 // 只做字符集受限的匹配，避免把题面里的 flag{...} 占位符当成真 flag。
@@ -1273,6 +1282,13 @@ func competitionSituation(comp *model.Competition, ch *model.CompetitionChalleng
 	if ch.FlagFormat != "" {
 		b.WriteString("flag 格式：" + ch.FlagFormat + "\n")
 	}
+	if ch.FlagCount > 1 || ch.AcceptedFlags > 0 {
+		remain := ch.FlagCount - ch.AcceptedFlags
+		if remain < 0 {
+			remain = 0
+		}
+		fmt.Fprintf(&b, "多 flag 进度：本题共 %d 个 flag，已提交 %d 个，还剩 %d 个；已提交的 flag 不要重复提交，继续在同一目标寻找剩余 flag。\n", ch.FlagCount, ch.AcceptedFlags, remain)
+	}
 	if comp != nil && comp.GuideText != "" {
 		b.WriteString(competition.GuideContract(comp.GuideText))
 		b.WriteString("\n指南原文（token 已脱敏，仅供理解规则；平台已代替你执行 API 调用）：\n" + truncate(competition.RedactGuide(comp.GuideText), 1800) + "\n")
@@ -1300,7 +1316,7 @@ func competitionSystemPrompt(comp *model.Competition, ch *model.CompetitionChall
 - 指纹、版本、框架必须来自本次工具的真实响应（例如 server:、x-powered-by:、页面特征）；不要用训练语料里的常见组合替代证据，不要把响应头里的 uvicorn 说成 Apache。
 - 不要只发一次请求就收敛：先建立入口假设，再读取响应、调整参数、验证第二个证据；连续两次相同动作没有新证据时换攻击面。
 - Planner 计划已写明 intent_id 时，第一轮直接 start_intent 并带同一 intent_id 发起最小验证请求，不要先花一轮 list_goals / list_intents / search_attempts。
-- 工具返回 flag 或提交被接受后立即停止该题，不要再做目标/意图收尾或补充探测，直接输出最终结论。
+- 工具返回 flag 后立即提交；单 flag 题提交被接受即停止该题。若赛事上下文显示「多 flag 进度」且还剩 flag，不要停止或换题：继续在同一容器/入口寻找其余 flag 并逐个提交，直到平台返回全部集齐（correct_flag_count == total_flag_count）后才输出最终结论。
 - 只有确实从响应、文件、回显或题目服务中拿到 flag 时才调用 submit_flag；禁止猜测 flag、禁止把示例 flag 提交。
 - 提交被拒绝时，读取返回信息并调整利用；提交被接受后立即停止该题。
 - 若题目需要当前工具面覆盖不到的能力，明确写出缺口和下一步，不要假装成功。

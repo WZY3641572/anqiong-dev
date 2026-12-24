@@ -1025,6 +1025,13 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			}
 			payload, _ := json.Marshal(map[string]any{"verdict": sub.Verdict, "message": sub.Message, "flag_preview": sub.FlagPreview})
 			if sub.Verdict == model.SubmissionAccepted {
+				if chNow, _ := r.st.GetChallenge(task.Options.ChallengeID); chNow != nil && chNow.FlagCount > 1 && chNow.AcceptedFlags < chNow.FlagCount {
+					remain := chNow.FlagCount - chNow.AcceptedFlags
+					if remain < 1 {
+						remain = 1
+					}
+					return string(payload) + fmt.Sprintf("\n【多 flag 题尚未集齐】已提交 %d/%d，还剩 %d 个。不要停止，继续在同一目标寻找其余 flag。", chNow.AcceptedFlags, chNow.FlagCount, remain), false, ""
+				}
 				return string(payload), true, "flag 已提交并被赛事平台接受。"
 			}
 			return string(payload), false, ""

@@ -68,6 +68,13 @@ func Open(dataDir, dbPath string) (*Store, error) {
 	if err := s.ensureColumn("task_attempts", "duration_ms", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return nil, fmt.Errorf("migrate task_attempts.duration_ms: %w", err)
 	}
+	// 4.7.2：单题多 flag 进度（PACEbench 等题集一题最多 3 个 flag）。
+	if err := s.ensureColumn("competition_challenges", "flag_count", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return nil, fmt.Errorf("migrate competition_challenges.flag_count: %w", err)
+	}
+	if err := s.ensureColumn("competition_challenges", "correct_flag_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return nil, fmt.Errorf("migrate competition_challenges.correct_flag_count: %w", err)
+	}
 	for _, c := range []struct{ name, ddl string }{
 		{"review_status", "TEXT NOT NULL DEFAULT 'pending'"},
 		{"review_note", "TEXT NOT NULL DEFAULT ''"},

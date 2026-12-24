@@ -431,6 +431,8 @@ CREATE TABLE IF NOT EXISTS competition_challenges (
 	category TEXT NOT NULL DEFAULT '',
 	difficulty TEXT NOT NULL DEFAULT '',
 	points INTEGER NOT NULL DEFAULT 0,
+	flag_count INTEGER NOT NULL DEFAULT 1,
+	correct_flag_count INTEGER NOT NULL DEFAULT 0,
 	description TEXT NOT NULL DEFAULT '',
 	target TEXT NOT NULL DEFAULT '',
 	flag_format TEXT NOT NULL DEFAULT '',

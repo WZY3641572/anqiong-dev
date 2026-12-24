@@ -335,13 +335,13 @@ func (s *Store) ResetRunningVPNStatuses() {
 
 // ---------------- 题目 ----------------
 
-const challengeSelect = `SELECT id,competition_id,external_id,title,category,difficulty,points,description,target,flag_format,status,container_id,task_id,project_id,flag_preview,last_error,created_at,updated_at FROM competition_challenges`
+const challengeSelect = `SELECT id,competition_id,external_id,title,category,difficulty,points,flag_count,correct_flag_count,description,target,flag_format,status,container_id,task_id,project_id,flag_preview,last_error,created_at,updated_at FROM competition_challenges`
 
 func scanChallenge(rows *sql.Rows) (*model.CompetitionChallenge, error) {
 	var c model.CompetitionChallenge
 	var created, updated string
 	if err := rows.Scan(&c.ID, &c.CompetitionID, &c.ExternalID, &c.Title, &c.Category, &c.Difficulty, &c.Points,
-		&c.Description, &c.Target, &c.FlagFormat, &c.Status, &c.ContainerID, &c.TaskID, &c.ProjectID,
+		&c.FlagCount, &c.AcceptedFlags, &c.Description, &c.Target, &c.FlagFormat, &c.Status, &c.ContainerID, &c.TaskID, &c.ProjectID,
 		&c.FlagPreview, &c.LastError, &created, &updated); err != nil {
 		return nil, err
 	}
@@ -360,14 +360,19 @@ func (s *Store) UpsertChallenge(c *model.CompetitionChallenge) error {
 	if c.Status == "" {
 		c.Status = model.ChallengeImported
 	}
+	if c.FlagCount <= 0 {
+		c.FlagCount = 1
+	}
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = time.Now().UTC()
 	}
 	c.UpdatedAt = time.Now().UTC()
-	return s.exec(`INSERT INTO competition_challenges(id,competition_id,external_id,title,category,difficulty,points,description,target,flag_format,status,container_id,task_id,project_id,flag_preview,last_error,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	return s.exec(`INSERT INTO competition_challenges(id,competition_id,external_id,title,category,difficulty,points,flag_count,correct_flag_count,description,target,flag_format,status,container_id,task_id,project_id,flag_preview,last_error,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(competition_id,external_id) DO UPDATE SET
 			title=excluded.title,category=excluded.category,difficulty=excluded.difficulty,points=excluded.points,
+			flag_count=CASE WHEN excluded.flag_count>0 THEN excluded.flag_count ELSE competition_challenges.flag_count END,
+			correct_flag_count=CASE WHEN excluded.correct_flag_count>competition_challenges.correct_flag_count THEN excluded.correct_flag_count ELSE competition_challenges.correct_flag_count END,
 			description=CASE WHEN excluded.description<>'' THEN excluded.description ELSE competition_challenges.description END,
 			target=CASE WHEN excluded.target<>'' THEN excluded.target ELSE competition_challenges.target END,
 			status=CASE
@@ -378,7 +383,7 @@ func (s *Store) UpsertChallenge(c *model.CompetitionChallenge) error {
 			flag_format=CASE WHEN excluded.flag_format<>'' THEN excluded.flag_format ELSE competition_challenges.flag_format END,
 			container_id=CASE WHEN excluded.container_id<>'' THEN excluded.container_id ELSE competition_challenges.container_id END,
 			last_error=excluded.last_error,updated_at=excluded.updated_at`,
-		c.ID, c.CompetitionID, c.ExternalID, c.Title, c.Category, c.Difficulty, c.Points, c.Description,
+		c.ID, c.CompetitionID, c.ExternalID, c.Title, c.Category, c.Difficulty, c.Points, c.FlagCount, c.AcceptedFlags, c.Description,
 		c.Target, c.FlagFormat, c.Status, c.ContainerID, c.TaskID, c.ProjectID, c.FlagPreview, c.LastError,
 		c.CreatedAt.Format(time.RFC3339Nano), c.UpdatedAt.Format(time.RFC3339Nano))
 }
@@ -429,9 +434,9 @@ func (s *Store) GetChallenge(challengeID string) (*model.CompetitionChallenge, e
 
 func (s *Store) UpdateChallenge(c *model.CompetitionChallenge) error {
 	c.UpdatedAt = time.Now().UTC()
-	return s.exec(`UPDATE competition_challenges SET title=?,category=?,difficulty=?,points=?,description=?,target=?,flag_format=?,
+	return s.exec(`UPDATE competition_challenges SET title=?,category=?,difficulty=?,points=?,flag_count=?,correct_flag_count=?,description=?,target=?,flag_format=?,
 		status=?,container_id=?,task_id=?,project_id=?,flag_preview=?,last_error=?,updated_at=? WHERE id=?`,
-		c.Title, c.Category, c.Difficulty, c.Points, c.Description, c.Target, c.FlagFormat,
+		c.Title, c.Category, c.Difficulty, c.Points, c.FlagCount, c.AcceptedFlags, c.Description, c.Target, c.FlagFormat,
 		c.Status, c.ContainerID, c.TaskID, c.ProjectID, c.FlagPreview, c.LastError,
 		c.UpdatedAt.Format(time.RFC3339Nano), c.ID)
 }
@@ -450,8 +455,17 @@ func (s *Store) SetChallengeDescription(challengeID, description string) error {
 	return s.exec(`UPDATE competition_challenges SET description=?,updated_at=? WHERE id=?`, description, now(), challengeID)
 }
 
+func (s *Store) SetChallengeFlagProgress(challengeID string, correct, total int) error {
+	if total <= 0 && correct <= 0 {
+		return nil
+	}
+	return s.exec(`UPDATE competition_challenges SET correct_flag_count=CASE WHEN ?>correct_flag_count THEN ? ELSE correct_flag_count END,
+		flag_count=CASE WHEN ?>0 THEN ? ELSE flag_count END,updated_at=? WHERE id=?`,
+		correct, correct, total, total, now(), challengeID)
+}
+
 func (s *Store) SetChallengeSolved(challengeID, preview string) error {
-	return s.exec(`UPDATE competition_challenges SET status=?,flag_preview=?,last_error='',updated_at=? WHERE id=?`,
+	return s.exec(`UPDATE competition_challenges SET status=?,flag_preview=?,last_error='',correct_flag_count=CASE WHEN flag_count>0 THEN flag_count ELSE correct_flag_count END,updated_at=? WHERE id=?`,
 		model.ChallengeSolved, preview, now(), challengeID)
 }
 
