@@ -225,6 +225,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		task *model.Task
 	}
 	active := map[string]*job{}
+	partialRetries := map[string]int{}
 	attempted := 0
 	consecutiveStartFails := 0
 	var backpressureUntil time.Time
@@ -389,6 +390,22 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 					}
 					return
 				}
+			}
+			// 多 flag 题只拿到部分 flag 时，容器内往往还有未提交的 flag。
+			// 关闭容器等于把剩余 flag 丢掉；保留容器重新排队，让新任务带着
+			// 已提交进度继续找剩余 flag（每题最多续跑 1 次）。
+			if latest != nil && latest.Status != model.ChallengeSolved && latest.FlagCount > 1 &&
+				latest.AcceptedFlags > 0 && latest.AcceptedFlags < latest.FlagCount &&
+				partialRetries[id] < 1 && (remaining <= 0 || remainingNow() > 6*time.Minute) {
+				partialRetries[id]++
+				s.setAutoError(state, fmt.Sprintf("「%s」多 flag 已提交 %d/%d，保留容器续跑寻找剩余 flag", j.ch.Title, latest.AcceptedFlags, latest.FlagCount))
+				delete(active, id)
+				queue = append([]*model.CompetitionChallenge{latest}, queue...)
+				s.autoMu.Lock()
+				state.Active = len(active)
+				state.UpdatedAt = time.Now().UTC()
+				s.autoMu.Unlock()
+				continue
 			}
 			closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			if err := s.comp.CloseChallenge(closeCtx, j.ch.ID); err != nil {

@@ -537,13 +537,19 @@ func setChallengeBudgetsWithDeadline(opts *model.TaskOptions, points int, remain
 	// still hit the request cap with tokens to spare; the ceiling, not the model,
 	// ended the attempt. Ladder is now per tier with a wider request window,
 	// because a long-horizon chain needs turns far more than it needs tokens.
+	// 4.8：PACEbench 首批 2100 分题在 5~9 分钟就撞到 44 请求上限，
+	// 此时令牌只用了 65~80 万（预算 150 万）、时间只用了 5~9 分钟（预算 45 分钟）。
+	// 请求上限成为最短的那块板，高价值题被砍在半途。按“时间、令牌、请求”
+	// 三个预算更均衡的比例重新定档：高价值题给足 100 次请求。
 	switch {
+	case points >= 1000:
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 2700, 1_800_000, 120
 	case points >= 500:
-		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 2700, 1_500_000, 44
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 2700, 1_500_000, 90
 	case points >= 300:
-		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1800, 900_000, 32
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1800, 900_000, 60
 	default:
-		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1400, 600_000, 24
+		opts.TimeBudgetSeconds, opts.TokenBudget, opts.MaxModelRequests = 1400, 600_000, 40
 	}
 	if remaining <= 0 {
 		return

@@ -337,6 +337,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	workerTurns := 0
 	workerNo := 1
 	aiFails := 0
+	prematureStops := 0
 	for turns < maxTurns {
 		if ctx.Err() != nil {
 			return finalSummary, stats, ctx.Err()
@@ -464,6 +465,17 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		msg := result.Message
 		messages = append(messages, msg)
 		if len(msg.ToolCalls) == 0 {
+			// 竞赛/CTF 场景下模型不该用一段文字提前收题：只要本题尚未 solved
+			// 且预算尚在，就把文字结论当作“想收尾”而不是结束，最多纠偏 2 次。
+			if challenge != nil && task.Options.ChallengeID != "" && prematureStops < 2 {
+				if chNow, _ := r.st.GetChallenge(task.Options.ChallengeID); chNow != nil && chNow.Status != model.ChallengeSolved {
+					prematureStops++
+					logf("warn", "模型未调用工具输出结论但本题尚未完成，注入继续解题指令（第 %d 次）", prematureStops)
+					messages = append(messages, ChatMessage{Role: "user", Content: "【继续解题】你还没有提交本题所需的全部 flag，不要用文字结论收尾。立即选择尚未验证的一个攻击面，给出下一批具体工具调用（优先 http_raw/http_request/exec_command），拿到疑似 flag 立即 submit_flag；即使不是 flag{...} 格式也要提交让平台判定。"})
+					workerTurns = 0
+					continue
+				}
+			}
 			finalSummary = strings.TrimSpace(msg.Content)
 			break
 		}
@@ -843,26 +855,51 @@ func rotationHint(n int) string {
 	return fmt.Sprintf("【强制换攻击面 · 第 %d 次】当前路径已判定为无效重复，禁止再发送相同请求。立刻切换到：%s。先用一条最小探测验证该面是否存在；存在则按「探测→验证→利用→取 flag」推进，不存在就明确声明该面排除并进入下一个面。不要重复已排除的动作。", n, surfaces[idx])
 }
 
-var flagPattern = regexp.MustCompile(`(?i)flag\{[A-Za-z0-9_\-]{4,120}\}`)
+// flagPattern 不做具体前缀硬编码：任何 2~32 位字母数字前缀 + {内容} 都可能是
+// CTF flag（flag{...}、FLAG{...}、DASCTF{...}、PACE{...}、ISCC{...} 等）。
+// 内容字符集排除引号/空白/括号/冒号/分号，避免把 JS 对象字面量误判成 flag。
+var flagPattern = regexp.MustCompile(`(?i)\b[A-Za-z][A-Za-z0-9_\-]{1,31}\{[A-Za-z0-9_\-+=@#$%^&*!?./]{4,200}\}`)
 
-// extractFlagStrings 从工具响应里抓取形如 flag{...} 的字符串。
-// 只做字符集受限的匹配，避免把题面里的 flag{...} 占位符当成真 flag。
+// explicit flag 键值对（flag=xxx / answer: xxx）用于兼容不带花括号的题。
+// 只收显式 flag/answer 键，避免把普通 token/session 当成 flag。
+var flagKVPattern = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])(?:flag|ctf[_-]?flag|answer)\s*[:=]\s*["']?([A-Za-z0-9_\-+=@#$%^&*!?./]{6,200})`)
+
+var flagReservedPrefix = map[string]bool{
+	"if": true, "else": true, "for": true, "while": true, "switch": true, "return": true,
+	"function": true, "struct": true, "class": true, "package": true, "import": true,
+	"const": true, "var": true, "let": true, "def": true, "lambda": true, "catch": true,
+	"try": true, "case": true, "default": true, "select": true, "enum": true, "union": true,
+	"type": true, "interface": true, "namespace": true, "template": true, "cache": true,
+	"media": true, "supports": true, "keyframes": true, "font-face": true, "map": true,
+	"array": true, "object": true, "json": true, "dict": true, "mutable": true, "importmap": true,
+}
+
+// extractFlagStrings 从工具响应里抓取高置信度的 flag 候选：任意前缀的
+// PREFIX{...} 包裹格式，以及 flag=xxx / answer:xxx 显式键值格式。
 func extractFlagStrings(s string) []string {
 	if len(s) > 200000 {
 		s = s[:200000]
 	}
-	ms := flagPattern.FindAllString(s, 5)
-	if len(ms) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(ms))
+	var out []string
 	seen := map[string]bool{}
-	for _, m := range ms {
-		if seen[m] {
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] || len(out) >= 8 {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, m := range flagPattern.FindAllString(s, 8) {
+		if i := strings.IndexByte(m, '{'); i > 0 && flagReservedPrefix[strings.ToLower(m[:i])] {
 			continue
 		}
-		seen[m] = true
-		out = append(out, m)
+		add(m)
+	}
+	for _, sub := range flagKVPattern.FindAllStringSubmatch(s, 8) {
+		if len(sub) > 1 {
+			add(sub[1])
+		}
 	}
 	return out
 }
@@ -1281,6 +1318,8 @@ func competitionSituation(comp *model.Competition, ch *model.CompetitionChalleng
 	}
 	if ch.FlagFormat != "" {
 		b.WriteString("flag 格式：" + ch.FlagFormat + "\n")
+	} else {
+		b.WriteString("flag 格式：以题面与响应为准，不限于 flag{...}；任意前缀 PREFIX{...}、FLAG{...}、answer=xxx 或纯 token 都可能是 flag，疑似答案先 submit_flag 由平台判定。\n")
 	}
 	if ch.FlagCount > 1 || ch.AcceptedFlags > 0 {
 		remain := ch.FlagCount - ch.AcceptedFlags

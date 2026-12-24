@@ -199,4 +199,8 @@ func TestExtractFlagStrings(t *testing.T) {
 	if len(upper) != 1 || upper[0] != "FLAG{pace_upper_1234}" {
 		t.Fatalf("uppercase FLAG not extracted: %v", upper)
 	}
+	custom := extractFlagStrings("congrats DASCTF{web_1s_h4rd} and answer: raw_token_98765; body return{a:1}")
+	if len(custom) != 2 || custom[0] != "DASCTF{web_1s_h4rd}" || custom[1] != "raw_token_98765" {
+		t.Fatalf("custom/kv flags extracted = %v", custom)
+	}
 }
