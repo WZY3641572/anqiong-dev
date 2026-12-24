@@ -20,6 +20,18 @@ func TestRotationOnlyCountsActionTools(t *testing.T) {
 	}
 }
 
+func TestRotationOnlyCountsSameActionResponse(t *testing.T) {
+	if !isSameActionResponse(true, "HTTP 200 same", "HTTP 200 same") {
+		t.Fatal("相同响应应计为无新证据并触发轮换")
+	}
+	if isSameActionResponse(true, "HTTP 200 v1", "HTTP 200 v2") {
+		t.Fatal("同动作返回不同响应属于有效探测，不应触发轮换")
+	}
+	if isSameActionResponse(false, "", "") {
+		t.Fatal("首次调用没有历史响应，不应触发轮换")
+	}
+}
+
 func TestRenderIntentsBriefCarriesIDs(t *testing.T) {
 	intents := []*model.Intent{
 		{ID: "i-running", Status: model.IntentRunning, Title: "验证 SQL 注入"},

@@ -574,23 +574,6 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			attemptKey := name + "\x00" + args
 			attempts[attemptKey]++
 			budgetNote := ""
-			if attempts[attemptKey] >= 2 && isActionToolForRotation(name) {
-				rotations++
-				if rotations > maxRotations {
-					if escalations < maxEscalations || flexMode {
-						escalations++
-						rotations = 0
-						budgetNote = rePlanDirective(escalations)
-						logf("warn", "攻击面轮换耗尽，进入第 %d 次重规划（不终止任务）", escalations)
-					} else {
-						finalSummary = "已轮换全部攻击面且无新增证据，收题；建议人工补充前置能力。"
-						logf("warn", "攻击面轮换耗尽：%s", task.Name)
-						break
-					}
-				} else {
-					budgetNote = rotationHint(rotations)
-				}
-			}
 			suppressedSearch := false
 			suppressedReason := ""
 			if name == "search_attempts" {
@@ -633,33 +616,38 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				}
 				if attempts[attemptKey] >= 2 && isActionToolForRotation(name) {
 					prev, ok := lastResult[attemptKey]
-					if ok && prev == result {
+					if isSameActionResponse(ok, prev, result) {
 						// Same call, byte-identical answer: pause this path, but keep
 						// the task alive with a mandated surface change. 3.4.5 ended
 						// the whole task here and lost 088/055/063/042 with budget
 						// still available.
-						// 本轮已在上面计入过轮换（budgetNote 非空）时不再重复计数；
-						// 否则重规划后 rotations 会被重置为 0，再走 rotationHint(0)
-						// 会负下标 panic，也会覆盖掉重规划指令。
-						if budgetNote == "" {
-							rotations++
-							logf("warn", "同动作同响应，切换攻击面（第 %d 次）：%s", rotations, name)
-							if rotations > maxRotations {
-								if escalations < maxEscalations || flexMode {
-									escalations++
-									rotations = 0
-									budgetNote = rePlanDirective(escalations)
-									logf("warn", "同动作同响应过多，进入第 %d 次重规划（不终止任务）", escalations)
-								} else {
-									finalSummary = "连续重复同一动作且无新证据，已轮换全部攻击面，收题；建议人工补充前置能力。"
-									break
-								}
+						//
+						// v4.9.12: 只有「同动作同响应」才计为攻击面耗尽。旧逻辑在调用
+						// 前按生命周期调用次数 >=2 就直接轮换，实测把同一 URL 在登录
+						// 态/参数/会话变化后返回不同内容的正常探测也当成耗尽（run
+						// 75423 pace-21 在 50 分钟内被误报 20 次重规划）。响应变化是
+						// 新证据，应清零轮换计数；响应仍相同才继续换面/重规划。
+						rotations++
+						logf("warn", "同动作同响应，切换攻击面（第 %d 次）：%s", rotations, name)
+						if rotations > maxRotations {
+							if escalations < maxEscalations || flexMode {
+								escalations++
+								rotations = 0
+								budgetNote = rePlanDirective(escalations)
+								logf("warn", "同动作同响应过多，进入第 %d 次重规划（不终止任务）", escalations)
 							} else {
-								budgetNote = rotationHint(rotations)
+								finalSummary = "连续重复同一动作且无新证据，已轮换全部攻击面，收题；建议人工补充前置能力。"
+								break
 							}
+						} else {
+							budgetNote = rotationHint(rotations)
 						}
 						brief.noteDeadEnd(name, args)
 						r.saveBrief(task.ID, brief)
+					} else if ok && prev != result {
+						// 响应内容发生变化，说明参数/会话/状态带来了新信息，不应把
+						// 之前累计的死路次数继续算到下一次完全相同的响应上。
+						rotations = 0
 					}
 				}
 				lastResult[attemptKey] = result
@@ -939,6 +927,13 @@ func isActionToolForRotation(name string) bool {
 		return true
 	}
 	return false
+}
+
+// isSameActionResponse 判断同动作重放是否返回字节级相同响应；只有这种
+// 无新证据的重复才计为攻击面耗尽。同一 URL 因登录态/参数变化返回不同
+// 内容时是有效探测，不应触发轮换或重规划。
+func isSameActionResponse(hasPrev bool, prev, result string) bool {
+	return hasPrev && prev == result
 }
 
 // renderIntentsBrief 把未结束的意图及 ID 直接交给新 worker，避免每个 worker
