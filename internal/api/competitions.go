@@ -675,10 +675,46 @@ func challengePlaybook(category string) string {
 // competitionLessons returns the cross-challenge lessons recorded by the
 // autopilot. They are advisory text only and never contain credentials.
 func (s *Server) competitionLessons(compID string) string {
+	return s.competitionLessonsFor(compID, "")
+}
+
+// competitionLessonsFor 读取并清洗跨题经验。除了排除当前题自己的历史条目，
+// 还过滤引擎的“收题/预算耗尽/无新证据”样板结论：这些不是可复用战术，
+// 回灌给 Agent 只会让它误以为题已被排除或诱导提前收尾。
+func (s *Server) competitionLessonsFor(compID, excludeTitle string) string {
 	if strings.TrimSpace(compID) == "" {
 		return ""
 	}
-	return strings.TrimSpace(s.st.GetSetting("competition_lessons:" + compID))
+	raw := strings.TrimSpace(s.st.GetSetting("competition_lessons:" + compID))
+	if raw == "" {
+		return ""
+	}
+	noise := []string{
+		"已轮换全部攻击面", "无新增证据", "连续重复同一动作", "建议人工补充前置能力",
+		"已达到模型请求预算", "已达到 token 预算", "已达到时间预算",
+		"停止继续推理", "已收题", "预算耗尽或重复动作止损", "未产出一句话结论",
+	}
+	var kept []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if excludeTitle != "" && strings.Contains(line, " "+excludeTitle+"（") {
+			continue
+		}
+		skip := false
+		for _, marker := range noise {
+			if strings.Contains(line, marker) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
 }
 
 // createChallengeTask 是单题和自动批量解题共用的任务构造器。
@@ -803,7 +839,7 @@ func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *mode
 	if pb := challengePlaybook(playbookHint); pb != "" {
 		extra = append(extra, pb)
 	}
-	if lessons := s.competitionLessons(comp.ID); lessons != "" {
+	if lessons := s.competitionLessonsFor(comp.ID, ch.Title); lessons != "" {
 		extra = append(extra, "【本赛事已验证路径（✓=已成功可复用，✗=已失败勿重踩；均不保证本题适用，以实时证据为准）】\n"+lessons)
 	}
 	if len(extra) > 0 {

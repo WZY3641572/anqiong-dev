@@ -180,8 +180,15 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	}
 	assets, _ := r.st.ListAssets(project.ID, task.ID, "", 120)
 	findings, _ := r.st.ListFindings(project.ID, task.ID, "", "", "", 120)
-	facts, _ := r.st.ListFacts(project.ID, "", 120)
-	caps, _ := r.st.ListCapabilities(project.ID, "", 120)
+	// 赛事里同一项目下同时跑多道独立题（每题目独立容器/独立 flag），项目级
+	// 事实与能力会串入其他题的凭据、路径和 flag，既污染判断又浪费上下文。
+	// 赛事任务只注入本项目前任务的记录；普通单目标任务保持项目级共享。
+	researchScope := ""
+	if task.Options.CompetitionID != "" {
+		researchScope = task.ID
+	}
+	facts, _ := r.st.ListFacts(project.ID, researchScope, 120)
+	caps, _ := r.st.ListCapabilities(project.ID, researchScope, 120)
 	situation := buildSituation(project, task, assets, findings, facts, caps)
 	if attempts, err := r.st.ListAttempts(task.ID, 20); err == nil && len(attempts) > 0 {
 		situation += formatAttempts(attempts)
@@ -235,12 +242,13 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		{Role: "user", Content: plannerPrompt},
 	}
 	modelRequests := 0
+	var plannedIntents []*model.Intent
 	if cachedPlan != "" {
 		logf("ai", "Planner 命中同类题策略缓存（%s），跳过第 1 次模型请求", planKey)
 		plan := guardPlan(cachedPlan, caps)
-		plan, intents := r.persistPlanIntents(project, task, plan, logf)
-		if len(intents) > 0 {
-			logf("ai", "缓存策略已登记 %d 条意图", len(intents))
+		plan, plannedIntents = r.persistPlanIntents(project, task, plan, logf)
+		if len(plannedIntents) > 0 {
+			logf("ai", "缓存策略已登记 %d 条意图", len(plannedIntents))
 		}
 		messages = append(messages, ChatMessage{
 			Role:    "user",
@@ -261,6 +269,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			r.putCachedPlan(planKey, planForCache)
 			var intents []*model.Intent
 			plan, intents = r.persistPlanIntents(project, task, plan, logf)
+			plannedIntents = intents
 			if len(intents) > 0 {
 				logf("ai", "Planner 已登记 %d 条意图", len(intents))
 			}
@@ -273,6 +282,9 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				"stage": "planner", "plan": truncate(plan, 2000),
 			}})
 		}
+	}
+	if block := renderIntentsBrief(plannedIntents); block != "" {
+		messages = append(messages, ChatMessage{Role: "user", Content: block})
 	}
 	budgetCtl := newTaskBudgetCtl(task)
 	registry := r.tools(scope, project, task, logf, budgetCtl)
@@ -548,7 +560,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			attemptKey := name + "\x00" + args
 			attempts[attemptKey]++
 			budgetNote := ""
-			if attempts[attemptKey] >= 2 && name != "submit_flag" && name != "finish" {
+			if attempts[attemptKey] >= 2 && isActionToolForRotation(name) {
 				rotations++
 				if rotations > maxRotations {
 					if escalations < maxEscalations || flexMode {
@@ -591,7 +603,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			if attemptID > 0 {
 				receiptID = fmt.Sprintf("R%d", attemptID)
 			}
-			if attempts[attemptKey] >= 2 {
+			if attempts[attemptKey] >= 2 && isActionToolForRotation(name) {
 				prev, ok := lastResult[attemptKey]
 				if ok && prev == result {
 					// Same call, byte-identical answer: pause this path, but keep
@@ -854,13 +866,23 @@ func (r *Runner) concludeWorker(ctx context.Context, messages []ChatMessage, log
 func (r *Runner) rebuildWorkerSituation(project *model.Project, task *model.Task, comp *model.Competition, challenge *model.CompetitionChallenge) string {
 	assets, _ := r.st.ListAssets(project.ID, task.ID, "", 120)
 	findings, _ := r.st.ListFindings(project.ID, task.ID, "", "", "", 120)
-	facts, _ := r.st.ListFacts(project.ID, "", 120)
-	caps, _ := r.st.ListCapabilities(project.ID, "", 120)
+	// 赛事里同一项目下同时跑多道独立题（每题目独立容器/独立 flag），项目级
+	// 事实与能力会串入其他题的凭据、路径和 flag，既污染判断又浪费上下文。
+	// 赛事任务只注入本项目前任务的记录；普通单目标任务保持项目级共享。
+	researchScope := ""
+	if task.Options.CompetitionID != "" {
+		researchScope = task.ID
+	}
+	facts, _ := r.st.ListFacts(project.ID, researchScope, 120)
+	caps, _ := r.st.ListCapabilities(project.ID, researchScope, 120)
 	situation := buildSituation(project, task, assets, findings, facts, caps)
 	if attempts, err := r.st.ListAttempts(task.ID, 20); err == nil && len(attempts) > 0 {
 		situation += formatAttempts(attempts)
 	}
 	situation += r.reconcileBlock(task.ID)
+	if intents, err := r.st.ListIntents(project.ID, task.ID, 30); err == nil {
+		situation += renderIntentsBrief(intents)
+	}
 	if challenge != nil {
 		situation += "\n\n" + competitionSituation(comp, challenge)
 	}
@@ -868,6 +890,42 @@ func (r *Runner) rebuildWorkerSituation(project *model.Project, task *model.Task
 		situation += "\n\n" + extra
 	}
 	return situation
+}
+
+// isActionToolForRotation 标记会真正触达目标、可能形成“重复探测”的动作工具。
+// 查账本/查历史/记笔记属于元操作，重复调用不能当成攻击面耗尽，否则会触发
+// 错误的重规划指令并把 Agent 推向无意义 thrash。
+func isActionToolForRotation(name string) bool {
+	switch name {
+	case "http_request", "http_raw", "run_checks", "path_scan", "port_scan", "exec_command":
+		return true
+	}
+	return false
+}
+
+// renderIntentsBrief 把未结束的意图及 ID 直接交给新 worker，避免每个 worker
+// 启动后为了拿 intent_id 反复调用 list_intents / start_intent。
+func renderIntentsBrief(intents []*model.Intent) string {
+	var b strings.Builder
+	count := 0
+	for _, in := range intents {
+		if in == nil {
+			continue
+		}
+		switch in.Status {
+		case model.IntentDone, model.IntentFailed, model.IntentAbandoned:
+			continue
+		}
+		if count == 0 {
+			b.WriteString("\n\n【已登记意图（动作工具需带对应 intent_id；running 可直接使用；planned 需先 start_intent；不要重复开始已 running 的意图）】\n")
+		}
+		fmt.Fprintf(&b, "- %s [%s] %s\n", in.ID, in.Status, truncate(in.Title, 140))
+		count++
+		if count >= 12 {
+			break
+		}
+	}
+	return b.String()
 }
 
 // rotationHint returns a concrete order to change attack surface instead of

@@ -713,6 +713,14 @@ func (s *Store) SearchAttempts(taskID, query string, limit int) ([]*model.TaskAt
 		if err != nil {
 			return nil, err
 		}
+		if a.Status == "pending" {
+			// 当前正在执行的 search_attempts 调用本身会先登记为 pending，
+			// 把这条回显给模型只会污染结果并诱发重复检索。
+			continue
+		}
+		if a.Tool == "search_attempts" || a.Tool == "list_goals" || a.Tool == "list_intents" {
+			continue
+		}
 		if q != "" &&
 			!strings.Contains(strings.ToLower(a.Tool), q) &&
 			!strings.Contains(strings.ToLower(a.Args), q) &&

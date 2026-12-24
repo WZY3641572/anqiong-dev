@@ -511,6 +511,9 @@ func (s *Server) recordCompetitionLesson(compID string, ch *model.CompetitionCha
 		for _, noise := range []string{
 			"连续 4 次重复同一个动作且没有新增证据，已停止该路径；建议人工换攻击面或补充前置能力。",
 			"连续 10 轮工具调用没有产生新的证据，已停止该路径；建议人工换攻击面或补充前置能力。",
+			"已轮换全部攻击面且无新增证据，收题；建议人工补充前置能力。",
+			"连续重复同一动作且无新证据，已轮换全部攻击面，收题；建议人工补充前置能力。",
+			"连续 40 轮工具调用没有产生新的证据，已收题；建议人工换攻击面或补充前置能力。",
 			"已达到模型请求预算",
 			"已达到 token 预算",
 			"已达到时间预算",
@@ -547,4 +550,3 @@ func (s *Server) recordCompetitionLesson(compID string, ch *model.CompetitionCha
 	}
 	_ = s.st.SetSetting(key, strings.Join(lines, "\n"))
 }
-

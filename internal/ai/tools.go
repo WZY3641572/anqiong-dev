@@ -259,6 +259,9 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if it.Status == model.IntentDone || it.Status == model.IntentFailed || it.Status == model.IntentAbandoned {
 			return "ERROR: 意图已经结束（" + it.Status + "）", false, ""
 		}
+		if it.Status == model.IntentRunning {
+			return "意图已处于 running 状态（" + it.ID + "），无需重复开始；直接调用动作工具并传入该 intent_id 即可。", false, ""
+		}
 		if err := r.intentDependencyError(it); err != nil {
 			it.Status = model.IntentBlocked
 			it.BlockedReason = err.Error()
