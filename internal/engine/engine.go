@@ -131,20 +131,38 @@ func (m *Manager) IsRunning(taskID string) bool {
 	return ok
 }
 
+func taskTimeoutForOptions(opts model.TaskOptions) time.Duration {
+	taskTimeout := 60 * time.Minute
+	if opts.CompetitionID == "" {
+		return taskTimeout
+	}
+	taskTimeout = 90 * time.Minute
+	if opts.TimeBudgetSeconds > 0 {
+		taskTimeout = time.Duration(opts.TimeBudgetSeconds) * time.Second
+	}
+	// 动态预算允许 Agent 在接近解出时通过 request_budget 延长到单题上限。
+	// 外层 context 必须覆盖 MaxTimeBudgetSeconds，否则 AI 内部时间线批准了
+	// 追加，engine 的 baseCtx 仍会在原基线到点时以 context deadline exceeded
+	// 把任务硬杀（v4.9.9 前 pace-19 2/3 在 50 分钟整被切断的根因）。
+	if opts.MaxTimeBudgetSeconds > 0 {
+		if maxTimeout := time.Duration(opts.MaxTimeBudgetSeconds) * time.Second; maxTimeout > taskTimeout {
+			taskTimeout = maxTimeout
+		}
+	}
+	// Never let a corrupt task file pin a worker forever.
+	if taskTimeout > 8*time.Hour {
+		taskTimeout = 8 * time.Hour
+	}
+	if taskTimeout < time.Minute {
+		taskTimeout = time.Minute
+	}
+	return taskTimeout
+}
+
 func (m *Manager) run(taskID string) {
 	taskTimeout := 60 * time.Minute
-	if t, err := m.st.GetTask(taskID); err == nil && t.Options.CompetitionID != "" {
-		taskTimeout = 90 * time.Minute
-		if t.Options.TimeBudgetSeconds > 0 {
-			taskTimeout = time.Duration(t.Options.TimeBudgetSeconds) * time.Second
-		}
-		// Never let a corrupt task file pin a worker forever.
-		if taskTimeout > 8*time.Hour {
-			taskTimeout = 8 * time.Hour
-		}
-		if taskTimeout < time.Minute {
-			taskTimeout = time.Minute
-		}
+	if t, err := m.st.GetTask(taskID); err == nil {
+		taskTimeout = taskTimeoutForOptions(t.Options)
 	}
 	baseCtx, cancel := context.WithTimeout(context.Background(), taskTimeout)
 	defer cancel()
