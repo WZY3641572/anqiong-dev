@@ -27,9 +27,10 @@ const (
 )
 
 const (
-	SubmissionAccepted = "accepted"
-	SubmissionRejected = "rejected"
-	SubmissionUnknown  = "unknown"
+	SubmissionAccepted  = "accepted"
+	SubmissionDuplicate = "duplicate"
+	SubmissionRejected  = "rejected"
+	SubmissionUnknown   = "unknown"
 )
 
 // Competition 是一场外部赛事在黯穹里的运行上下文。

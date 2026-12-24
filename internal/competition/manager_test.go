@@ -96,6 +96,13 @@ func TestSubmitFlagMultiFlagProgress(t *testing.T) {
 			t.Fatalf("submit %d: %+v err=%v", i, sub, err)
 		}
 		got, _ := st.GetChallenge(ch.ID)
+		if i == 0 {
+			before := step
+			dup, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, flag)
+			if err != nil || dup.Verdict != model.SubmissionDuplicate || step != before {
+				t.Fatalf("duplicate accepted flag should be skipped locally: sub=%+v err=%v step=%d→%d", dup, err, before, step)
+			}
+		}
 		if i < 2 {
 			if got.Status == model.ChallengeSolved || got.AcceptedFlags != i+1 || got.FlagCount != 3 {
 				t.Fatalf("after flag %d: status=%s accepted=%d total=%d", i, got.Status, got.AcceptedFlags, got.FlagCount)

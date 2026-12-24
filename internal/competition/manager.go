@@ -582,15 +582,15 @@ func (m *Manager) syncChallenges(ctx context.Context, competitionID string, forc
 		}
 		ch := &model.CompetitionChallenge{
 			CompetitionID: competitionID, ExternalID: ext, Title: title,
-			Category:     category,
-			Difficulty:   str(field(item, "difficulty", "level")),
-			Points:       intField(item, "total_score", "points", "score", "value"),
-			FlagCount:    flagCount,
+			Category:      category,
+			Difficulty:    str(field(item, "difficulty", "level")),
+			Points:        intField(item, "total_score", "points", "score", "value"),
+			FlagCount:     flagCount,
 			AcceptedFlags: intField(item, "correct_flag_count"),
-			Description: desc,
-			Target:      target,
-			FlagFormat:  fallback(str(field(item, "flag_format", "flag_type")), comp.FlagFormat),
-			Status:      status,
+			Description:   desc,
+			Target:        target,
+			FlagFormat:    fallback(str(field(item, "flag_format", "flag_type")), comp.FlagFormat),
+			Status:        status,
 		}
 		if err := m.st.UpsertChallenge(ch); err != nil {
 			continue
@@ -1031,6 +1031,17 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 	}
 	if ch.Status == model.ChallengeSolved {
 		return &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, Verdict: model.SubmissionAccepted, Message: "该题已标记为 solved", FlagPreview: ch.FlagPreview}, nil
+	}
+	// 多 flag 题里旧 flag 常会再次出现在响应/文件里（例如 /tmp/flag.txt 未变）。
+	// 同一个已接受 flag 重复提交只会拿到 rejected 并浪费轮次，这里按哈希直接
+	// 识别为 duplicate，不请求平台。
+	flagHash := hashFlag(flag)
+	if prevs, err := m.st.ListSubmissions(challengeID, 100); err == nil {
+		for _, prev := range prevs {
+			if prev != nil && prev.Verdict == model.SubmissionAccepted && prev.FlagHash != "" && prev.FlagHash == flagHash {
+				return &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, FlagPreview: previewFlag(flag), FlagHash: flagHash, Verdict: model.SubmissionDuplicate, Message: "该 flag 已在本挑战中提交并获接受，属于重复提交；已跳过平台请求，请继续寻找剩余 flag。"}, nil
+			}
+		}
 	}
 	comp, err := m.st.GetCompetitionSecret(competitionID)
 	if err != nil {

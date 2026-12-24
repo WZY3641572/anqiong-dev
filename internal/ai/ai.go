@@ -715,7 +715,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 					if task.Options.CompetitionID == "" {
 						capturedFlag = fl
 					}
-					logf("warn", "响应中出现疑似 flag：%s（已自动登记为事实）", fl)
+					logf("warn", "响应中出现疑似 flag（已自动登记为事实）")
 					_ = r.st.InsertFact(&model.Fact{
 						ProjectID: project.ID, TaskID: task.ID,
 						Statement:  "在 " + name + " 的响应中获取 flag: " + fl,
@@ -731,8 +731,13 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 					// 模型随后仍手动调用 submit_flag 也不会重复计分。
 					if r.flags != nil && task.Options.CompetitionID != "" && task.Options.ChallengeID != "" {
 						sub, err := r.flags.SubmitFlag(ctx, task.Options.CompetitionID, task.Options.ChallengeID, fl)
+						if err == nil && sub != nil && sub.Verdict == model.SubmissionDuplicate {
+							logf("warn", "harness 识别到已接受过的重复 flag，跳过重复提交")
+							turnNotes = append(turnNotes, "【重复 flag】该串是本挑战已经提交并获接受的旧 flag，平台已跳过重复提交。不要再次提交同一值；继续在同一容器寻找剩余 flag，直到 correct_flag_count == total_flag_count。")
+							continue
+						}
 						if err == nil && sub != nil && sub.Verdict == model.SubmissionAccepted {
-							logf("warn", "harness 自动提交 flag 被接受：%s", fl)
+							logf("warn", "harness 自动提交 flag 被接受")
 							if chNow, _ := r.st.GetChallenge(task.Options.ChallengeID); chNow != nil && chNow.FlagCount > 1 && chNow.AcceptedFlags < chNow.FlagCount {
 								remain := chNow.FlagCount - chNow.AcceptedFlags
 								if remain < 1 {
@@ -748,7 +753,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 							break
 						}
 						if err == nil && sub != nil {
-							logf("warn", "harness 自动提交未被接受（verdict=%s）：%s", sub.Verdict, fl)
+							logf("warn", "harness 自动提交未被接受（verdict=%s）", sub.Verdict)
 							turnNotes = append(turnNotes, "【harness 已自动提交候选 flag】"+fl+"，平台判定 "+sub.Verdict+"（"+truncate(sub.Message, 200)+"）。若该串只是误报可忽略；若确认是正确 flag 的变体，请按平台要求的完整格式再次调用 submit_flag。")
 							continue
 						}
@@ -766,7 +771,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			if !done && capturedFlag != "" && task.Options.CompetitionID == "" {
 				finalSummary = "在 " + name + " 响应中捕获 flag：" + capturedFlag + "，已登记为事实并自动收题。"
 				done = true
-				logf("warn", "harness 捕获 flag，普通任务自动收题：%s", capturedFlag)
+				logf("warn", "harness 捕获 flag，普通任务自动收题")
 			}
 			if budgetNote != "" && !done {
 				// 换面/重规划指令也延后到本回合 tool 响应写完再追加。
