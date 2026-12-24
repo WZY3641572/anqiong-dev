@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,6 +147,45 @@ func TestCompleteWithFallback(t *testing.T) {
 	}
 	if res.Message.Content != "fallback ok" {
 		t.Fatalf("unexpected fallback result: %+v", res.Message)
+	}
+}
+
+func TestCompleteWithFallbackRetriesTransientBusy(t *testing.T) {
+	oldDelays, oldWait := providerRetryDelays, waitProviderRetry
+	providerRetryDelays = []time.Duration{0}
+	waitProviderRetry = func(context.Context, time.Duration) error { return nil }
+	defer func() { providerRetryDelays, waitProviderRetry = oldDelays, oldWait }()
+
+	var calls atomic.Int32
+	busyThenOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `{"error":{"message":"workbuddy: 模型繁忙，请换模型或稍后重试","code":"RATE_LIMIT"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"retry ok"},"finish_reason":"stop"}],"usage":{"total_tokens":3}}`)
+	}))
+	defer busyThenOK.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := testProvider("openai", busyThenOK.URL)
+	p.Name = "busy-then-ok"
+	p.Enabled = true
+	if err := st.CreateProvider(&p.Provider, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st}
+	res, err := r.completeWithFallback(context.Background(), ChatOptions{Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Message.Content != "retry ok" || calls.Load() != 2 {
+		t.Fatalf("content=%q calls=%d", res.Message.Content, calls.Load())
 	}
 }
 

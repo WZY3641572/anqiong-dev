@@ -133,8 +133,45 @@ func retryBudget(current int) int {
 	return next
 }
 
-// completeWithFallback 按启用顺序尝试模型端点。429/5xx/网络错误会切到下一个；
-// 鉴权/参数错误也继续尝试，避免某个坏端点拖死整个任务。
+// providerRetryDelays 控制同一端点在模型繁忙/瞬时故障时的本地重试退避。
+// WorkBuddy 网关自身会对 429 重试两次（约 10s），但实测上游繁忙窗口偶尔持续
+// 十几秒；直接判整题 model_unavailable 会让已跑半小时的任务白白重启。本地再
+// 等 6s+15s 通常即可跨过峰值；超过这个窗口才交给 autopilot 的队列级退避。
+var providerRetryDelays = []time.Duration{6 * time.Second, 15 * time.Second}
+
+// waitProviderRetry 可在测试中替换为即时返回，避免拖慢单测。
+var waitProviderRetry = func(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// shouldRetrySameProvider 区分“过一会儿可能恢复”的瞬时错误和“再试也没用”的
+// 配额/鉴权错误。流式输出可能已经向调用方吐出半截文本，重试会重复，故跳过。
+func shouldRetrySameProvider(err error, streaming bool) bool {
+	if streaming || !retryableModelError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, terminal := range []string{"quota", "配额", "额度", "余额", "insufficient", "unauthorized", "invalid token"} {
+		if strings.Contains(msg, terminal) {
+			return false
+		}
+	}
+	return true
+}
+
+// completeWithFallback 按启用顺序尝试模型端点。429/5xx/网络错误先在同一端点
+// 做短暂退避重试，仍失败才切到下一个；鉴权/参数错误也继续尝试，避免某个坏端点
+// 拖死整个任务。
 func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, logf func(level, format string, args ...any)) (*ChatResult, error) {
 	providers, err := r.st.EnabledProviders()
 	if err != nil || len(providers) == 0 {
@@ -142,14 +179,7 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 	}
 	providers = r.filterRoleProviders(providers, opts.Role)
 	var failures []string
-	for i, p := range providers {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if i > 0 && logf != nil {
-			logf("warn", "模型切换到备用端点 %s（%s）", p.Name, p.Model)
-		}
-		res, err := r.complete(ctx, p, opts)
+	retryReasoning := func(p *model.ProviderSecret, res *ChatResult, err error) (*ChatResult, error) {
 		// 推理模型（如 glm-5.3-flash / deepseek-v4.1-flash）会先用隐藏 reasoning
 		// 消耗预算，小预算下 content 为空。自动用翻倍预算重试同一端点，最多两次
 		// （8192 → 16384 → 32768）。2026-12-17 全量 run 实测单次重试（16384）
@@ -167,6 +197,36 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 				logf("warn", "端点 %s 推理预算耗尽，用 %d tokens 重试（%d/2）", p.Name, retryOpts.MaxTokens, attempt+1)
 			}
 			res, err = r.complete(ctx, p, retryOpts)
+		}
+		return res, err
+	}
+	for i, p := range providers {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if i > 0 && logf != nil {
+			logf("warn", "模型切换到备用端点 %s（%s）", p.Name, p.Model)
+		}
+		res, err := r.complete(ctx, p, opts)
+		res, err = retryReasoning(p, res, err)
+		for attempt, delay := range providerRetryDelays {
+			if err == nil || !shouldRetrySameProvider(err, opts.Stream) {
+				break
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if logf != nil {
+				logf("warn", "端点 %s 瞬时不可用，%s 后本地重试（%d/%d）：%v", p.Name, delay, attempt+1, len(providerRetryDelays), err)
+			}
+			if waitErr := waitProviderRetry(ctx, delay); waitErr != nil {
+				return nil, waitErr
+			}
+			res, err = r.complete(ctx, p, opts)
+			res, err = retryReasoning(p, res, err)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		if err == nil {
 			if i > 0 && logf != nil {

@@ -382,14 +382,12 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			j := active[id]
 			taskNow, _ := s.st.GetTask(id)
 			if taskNow != nil && taskNow.Status == model.TaskFailed && isModelOutageTask(taskNow) {
-				outageLevel++
-				cooldown := 30 * time.Second
-				for i := 1; i < outageLevel && cooldown < 5*time.Minute; i++ {
-					cooldown *= 2
-				}
-				if cooldown > 5*time.Minute {
-					cooldown = 5 * time.Minute
-				}
+				// 一个已经跑了多轮、消耗过 token 的任务在最后一步遇到 429/502，
+				// 说明模型此前长时间可用，这只是一次新的瞬时故障，不能沿用之前
+				// 零 token 失败累计出的指数退避（实测会把 30 秒拖成 5 分钟）。
+				productive := taskNow.TokensTotal > 0 && taskNow.AITurns >= 3
+				var cooldown time.Duration
+				outageLevel, cooldown = nextOutageCooldown(outageLevel, productive)
 				outageUntil = time.Now().Add(cooldown)
 				latest, _ := s.st.GetChallenge(j.ch.ID)
 				if latest != nil && latest.Status != model.ChallengeSolved {
@@ -475,6 +473,23 @@ func isTerminalTask(status string) bool {
 		return true
 	}
 	return false
+}
+
+// nextOutageCooldown 计算模型故障退避。连续零 token 失败按 30s/1m/2m/4m/5m
+// 递增；如果刚结束的任务本身已有真实推理进度，则视为一次孤立故障，只退避 30s。
+func nextOutageCooldown(level int, productive bool) (int, time.Duration) {
+	if productive {
+		level = 0
+	}
+	level++
+	cooldown := 30 * time.Second
+	for i := 1; i < level && cooldown < 5*time.Minute; i++ {
+		cooldown *= 2
+	}
+	if cooldown > 5*time.Minute {
+		cooldown = 5 * time.Minute
+	}
+	return level, cooldown
 }
 
 // isModelOutageTask 判断任务失败是否由模型端点整体不可用导致，而非题目本身。

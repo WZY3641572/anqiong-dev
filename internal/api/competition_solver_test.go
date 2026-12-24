@@ -38,6 +38,27 @@ func TestIsModelOutageTask(t *testing.T) {
 	}
 }
 
+func TestNextOutageCooldown(t *testing.T) {
+	level, cd := nextOutageCooldown(0, false)
+	if level != 1 || cd != 30*time.Second {
+		t.Fatalf("first zero-token failure level=%d cooldown=%s", level, cd)
+	}
+	level, cd = nextOutageCooldown(level, false)
+	if level != 2 || cd != time.Minute {
+		t.Fatalf("second zero-token failure level=%d cooldown=%s", level, cd)
+	}
+	// A long productive task that only hits a transient error at the end must
+	// not inherit the 2m/4m/5m backoff accumulated by earlier zero-token failures.
+	level, cd = nextOutageCooldown(4, true)
+	if level != 1 || cd != 30*time.Second {
+		t.Fatalf("productive failure should reset backoff, got level=%d cooldown=%s", level, cd)
+	}
+	level, cd = nextOutageCooldown(20, false)
+	if level != 21 || cd != 5*time.Minute {
+		t.Fatalf("backoff should cap at 5m, got level=%d cooldown=%s", level, cd)
+	}
+}
+
 func TestChallengeBudgetsShrinkWithDeadline(t *testing.T) {
 	full := model.TaskOptions{}
 	setChallengeBudgetsWithDeadline(&full, 300, 0)
