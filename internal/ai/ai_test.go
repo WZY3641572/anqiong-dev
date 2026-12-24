@@ -291,3 +291,73 @@ func TestSanitizeVPNForModelRedactsInlineSecrets(t *testing.T) {
 		t.Fatalf("non-secret config lost: %s", got)
 	}
 }
+
+func TestNonCompetitionFlagAutoFinish(t *testing.T) {
+	const wantFlag = "flag{bench_demo_1234abcd}"
+	var targetServerURL string
+	var mu sync.Mutex
+	workerCalls := 0
+	chatServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode: %v", err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if len(req.Tools) == 0 {
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"hypotheses\":[],\"gaps\":[]}"},"finish_reason":"stop"}],"usage":{"total_tokens":5}}`)
+			return
+		}
+		mu.Lock()
+		workerCalls++
+		n := workerCalls
+		mu.Unlock()
+		if n == 1 {
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"http_request","arguments":"{\"method\":\"GET\",\"url\":\"` + targetServerURL + `\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":5}}`)
+			return
+		}
+		// 若未自动收题，模型第二轮仍会要求继续调用工具。
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_2","type":"function","function":{"name":"list_goals","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":5}}`)
+	}))
+	defer chatServer.Close()
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "result: "+wantFlag)
+	}))
+	defer target.Close()
+	targetServerURL = target.URL
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := &model.Provider{Name: "mock", Kind: "openai", BaseURL: chatServer.URL, Model: "mock", Enabled: true}
+	_ = st.CreateProvider(p, "key")
+	project := &model.Project{ID: "p1", Name: "题库", Authorized: true, Targets: []string{target.URL}, MandateStrength: "exploit", AuthorizationBasis: "自建靶场"}
+	task := &model.Task{ID: "t1", Name: "BENCH-buddy demo", Mode: "ai", Options: model.TaskOptions{TokenBudget: 100000}}
+	r := &Runner{st: st, hub: events.NewHub()}
+	summary, err := r.Analyze(context.Background(), project, task, func(level, format string, args ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if workerCalls != 1 {
+		t.Fatalf("expected auto-finish after flag turn, workerCalls=%d", workerCalls)
+	}
+	if !strings.Contains(summary, wantFlag) {
+		t.Fatalf("summary missing flag: %q", summary)
+	}
+	facts, _ := st.ListFacts(project.ID, "", 20)
+	found := false
+	for _, f := range facts {
+		if strings.Contains(f.Statement, wantFlag) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("flag fact not persisted")
+	}
+}
