@@ -157,6 +157,7 @@ func TestShouldRetrySameProvider(t *testing.T) {
 		want bool
 	}{
 		{"workbuddy busy not quota", &APIError{Status: 429, Message: "模型繁忙，并非账号额度问题"}, true},
+		{"workbuddy gateway pool restricted 502", &APIError{Status: 502, Message: `{"error":{"message":"workbuddy: 模型 deepseek-v4.1-flash 所有账号均受限，请稍后再试","type":"server_error","code":"QUOTA_EXCEEDED"}}`}, true},
 		{"quota exhausted", &APIError{Status: 429, Message: "quota exceeded"}, false},
 		{"quota chinese", &APIError{Status: 403, Message: "配额不足"}, false},
 		{"canceled", context.Canceled, false},
@@ -207,6 +208,45 @@ func TestCompleteWithFallbackRetriesTransientBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if res.Message.Content != "retry ok" || calls.Load() != 2 {
+		t.Fatalf("content=%q calls=%d", res.Message.Content, calls.Load())
+	}
+}
+
+func TestCompleteWithFallbackRetriesGatewayPoolRestriction(t *testing.T) {
+	oldDelays, oldWait := providerRetryDelays, waitProviderRetry
+	providerRetryDelays = []time.Duration{0}
+	waitProviderRetry = func(context.Context, time.Duration) error { return nil }
+	defer func() { providerRetryDelays, waitProviderRetry = oldDelays, oldWait }()
+
+	var calls atomic.Int32
+	restrictedThenOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			io.WriteString(w, `{"error":{"message":"workbuddy: 模型 deepseek-v4.1-flash 所有账号均受限，请稍后再试","type":"server_error","code":"QUOTA_EXCEEDED"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"pool retry ok"},"finish_reason":"stop"}],"usage":{"total_tokens":3}}`)
+	}))
+	defer restrictedThenOK.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := testProvider("openai", restrictedThenOK.URL)
+	p.Name = "gateway-pool-then-ok"
+	p.Enabled = true
+	if err := st.CreateProvider(&p.Provider, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st}
+	res, err := r.completeWithFallback(context.Background(), ChatOptions{Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Message.Content != "pool retry ok" || calls.Load() != 2 {
 		t.Fatalf("content=%q calls=%d", res.Message.Content, calls.Load())
 	}
 }

@@ -136,8 +136,8 @@ func retryBudget(current int) int {
 // providerRetryDelays 控制同一端点在模型繁忙/瞬时故障时的本地重试退避。
 // WorkBuddy 网关自身会对 429 重试两次（约 10s），但实测上游繁忙窗口偶尔持续
 // 十几秒；直接判整题 model_unavailable 会让已跑半小时的任务白白重启。本地再
-// 等 6s+15s 通常即可跨过峰值；超过这个窗口才交给 autopilot 的队列级退避。
-var providerRetryDelays = []time.Duration{6 * time.Second, 15 * time.Second}
+// 等 6s+15s+30s 通常即可跨过峰值；超过这个窗口才交给 autopilot 的队列级退避。
+var providerRetryDelays = []time.Duration{6 * time.Second, 15 * time.Second, 30 * time.Second}
 
 // waitProviderRetry 可在测试中替换为即时返回，避免拖慢单测。
 var waitProviderRetry = func(ctx context.Context, d time.Duration) error {
@@ -163,7 +163,9 @@ func shouldRetrySameProvider(err error, streaming bool) bool {
 	msg := strings.ToLower(err.Error())
 	// 先认明确的瞬时繁忙/网络信号：WorkBuddy 的 429 文案里带有
 	// “并非账号额度问题”，不能因为出现过“额度”二字就误判成配额耗尽。
-	for _, transient := range []string{"model busy", "请求量饱和", "模型繁忙", "rate_limit", "too many requests", "transport error", "econnreset", "connection reset", "timeout", "temporarily unavailable"} {
+	// 网关偶尔用 HTTP 502 + code=QUOTA_EXCEEDED 表示“所有账号均受限，请稍后再试”：
+	// 这是网关账户池临时受限，不是当前端点配额永久耗尽，应允许本地退避重试。
+	for _, transient := range []string{"model busy", "请求量饱和", "模型繁忙", "rate_limit", "too many requests", "transport error", "econnreset", "connection reset", "timeout", "temporarily unavailable", "所有账号均受限", "账号均受限", "all accounts are restricted", "all accounts restricted", "请稍后再试", "稍后重试"} {
 		if strings.Contains(msg, transient) {
 			return true
 		}
