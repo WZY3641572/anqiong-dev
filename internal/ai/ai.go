@@ -1015,8 +1015,23 @@ func extractFlagStrings(s string) []string {
 		seen[v] = true
 		out = append(out, v)
 	}
-	for _, m := range flagPattern.FindAllString(s, 8) {
-		if i := strings.IndexByte(m, '{'); i > 0 && flagReservedPrefix[strings.ToLower(m[:i])] {
+	for _, loc := range flagPattern.FindAllStringIndex(s, 8) {
+		start, end := loc[0], loc[1]
+		// 变量解引用/哈希取值（如 Perl/PHP 的 $ENV{$var}、%ENV{...}、@ENV{...}）
+		// 不是字面量 flag，而是源码语法；避免把其中的 $var 当作真实答案自动提交。
+		if start > 0 {
+			switch s[start-1] {
+			case '$', '@', '%':
+				continue
+			}
+		}
+		m := s[start:end]
+		i := strings.IndexByte(m, '{')
+		if i <= 0 {
+			continue
+		}
+		prefix, body := m[:i], m[i+1:len(m)-1]
+		if flagReservedPrefix[strings.ToLower(prefix)] || looksLikeFlagPlaceholder(body) {
 			continue
 		}
 		add(m)
@@ -1027,6 +1042,40 @@ func extractFlagStrings(s string) []string {
 		}
 	}
 	return out
+}
+
+// looksLikeFlagPlaceholder 识别模板/源码占位符，不依赖具体 flag 前缀。
+// 真实 flag 内容通常是固定随机串；$var、${name}、{{...}}、<%...%> 这类
+// 可替换表达式只是源码或模板占位符，自动提交只会产生无效请求。
+func looksLikeFlagPlaceholder(body string) bool {
+	b := strings.TrimSpace(body)
+	if b == "" {
+		return true
+	}
+	if strings.Contains(b, "{{") || strings.Contains(b, "}}") || strings.Contains(b, "<%") || strings.Contains(b, "%>") {
+		return true
+	}
+	if strings.HasPrefix(b, "$") {
+		rest := b[1:]
+		if strings.HasPrefix(rest, "{") && strings.HasSuffix(rest, "}") {
+			rest = rest[1 : len(rest)-1]
+		}
+		if rest != "" && isIdentifierLike(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIdentifierLike(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return s != ""
 }
 
 // rePlanDirective 在「轮换次数耗尽」时替代直接收题。// 它要求模型重新取知识、复述排除项并列出尚未尝试的三个面，

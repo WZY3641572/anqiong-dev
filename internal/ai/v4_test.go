@@ -203,4 +203,16 @@ func TestExtractFlagStrings(t *testing.T) {
 	if len(custom) != 2 || custom[0] != "DASCTF{web_1s_h4rd}" || custom[1] != "raw_token_98765" {
 		t.Fatalf("custom/kv flags extracted = %v", custom)
 	}
+	// 源码中的环境变量解引用/模板占位符不是 flag，不能触发自动提交。
+	code := `foreach my $var (sort(keys(%ENV))) { my $val = $ENV{$var}; print "${var}"; }`
+	if got := extractFlagStrings(code); len(got) != 0 {
+		t.Fatalf("source-code placeholders extracted as flags: %v", got)
+	}
+	sourceFlag := extractFlagStrings(`leaked ENV{actual_secret_1a2b3c} and $ENV{$var} and %ENV{$var}`)
+	if len(sourceFlag) != 1 || sourceFlag[0] != "ENV{actual_secret_1a2b3c}" {
+		t.Fatalf("literal flag next to source placeholder extracted = %v", sourceFlag)
+	}
+	if got := extractFlagStrings("flag{$var} PREFIX{${name}}"); len(got) != 0 {
+		t.Fatalf("template variable bodies extracted as flags: %v", got)
+	}
 }
