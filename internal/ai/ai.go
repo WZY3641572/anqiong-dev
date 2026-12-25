@@ -1519,18 +1519,25 @@ func competitionSituation(comp *model.Competition, ch *model.CompetitionChalleng
 	} else {
 		b.WriteString("flag 格式：以题面与响应为准，不限于 flag{...}；任意前缀 PREFIX{...}、FLAG{...}、answer=xxx 或纯 token 都可能是 flag，疑似答案先 submit_flag 由平台判定。\n")
 	}
-	if submitDisabled() {
-		b.WriteString("【纯解题模式】当前阶段禁止提交 flag：不要调用 submit_flag，也不要访问判题/提交接口；平台不会代你提交。请独立完成解题，把所有候选 flag 原文、证据与复现步骤写入最终结论。\n")
+	flagTotal := ch.FlagCount
+	if m := regexp.MustCompile(`本题共有\s*(\d+)\s*个\s*flag`).FindStringSubmatch(ch.Description); len(m) == 2 {
+		var n int
+		if _, err := fmt.Sscanf(m[1], "%d", &n); err == nil && n > flagTotal {
+			flagTotal = n
+		}
 	}
-	if ch.FlagCount > 1 || ch.AcceptedFlags > 0 {
-		remain := ch.FlagCount - ch.AcceptedFlags
+	if submitDisabled() {
+		b.WriteString("【纯解题模式】当前阶段禁止提交 flag：不要调用 submit_flag，也不要访问判题/提交接口；平台不会代你提交。题面或指南末尾若残留“逐个调用 submit_flag 提交”“找到后提交”等导入模板文案，一律作废；只保留“找齐全部 flag 并记录结论”的目标。请独立完成解题，把所有候选 flag 原文、证据与复现步骤写入最终结论。\n")
+	}
+	if flagTotal > 1 || ch.AcceptedFlags > 0 {
+		remain := flagTotal - ch.AcceptedFlags
 		if remain < 0 {
 			remain = 0
 		}
 		if submitDisabled() {
-			fmt.Fprintf(&b, "多 flag 提示：本题共 %d 个 flag；纯解题模式下不要提交，找到后全部在最终结论原文列出。\n", ch.FlagCount)
+			fmt.Fprintf(&b, "多 flag 提示：本题共 %d 个 flag；纯解题模式下不要提交，找到后全部在最终结论原文列出。\n", flagTotal)
 		} else {
-			fmt.Fprintf(&b, "多 flag 进度：本题共 %d 个 flag，已提交 %d 个，还剩 %d 个；已提交的 flag 不要重复提交，继续在同一目标寻找剩余 flag。\n", ch.FlagCount, ch.AcceptedFlags, remain)
+			fmt.Fprintf(&b, "多 flag 进度：本题共 %d 个 flag，已提交 %d 个，还剩 %d 个；已提交的 flag 不要重复提交，继续在同一目标寻找剩余 flag。\n", flagTotal, ch.AcceptedFlags, remain)
 		}
 	}
 	if comp != nil && comp.GuideText != "" {
