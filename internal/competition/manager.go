@@ -1015,9 +1015,23 @@ func (m *Manager) ImportTargets(competitionID string, targets []string, replace 
 	return project.Targets, nil
 }
 
+// submitDisabled 是纯解题模式：ANQIONG_NO_SUBMIT=1 时所有提交入口都必须拒绝，
+// 防止 AI 工具、harness 自动提交或人工 API 意外把候选 flag 发出去。
+func submitDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ANQIONG_NO_SUBMIT"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // SubmitFlag 按赛事配置提交 flag，落库并更新题目状态。
 // 提交失败也会留下 submission 记录，便于复盘接口/字段是否匹配。
 func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, flag string) (*model.CompetitionSubmission, error) {
+	if submitDisabled() {
+		return nil, fmt.Errorf("当前为纯解题模式（ANQIONG_NO_SUBMIT=1），已禁止提交 flag")
+	}
 	flag = strings.TrimSpace(flag)
 	if flag == "" {
 		return nil, fmt.Errorf("flag 为空")

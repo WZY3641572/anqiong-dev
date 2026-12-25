@@ -1016,7 +1016,7 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		return "已提交", true, in.Summary
 	}
 
-	if task.Options.CompetitionID != "" && task.Options.ChallengeID != "" && r.flags != nil {
+	if task.Options.CompetitionID != "" && task.Options.ChallengeID != "" && r.flags != nil && !submitDisabled() {
 		reg.defs = append(reg.defs, toolDef("submit_flag", "将本题拿到的 flag 提交到赛事平台。只有从题目响应/文件/回显中真实取得 flag 才能调用；禁止猜测。",
 			map[string]any{"flag": map[string]any{"type": "string", "description": "完整 flag 字符串"}}, []string{"flag"}))
 		reg.handlers["submit_flag"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
