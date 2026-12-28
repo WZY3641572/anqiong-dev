@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+
+	"anqiong/internal/model"
 )
 
 // The 62387 run burned 900k+ tokens on single challenges without converging.
@@ -111,6 +113,62 @@ func (r *Runner) loadBrief(taskID string) *briefState {
 		return &briefState{}
 	}
 	return b
+}
+
+func (b *briefState) hasContent() bool {
+	return b != nil && (len(b.Facts) > 0 || len(b.DeadEnds) > 0 || len(b.Excluded) > 0 || len(b.Next) > 0)
+}
+
+// merge 将上一任务的作战简报并入当前简报。各 section 仍按 briefState.add 的
+// 上限滚动截断，保持注入成本有界。
+func (b *briefState) merge(other *briefState) {
+	if b == nil || other == nil {
+		return
+	}
+	for _, it := range other.Facts {
+		b.add("fact", it)
+	}
+	for _, it := range other.DeadEnds {
+		b.add("dead_end", it)
+	}
+	for _, it := range other.Excluded {
+		b.add("excluded", it)
+	}
+	for _, it := range other.Next {
+		b.add("next", it)
+	}
+}
+
+// loadOrInheritBrief 先读取当前任务的简报（续跑/进程内恢复）；如果这是该题
+// 新建的任务（例如网关中断或版本部署后的重启），则继承同赛事同题最近一个
+// 历史任务保存的简报。brief 原按 task_id 存储，重启后新 task_id 会丢交接，
+// 导致已排除路径和下一步假设被重学一遍；只继承 1.6KB 上限的简报，不复制
+// 原始对话历史，也不携带其他题目的任何内容。
+func (r *Runner) loadOrInheritBrief(task *model.Task) (*briefState, bool) {
+	b := r.loadBrief(task.ID)
+	if b.hasContent() || task == nil || r.st == nil || task.Options.CompetitionID == "" || task.Options.ChallengeID == "" {
+		return b, false
+	}
+	tasks, err := r.st.ListTasks(task.ProjectID, 200)
+	if err != nil {
+		return b, false
+	}
+	for _, old := range tasks {
+		if old == nil || old.ID == task.ID {
+			continue
+		}
+		if old.Options.CompetitionID != task.Options.CompetitionID || old.Options.ChallengeID != task.Options.ChallengeID {
+			continue
+		}
+		prev := r.loadBrief(old.ID)
+		if !prev.hasContent() {
+			continue
+		}
+		b.merge(prev)
+		r.saveBrief(task.ID, b)
+		return b, true
+	}
+	return b, false
 }
 
 func (r *Runner) saveBrief(taskID string, b *briefState) {

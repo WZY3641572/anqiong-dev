@@ -122,13 +122,16 @@ var ErrReasoningBudget = errors.New("推理预算耗尽，模型未返回可见�
 // retryBudget computes the enlarged output budget for a reasoning-model retry.
 // It at least doubles the original budget and never drops below 4096, which is
 // enough for glm-5.3-flash style models to finish reasoning and emit JSON.
+// 2026-12-28 run 81241 实测 deepseek-v4.1-flash 在长程 Web 题上会连续吃满
+// 16384 与 32768 隐藏推理预算；原 32768 上限让同一轮反复空转。本地网关已
+// 验证接受 65536，提高到 65536 给推理+工具调用留出可见输出空间。
 func retryBudget(current int) int {
 	next := current * 2
 	if next < 4096 {
 		next = 4096
 	}
-	if next > 32768 {
-		next = 32768
+	if next > 65536 {
+		next = 65536
 	}
 	return next
 }
@@ -199,6 +202,12 @@ func shouldRetrySameProvider(err error, streaming bool) bool {
 	if streaming || !retryableModelError(err) {
 		return false
 	}
+	// 推理预算耗尽已在 retryReasoning 中把输出上限翻倍到 65536；若仍失败，
+	// 用原提示词再做 6+15+30s 静默重放只会重复烧掉数万隐藏推理 tokens。
+	// 交回上层循环，由它注入“直接给出工具调用”的纠偏并缩短上下文。
+	if errors.Is(err, ErrReasoningBudget) {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
 	// 先认明确的瞬时繁忙/网络信号：WorkBuddy 的 429 文案里带有
 	// “并非账号额度问题”，不能因为出现过“额度”二字就误判成配额耗尽。
@@ -227,11 +236,13 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 	}
 	providers = r.filterRoleProviders(providers, opts.Role)
 	var failures []string
+	allReasoningBudget := true
+	var lastErr error
 	retryReasoning := func(p *model.ProviderSecret, res *ChatResult, err error) (*ChatResult, error) {
 		// 推理模型（如 glm-5.3-flash / deepseek-v4.1-flash）会先用隐藏 reasoning
 		// 消耗预算，小预算下 content 为空。自动用翻倍预算重试同一端点，最多两次
-		// （8192 → 16384 → 32768）。2026-12-17 全量 run 实测单次重试（16384）
-		// 仍可能被推理吃满，一次失败就结束整道题。
+		// （16384 → 32768 → 65536）。2026-12-28 run 81241 实测 32768 仍可能被
+		// 推理吃满，因此上限提高到 65536，并与网关实测支持的 max_tokens 对齐。
 		budget := opts.MaxTokens
 		for attempt := 0; errors.Is(err, ErrReasoningBudget) && attempt < 2; attempt++ {
 			next := retryBudget(budget)
@@ -283,12 +294,22 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 			}
 			return res, nil
 		}
+		lastErr = err
+		if !errors.Is(err, ErrReasoningBudget) {
+			allReasoningBudget = false
+		}
 		failures = append(failures, fmt.Sprintf("%s: %v", p.Name, err))
 		if !retryableModelError(err) {
 			if logf != nil {
 				logf("warn", "端点 %s 返回不可重试错误，继续尝试其他端点：%v", p.Name, err)
 			}
 		}
+	}
+	// 所有端点都只是把输出预算烧在隐藏推理上，并不代表网关不可用。不要把
+	// ErrReasoningBudget 包装成 ErrModelUnavailable，否则上层会保留容器并
+	// 让 autopilot 重启整题；直接返回，让解题循环注入简短纠偏后重试该轮。
+	if allReasoningBudget && lastErr != nil {
+		return nil, lastErr
 	}
 	return nil, fmt.Errorf("%w [%s]：所有模型端点均失败：%s", ErrModelUnavailable, ModelUnavailableMarker, strings.Join(failures, " | "))
 }

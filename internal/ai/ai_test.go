@@ -203,8 +203,11 @@ func TestRetryBudgetFloor(t *testing.T) {
 	if got := retryBudget(4096); got != 8192 {
 		t.Fatalf("retryBudget(4096) = %d, want 8192", got)
 	}
-	if got := retryBudget(65536); got > 32768 {
-		t.Fatalf("retryBudget should cap at 32768, got %d", got)
+	if got := retryBudget(65536); got != 65536 {
+		t.Fatalf("retryBudget should cap at 65536, got %d", got)
+	}
+	if got := retryBudget(32768); got != 65536 {
+		t.Fatalf("retryBudget(32768) = %d, want 65536 for long reasoning runs", got)
 	}
 }
 
@@ -313,7 +316,7 @@ func TestNonCompetitionFlagAutoFinish(t *testing.T) {
 		n := workerCalls
 		mu.Unlock()
 		if n == 1 {
-			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"http_request","arguments":"{\"method\":\"GET\",\"url\":\"` + targetServerURL + `\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":5}}`)
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"http_request","arguments":"{\"method\":\"GET\",\"url\":\"`+targetServerURL+`\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":5}}`)
 			return
 		}
 		// 若未自动收题，模型第二轮仍会要求继续调用工具。

@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -163,6 +164,7 @@ func TestShouldRetrySameProvider(t *testing.T) {
 		{"quota chinese", &APIError{Status: 403, Message: "配额不足"}, false},
 		{"canceled", context.Canceled, false},
 		{"bad gateway", &APIError{Status: 502, Message: "transport error"}, true},
+		{"reasoning budget exhausted", fmt.Errorf("%w: 已消耗 65536 tokens", ErrReasoningBudget), false},
 	}
 	for _, tc := range cases {
 		if got := shouldRetrySameProvider(tc.err, false); got != tc.want {
@@ -231,6 +233,53 @@ func TestCompleteWithFallbackRetriesTransientBusy(t *testing.T) {
 	}
 	if res.Message.Content != "retry ok" || calls.Load() != 2 {
 		t.Fatalf("content=%q calls=%d", res.Message.Content, calls.Load())
+	}
+}
+
+func TestReasoningBudgetEscalatesTo65536WithoutBlindReplay(t *testing.T) {
+	var budgets []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode: %v", err)
+			return
+		}
+		budgets = append(budgets, req.MaxTokens)
+		w.Header().Set("Content-Type", "application/json")
+		// Every call burns its entire output budget on hidden reasoning.
+		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"completion_tokens":%d,"total_tokens":%d}}`, req.MaxTokens, req.MaxTokens+100)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := testProvider("openai", server.URL)
+	p.Name = "reasoning-exhausted"
+	p.Enabled = true
+	if err := st.CreateProvider(&p.Provider, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st}
+	_, err = r.completeWithFallback(context.Background(), ChatOptions{
+		Messages: []ChatMessage{{Role: "user", Content: "长程多 flag 题"}}, MaxTokens: 16384,
+	}, nil)
+	if !errors.Is(err, ErrReasoningBudget) {
+		t.Fatalf("want ErrReasoningBudget, got %v", err)
+	}
+	if IsModelUnavailable(err) {
+		t.Fatal("reasoning truncation must not be reported as model_unavailable or autopilot will restart the task")
+	}
+	want := []int{16384, 32768, 65536}
+	if len(budgets) != len(want) {
+		t.Fatalf("budgets=%v, want exactly %v (no silent same-prompt replay)", budgets, want)
+	}
+	for i := range want {
+		if budgets[i] != want[i] {
+			t.Fatalf("budgets=%v, want %v", budgets, want)
+		}
 	}
 }
 

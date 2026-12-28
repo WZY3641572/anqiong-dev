@@ -145,6 +145,42 @@ func TestSubmitFlagRejected(t *testing.T) {
 	}
 }
 
+func TestSubmitFlagSkipsRepeatedRejectedValue(t *testing.T) {
+	step := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "flag 错误"})
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "mock", APIBase: server.URL, SubmitPath: "/submit"}
+	if err := st.CreateCompetition(comp, ""); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "xben-reject-dup", Title: "测试题", Status: model.ChallengeRunning}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	first, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, "flag{same_wrong_guess}")
+	if err != nil || first.Verdict != model.SubmissionRejected {
+		t.Fatalf("first rejected submit: %+v err=%v", first, err)
+	}
+	second, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, "flag{same_wrong_guess}")
+	if err != nil || second.Verdict != model.SubmissionRejected || !strings.Contains(second.Message, "跳过重复请求") {
+		t.Fatalf("second rejected submit should be skipped locally: %+v err=%v", second, err)
+	}
+	if step != 1 {
+		t.Fatalf("same rejected flag must only hit platform once, calls=%d", step)
+	}
+}
+
 func TestSyncAndStartChallengeWithWrappedResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

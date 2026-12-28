@@ -1063,6 +1063,12 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 			if prev.Verdict == model.SubmissionRejected && strings.Contains(strings.ToLower(prev.Message), "duplicate") {
 				return &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, FlagPreview: previewFlag(flag), FlagHash: flagHash, Verdict: model.SubmissionDuplicate, Message: "平台此前已判定该值为重复提交（flag_index 已正确提交过）；已跳过重复请求，请寻找该题其它 flag。"}, nil
 			}
+			// 静态 flag 一旦被平台判错，再提交同一串永远不会变成正确；run 81241
+			// 的 pace-24 曾多次重复提交同一个猜测值。本地直接拦截，省下平台请求
+			// 和模型轮次，并明确要求模型换证据而不是重试旧猜测。
+			if prev.Verdict == model.SubmissionRejected {
+				return &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, FlagPreview: previewFlag(flag), FlagHash: flagHash, Verdict: model.SubmissionRejected, Message: "该 flag 已在本题提交后被平台判错，已跳过重复请求；不要再次提交同一值，请寻找新的 flag。"}, nil
+			}
 		}
 	}
 	comp, err := m.st.GetCompetitionSecret(competitionID)

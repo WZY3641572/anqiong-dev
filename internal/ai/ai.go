@@ -346,7 +346,10 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	registry.bindTask(task.ID)
 	// Durable ledger: reloaded on resume, extended every turn, injected into the
 	// system message so it costs one compact block instead of history replay.
-	brief := r.loadBrief(task.ID)
+	brief, inheritedBrief := r.loadOrInheritBrief(task)
+	if inheritedBrief {
+		logf("brief", "已继承同题上一任务的作战简报（仅当前题），重启后无需重新学习已排除路径")
+	}
 	r.registerBrief(registry, brief, logf)
 	// 第三层解题手节点自行维护的长期记忆（工具清单 + 经验），与 brief 一样
 	// 每轮刷新并注入，超限自动保留最新条目。
@@ -523,10 +526,11 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			Messages:   messages,
 			Tools:      registry.Definitions(),
 			ToolChoice: "auto",
-			// Reasoning model (deepseek-v4.1-flash) frequently burns >8192 tokens
-			// on hidden reasoning, forcing a second 16384-token request. Starting
-			// at 16384 avoids the wasted first call and its latency in run 75423.
-			MaxTokens: 16384,
+			// Reasoning model (deepseek-v4.1-flash) frequently burns >16384 tokens
+			// on hidden reasoning in long web challenges. Run 81241 showed repeated
+			// 16384→32768 escalations on pace-19; starting at 32768 avoids the
+			// wasted first call, with retryReasoning able to escalate to 65536.
+			MaxTokens: 32768,
 			Role:      "executor",
 		}, logf)
 		if err != nil {
