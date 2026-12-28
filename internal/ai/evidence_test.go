@@ -24,3 +24,15 @@ denied`
 		t.Fatalf("empty response fingerprint should be stable")
 	}
 }
+
+func TestEvidenceFingerprintIgnoresTransportNoise(t *testing.T) {
+	a := "HTTP 200（81ms）\nDate: Mon, 28 Dec 2026 12:20:01 GMT\nServer: Apache\nContent-Type: text/html\n\n[cookie jar] PHPSESSID=aaaa\n\n<title>manage files</title>\n<body>same</body>"
+	b := "HTTP 200（127ms）\nDate: Mon, 28 Dec 2026 12:21:45 GMT\nServer: Apache\nContent-Type: text/html\n\n[cookie jar] PHPSESSID=bbbb\n\n<title>manage files</title>\n<body>same</body>"
+	if evidenceFingerprint(a) != evidenceFingerprint(b) {
+		t.Fatalf("HTTP duration/Date/cookie jar noise must not count as new evidence")
+	}
+	c := "HTTP 200（88ms）\nDate: Mon, 28 Dec 2026 12:22:00 GMT\nServer: Apache\nContent-Type: text/html\n\n[cookie jar] PHPSESSID=cccc\n\n<title>manage files</title>\n<body>new data</body>"
+	if evidenceFingerprint(a) == evidenceFingerprint(c) {
+		t.Fatalf("changed body content must remain new evidence")
+	}
+}

@@ -32,6 +32,30 @@ func TestRotationOnlyCountsSameActionResponse(t *testing.T) {
 	}
 }
 
+func TestSameActionResponseIgnoresHTTPNoise(t *testing.T) {
+	a := "HTTP 200（91ms）\nDate: Mon, 28 Dec 2026 12:26:25 GMT\nContent-Type: text/html\n\n[cookie jar] PHPSESSID=aaa\n\n<title>manage files</title>"
+	b := "HTTP 200（140ms）\nDate: Mon, 28 Dec 2026 12:27:25 GMT\nContent-Type: text/html\n\n[cookie jar] PHPSESSID=bbb\n\n<title>manage files</title>"
+	if !isSameActionResponse(true, a, b) {
+		t.Fatal("transport noise must not make the same response look new")
+	}
+	c := "HTTP 200（95ms）\nDate: Mon, 28 Dec 2026 12:28:25 GMT\nContent-Type: text/html\n\n<title>different page</title>"
+	if isSameActionResponse(true, a, c) {
+		t.Fatal("different body must not be treated as duplicate")
+	}
+}
+
+func TestNormalizeAttemptKeyIgnoresJSONFormatting(t *testing.T) {
+	a := normalizeAttemptKey("http_request", `{"url":"http://x/a","method":"GET"}`)
+	b := normalizeAttemptKey("http_request", "{ \"method\": \"GET\",\n \"url\": \"http://x/a\" }")
+	if a != b {
+		t.Fatalf("JSON formatting/order should normalize to the same attempt key: %q != %q", a, b)
+	}
+	c := normalizeAttemptKey("http_request", `{"url":"http://x/b","method":"GET"}`)
+	if a == c {
+		t.Fatal("different URL must produce different attempt key")
+	}
+}
+
 func TestRenderIntentsBriefCarriesIDs(t *testing.T) {
 	intents := []*model.Intent{
 		{ID: "i-running", Status: model.IntentRunning, Title: "验证 SQL 注入"},

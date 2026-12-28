@@ -167,26 +167,63 @@ func decideTextOnlyContinuation(hasChallenge bool, challengeID, challengeStatus 
 	return false, consecutive
 }
 
-var volatileFingerprintRE = regexp.MustCompile(`(?i)(csrf|nonce|session[_-]?id|request[_-]?id|timestamp|expires|_token)`)
+var (
+	volatileFingerprintRE    = regexp.MustCompile(`(?i)(csrf|nonce|session[_-]?id|request[_-]?id|timestamp|expires|_token)`)
+	responseStatusTimingRE   = regexp.MustCompile(`^(HTTP(?:/\d(?:\.\d)?)?\s+\d{3})（[^）\r\n]*）(.*)$`)
+	responseStatusReasonRE   = regexp.MustCompile(`^(HTTP/\d(?:\.\d)?\s+\d{3})(?:\s+[A-Za-z][A-Za-z ]*)?$`)
+	responseVolatileHeaderRE = regexp.MustCompile(`(?i)^\s*(date|expires|last-modified|etag|age|set-cookie|cookie|server-timing|x-request-id|x-trace-id|x-correlation-id|connection|keep-alive|transfer-encoding)\s*:`)
+)
 
-// evidenceFingerprint keeps only the stable part of a tool response. A second
-// identical request that returns a different csrf token is not new evidence,
-// and treating it as such is how a solver burns hundreds of thousands of
-// tokens without moving. Lines carrying volatile fields are dropped wholesale;
-// the remaining text is the structural shape of the answer.
-func evidenceFingerprint(s string) string {
+// canonicalToolResponse removes transport-level and per-request noise that made
+// byte-equality checks useless in run 81241: every HTTP response carried a fresh
+// Date header, millisecond latency, Set-Cookie value and cookie-jar line, so the
+// same request repeated hundreds of times looked like "new evidence". Keep the
+// status code, stable headers and body shape; drop only volatile fields.
+func canonicalToolResponse(s string) string {
 	if strings.TrimSpace(s) == "" {
-		return "empty"
+		return ""
 	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
 	lines := strings.Split(s, "\n")
-	kept := make([]string, 0, len(lines))
+	out := make([]string, 0, len(lines))
 	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[cookie jar]") {
+			continue
+		}
+		if responseVolatileHeaderRE.MatchString(line) {
+			continue
+		}
 		if volatileFingerprintRE.MatchString(line) {
 			continue
 		}
-		kept = append(kept, line)
+		if m := responseStatusTimingRE.FindStringSubmatch(line); m != nil {
+			out = append(out, strings.TrimSpace(m[1]+m[2]))
+			continue
+		}
+		if m := responseStatusReasonRE.FindStringSubmatch(line); m != nil {
+			out = append(out, m[1])
+			continue
+		}
+		out = append(out, strings.Join(strings.Fields(line), " "))
 	}
-	trimmed := strings.Join(strings.Fields(strings.Join(kept, " ")), " ")
+	return strings.Join(out, "\n")
+}
+
+// evidenceFingerprint keeps only the stable part of a tool response. A second
+// identical request that returns a different csrf token or Date header is not
+// new evidence, and treating it as such is how a solver burns hundreds of
+// thousands of tokens without moving. Lines carrying volatile fields are
+// dropped wholesale; the remaining text is the structural shape of the answer.
+func evidenceFingerprint(s string) string {
+	s = canonicalToolResponse(s)
+	if strings.TrimSpace(s) == "" {
+		return "empty"
+	}
+	trimmed := strings.Join(strings.Fields(s), " ")
 	if trimmed == "" {
 		trimmed = "volatile-only"
 	}
@@ -350,6 +387,14 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	if inheritedBrief {
 		logf("brief", "已继承同题上一任务的作战简报（仅当前题），重启后无需重新学习已排除路径")
 	}
+	if r.inheritHandoffHistory(task) {
+		logf("brief", "已继承同题上一任务的最近 Worker 交接记录（仅当前题）")
+	}
+	if len(messages) > 1 {
+		if block := r.renderEarlierHandoffs(task.ID, ""); block != "" {
+			messages[1].Content += "\n\n" + block
+		}
+	}
 	r.registerBrief(registry, brief, logf)
 	// 第三层解题手节点自行维护的长期记忆（工具清单 + 经验），与 brief 一样
 	// 每轮刷新并注入，超限自动保留最新条目。
@@ -438,10 +483,16 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				}
 			}
 			fresh := r.rebuildWorkerSituation(project, task, comp, challenge)
+			if strings.TrimSpace(handoff) != "" {
+				r.recordWorkerHandoff(task.ID, handoff)
+			}
 			if handoff != "" {
 				fresh += "\n\n【上一 Worker 交接】\n" + clipRunes(handoff, 1200)
 			}
-			fresh += fmt.Sprintf("\n\n【Worker 交接】上一 Worker 已跑满 %d 轮并退出，你拿到的是全新上下文（历史工具输出已清空，进度以 brief、目标账本与历史尝试为准）。不要重复已排除的路径；先看未完成的目标，挑优先级最高的一条继续推进。", workerLimit)
+			if block := r.renderEarlierHandoffs(task.ID, handoff); block != "" {
+				fresh += "\n\n" + block
+			}
+			fresh += fmt.Sprintf("\n\n【Worker 交接】上一 Worker 已跑满 %d 轮并退出，你拿到的是全新上下文（历史工具输出已清空，进度以 brief、目标账本、历史尝试与交接为准）。不要重复已排除的路径；先看未完成的目标，挑优先级最高的一条继续推进。", workerLimit)
 			if block := r.agentMemoryPromptBlock(task, memoryRole); block != "" {
 				fresh += "\n\n" + block
 			}
@@ -641,9 +692,10 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			}
 			name := call.Function.Name
 			args := call.Function.Arguments
-			attemptKey := name + "\x00" + args
+			attemptKey := normalizeAttemptKey(name, args)
 			attempts[attemptKey]++
 			budgetNote := ""
+			duplicateResp := false
 			suppressedSearch := false
 			suppressedReason := ""
 			if name == "search_attempts" {
@@ -697,6 +749,9 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 						// 态/参数/会话变化后返回不同内容的正常探测也当成耗尽（run
 						// 75423 pace-21 在 50 分钟内被误报 20 次重规划）。响应变化是
 						// 新证据，应清零轮换计数；响应仍相同才继续换面/重规划。
+						// v4.11.7: 比较前先去掉 HTTP 耗时/Date/Cookie 等传输噪声，
+						// 否则每次响应都“不同”，重复请求永远不会触发换面。
+						duplicateResp = true
 						rotations++
 						logf("warn", "同动作同响应，切换攻击面（第 %d 次）：%s", rotations, name)
 						if rotations > maxRotations {
@@ -737,13 +792,19 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				receiptID = fmt.Sprintf("R%d", attemptID)
 			}
 			// 回执头由 harness 生成，放在不可信边界之外：模型引用结论时可写明回执号。
-			content := fmt.Sprintf("【回执 %s · %s · %s】\n", receiptID, callStatus, callDur.Round(time.Millisecond)) +
-				wrapUntrusted(compactToolHistory(result))
-			// v4.6.0：不可信输出注入检测（对标 ARTEX/CyberStrikeAI）。命中只告警
-			// 并在同一条工具消息末尾加注记，不改变工具结果本身。
-			if m := detectPromptInjection(result); m != "" {
-				logf("warn", "工具 %s 输出包含疑似指令注入文本：%s", name, m)
-				content += injectionNotice(m)
+			var content string
+			if duplicateResp {
+				content = fmt.Sprintf("【回执 %s · %s · %s】\n[重复动作·已省略重复响应] 本动作与此前调用响应结构一致，没有新证据；完整响应已省略。禁止原样重放，请立即换参数/攻击面，或用 update_brief 记录 dead_end 后再验证新假设。\n",
+					receiptID, callStatus, callDur.Round(time.Millisecond))
+			} else {
+				content = fmt.Sprintf("【回执 %s · %s · %s】\n", receiptID, callStatus, callDur.Round(time.Millisecond)) +
+					wrapUntrusted(compactToolHistory(result))
+				// v4.6.0：不可信输出注入检测（对标 ARTEX/CyberStrikeAI）。命中只告警
+				// 并在同一条工具消息末尾加注记，不改变工具结果本身。
+				if m := detectPromptInjection(result); m != "" {
+					logf("warn", "工具 %s 输出包含疑似指令注入文本：%s", name, m)
+					content += injectionNotice(m)
+				}
 			}
 			if done {
 				finalSummary = summary
@@ -944,10 +1005,11 @@ func (r *Runner) concludeWorker(ctx context.Context, messages []ChatMessage, log
 	closing = append(closing, ChatMessage{
 		Role: "user",
 		Content: "【Worker 收尾 conclude】本轮推理到此结束，你不能再调用任何工具。请用不超过 450 字中文写交接，按四段输出：" +
-			"1) 已确认事实（注明来源工具与回执号，如 R12）；2) 已试无效或已排除；3) 未验证的推断（必须标注「推断」）；" +
-			"4) 下一个 worker 最优先做的 1-2 个具体动作。若已取得 flag，原样写出。",
+			"1) 已确认事实（注明来源工具与回执号，如 R12；写出已提取到的关键数据/路径/凭据位置，不要只写笼统结论）；" +
+			"2) 已试无效或已排除；3) 未验证的推断（必须标注「推断」）；" +
+			"4) 下一个 worker 最优先做的 1-2 个具体动作（必须接续当前进度，不得从头重做已完成的枚举或已成功提取的步骤）。若已取得 flag，原样写出。",
 	})
-	resp, err := r.completeWithFallback(ctx, ChatOptions{Messages: closing, MaxTokens: 4096, Role: "concluder"}, logf)
+	resp, err := r.completeWithFallback(ctx, ChatOptions{Messages: closing, MaxTokens: 8192, Role: "concluder"}, logf)
 	if err != nil {
 		logf("warn", "Worker 收尾 conclude 失败，退回最后一段文本：%v", err)
 		return "", false
@@ -1005,11 +1067,29 @@ func isActionToolForRotation(name string) bool {
 	return false
 }
 
-// isSameActionResponse 判断同动作重放是否返回字节级相同响应；只有这种
-// 无新证据的重复才计为攻击面耗尽。同一 URL 因登录态/参数变化返回不同
-// 内容时是有效探测，不应触发轮换或重规划。
+// normalizeAttemptKey 统一 JSON 参数空白与键顺序，避免模型仅重排空格就把
+// 同一动作当成全新探测。
+func normalizeAttemptKey(name, args string) string {
+	args = strings.TrimSpace(args)
+	if args != "" {
+		var v any
+		if json.Unmarshal([]byte(args), &v) == nil {
+			if b, err := json.Marshal(v); err == nil {
+				args = string(b)
+			}
+		}
+	}
+	return name + "\x00" + args
+}
+
+// isSameActionResponse 判断同动作重放是否返回结构相同的响应；比较前去掉
+// HTTP 耗时、Date、Cookie 等每次都变化的传输噪声。同一 URL 因登录态/参数
+// 变化返回不同内容时仍是有效探测，不应触发轮换或重规划。
 func isSameActionResponse(hasPrev bool, prev, result string) bool {
-	return hasPrev && prev == result
+	if !hasPrev {
+		return false
+	}
+	return canonicalToolResponse(prev) == canonicalToolResponse(result)
 }
 
 // renderIntentsBrief 把未结束的意图及 ID 直接交给新 worker，避免每个 worker
