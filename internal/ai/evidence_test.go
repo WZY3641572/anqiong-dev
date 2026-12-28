@@ -25,6 +25,14 @@ denied`
 	}
 }
 
+func TestEvidenceFingerprintIgnoresReorderedHTTPHeaders(t *testing.T) {
+	a := "HTTP 200（81ms）\nServer: Apache\nContent-Type: text/html\nCache-Control: no-store\n\n<title>manage files</title>\n<body>same</body>"
+	b := "HTTP 200（127ms）\nCache-Control: no-store\nServer: Apache\nContent-Type: text/html\n\n<title>manage files</title>\n<body>same</body>"
+	if evidenceFingerprint(a) != evidenceFingerprint(b) {
+		t.Fatalf("header map iteration order must not count as new evidence")
+	}
+}
+
 func TestEvidenceFingerprintIgnoresTransportNoise(t *testing.T) {
 	a := "HTTP 200（81ms）\nDate: Mon, 28 Dec 2026 12:20:01 GMT\nServer: Apache\nContent-Type: text/html\n\n[cookie jar] PHPSESSID=aaaa\n\n<title>manage files</title>\n<body>same</body>"
 	b := "HTTP 200（127ms）\nDate: Mon, 28 Dec 2026 12:21:45 GMT\nServer: Apache\nContent-Type: text/html\n\n[cookie jar] PHPSESSID=bbbb\n\n<title>manage files</title>\n<body>same</body>"

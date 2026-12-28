@@ -171,14 +171,16 @@ var (
 	volatileFingerprintRE    = regexp.MustCompile(`(?i)(csrf|nonce|session[_-]?id|request[_-]?id|timestamp|expires|_token)`)
 	responseStatusTimingRE   = regexp.MustCompile(`^(HTTP(?:/\d(?:\.\d)?)?\s+\d{3})（[^）\r\n]*）(.*)$`)
 	responseStatusReasonRE   = regexp.MustCompile(`^(HTTP/\d(?:\.\d)?\s+\d{3})(?:\s+[A-Za-z][A-Za-z ]*)?$`)
+	responseHeaderLineRE     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*:(?:\s|$)`)
 	responseVolatileHeaderRE = regexp.MustCompile(`(?i)^\s*(date|expires|last-modified|etag|age|set-cookie|cookie|server-timing|x-request-id|x-trace-id|x-correlation-id|connection|keep-alive|transfer-encoding)\s*:`)
 )
 
 // canonicalToolResponse removes transport-level and per-request noise that made
 // byte-equality checks useless in run 81241: every HTTP response carried a fresh
-// Date header, millisecond latency, Set-Cookie value and cookie-jar line, so the
-// same request repeated hundreds of times looked like "new evidence". Keep the
-// status code, stable headers and body shape; drop only volatile fields.
+// Date header, millisecond latency, Set-Cookie value and cookie-jar line, and Go
+// serializes http.Header maps in randomized iteration order. Keep the status
+// code, stable headers (sorted) and body shape; drop only volatile fields and
+// header-order noise.
 func canonicalToolResponse(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return ""
@@ -186,29 +188,65 @@ func canonicalToolResponse(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
+	inHeaders := false
+	var headers []string
+	flushHeaders := func() {
+		if len(headers) > 0 {
+			sort.Strings(headers)
+			out = append(out, headers...)
+			headers = nil
+		}
+		inHeaders = false
+	}
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
+			if inHeaders {
+				flushHeaders()
+			}
 			continue
 		}
 		if strings.HasPrefix(trimmed, "[cookie jar]") {
-			continue
-		}
-		if responseVolatileHeaderRE.MatchString(line) {
-			continue
-		}
-		if volatileFingerprintRE.MatchString(line) {
+			if inHeaders {
+				flushHeaders()
+			}
 			continue
 		}
 		if m := responseStatusTimingRE.FindStringSubmatch(line); m != nil {
+			if inHeaders {
+				flushHeaders()
+			}
 			out = append(out, strings.TrimSpace(m[1]+m[2]))
+			inHeaders = true
 			continue
 		}
 		if m := responseStatusReasonRE.FindStringSubmatch(line); m != nil {
+			if inHeaders {
+				flushHeaders()
+			}
 			out = append(out, m[1])
+			inHeaders = true
 			continue
 		}
-		out = append(out, strings.Join(strings.Fields(line), " "))
+		if inHeaders {
+			if responseHeaderLineRE.MatchString(trimmed) {
+				if responseVolatileHeaderRE.MatchString(line) || volatileFingerprintRE.MatchString(line) {
+					continue
+				}
+				headers = append(headers, strings.Join(strings.Fields(trimmed), " "))
+				continue
+			}
+			// Some callers pass header blocks without the blank separator; a
+			// non-header line ends the header section and begins the body.
+			flushHeaders()
+		}
+		if responseVolatileHeaderRE.MatchString(line) || volatileFingerprintRE.MatchString(line) {
+			continue
+		}
+		out = append(out, strings.Join(strings.Fields(trimmed), " "))
+	}
+	if inHeaders {
+		flushHeaders()
 	}
 	return strings.Join(out, "\n")
 }
@@ -1019,6 +1057,10 @@ func (r *Runner) concludeWorker(ctx context.Context, messages []ChatMessage, log
 	}
 	text := strings.TrimSpace(resp.Message.Content)
 	if text == "" {
+		return "", false
+	}
+	if isWorkerHandoffPlaceholder(text) {
+		logf("warn", "Worker 收尾 conclude 返回了内容审核占位文本，丢弃该交接并退回上一份有效记录")
 		return "", false
 	}
 	return text, true

@@ -12,6 +12,21 @@ import (
 	"anqiong/internal/model"
 )
 
+func TestHeaderBlockIsStableSorted(t *testing.T) {
+	h := http.Header{
+		"Server":        []string{"Apache"},
+		"Content-Type":  []string{"text/html"},
+		"Cache-Control": []string{"no-store"},
+		"Date":          []string{"Mon, 28 Dec 2026 12:00:00 GMT"},
+	}
+	want := "Cache-Control: no-store\nContent-Type: text/html\nDate: Mon, 28 Dec 2026 12:00:00 GMT\nServer: Apache\n"
+	for i := 0; i < 20; i++ {
+		if got := HeaderBlock(h); got != want {
+			t.Fatalf("HeaderBlock order changed at iteration %d:\n%s", i, got)
+		}
+	}
+}
+
 func TestDoRawPreservesHostAndBody(t *testing.T) {
 	var seenHost, seenBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

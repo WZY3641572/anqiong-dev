@@ -450,7 +450,19 @@ func truncate(s string, n int) string {
 
 func HeaderBlock(h http.Header) string {
 	var b strings.Builder
-	for k, vs := range h {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		li, lj := strings.ToLower(keys[i]), strings.ToLower(keys[j])
+		if li == lj {
+			return keys[i] < keys[j]
+		}
+		return li < lj
+	})
+	for _, k := range keys {
+		vs := h[k]
 		lower := strings.ToLower(k)
 		if lower == "set-cookie" || lower == "authorization" {
 			for range vs {

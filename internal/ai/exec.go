@@ -198,7 +198,7 @@ func (r *Runner) registerExecTools(reg *Registry, scope *scan.Scope, task *model
 			return "ERROR: 网络范围拒绝: " + err.Error(), false, ""
 		}
 		if !execEnabled() {
-			return "ERROR: exec 未启用。请由服务端设置 ANQIONG_EXEC_ENABLED=true，并在隔离容器中运行赛事任务。", false, ""
+			return "ERROR: 当前主机未启用隔离命令执行（ANQIONG_EXEC_ENABLED 未开启）；不要再次调用 exec_command/read_file/write_file，请改用 http_request/http_raw/run_checks/path_scan/port_scan 或 compute 完成验证。", false, ""
 		}
 		first, err := commandAllowed(in.Command)
 		if err != nil {

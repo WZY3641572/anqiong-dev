@@ -2,10 +2,20 @@ package ai
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 
 	"anqiong/internal/model"
 )
+
+var workerHandoffRefusalRE = regexp.MustCompile(`(?i)(涉嫌违反.{0,24}(规范|community_guidelines)|豆包使用规范|反馈与举报|content policy|violates? our (policy|guidelines)|cannot assist with that)`)
+
+// isWorkerHandoffPlaceholder rejects moderation/refusal placeholders that some
+// upstream gateways return as ordinary assistant text. They carry no CTF state
+// and must never be injected into the next worker as if they were progress.
+func isWorkerHandoffPlaceholder(text string) bool {
+	return workerHandoffRefusalRE.MatchString(strings.TrimSpace(text))
+}
 
 // Long challenge runs reset the worker context every few turns. The brief is
 // the model's own curated ledger, but models often forget to write it; worker
@@ -31,7 +41,14 @@ func (r *Runner) loadHandoffHistory(taskID string) []string {
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		return nil
 	}
-	return out
+	filtered := out[:0]
+	for _, item := range out {
+		if strings.TrimSpace(item) == "" || isWorkerHandoffPlaceholder(item) {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered
 }
 
 func (r *Runner) saveHandoffHistory(taskID string, items []string) {
@@ -48,7 +65,7 @@ func (r *Runner) saveHandoffHistory(taskID string, items []string) {
 
 func (r *Runner) recordWorkerHandoff(taskID, text string) {
 	text = strings.TrimSpace(text)
-	if text == "" {
+	if text == "" || isWorkerHandoffPlaceholder(text) {
 		return
 	}
 	items := r.loadHandoffHistory(taskID)

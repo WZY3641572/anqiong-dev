@@ -44,6 +44,18 @@ func TestSameActionResponseIgnoresHTTPNoise(t *testing.T) {
 	}
 }
 
+func TestSameActionResponseIgnoresReorderedHTTPHeaders(t *testing.T) {
+	a := "HTTP 200（91ms）\nServer: Apache\nContent-Type: text/html\nCache-Control: no-store\n\n[cookie jar] PHPSESSID=aaa\n\n<title>manage files</title>"
+	b := "HTTP 200（140ms）\nCache-Control: no-store\nServer: Apache\nContent-Type: text/html\n\n[cookie jar] PHPSESSID=bbb\n\n<title>manage files</title>"
+	if !isSameActionResponse(true, a, b) {
+		t.Fatal("reordered HTTP headers must not make the same response look new")
+	}
+	c := "HTTP 200（95ms）\nCache-Control: no-store\nContent-Type: text/html\nServer: Apache\n\n<title>different page</title>"
+	if isSameActionResponse(true, a, c) {
+		t.Fatal("different body must not be treated as duplicate")
+	}
+}
+
 func TestNormalizeAttemptKeyIgnoresJSONFormatting(t *testing.T) {
 	a := normalizeAttemptKey("http_request", `{"url":"http://x/a","method":"GET"}`)
 	b := normalizeAttemptKey("http_request", "{ \"method\": \"GET\",\n \"url\": \"http://x/a\" }")

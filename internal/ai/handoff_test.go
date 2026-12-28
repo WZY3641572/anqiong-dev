@@ -7,6 +7,32 @@ import (
 	"anqiong/internal/store"
 )
 
+func TestWorkerHandoffPlaceholderFiltered(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	r := &Runner{st: st}
+	valid := "1) 已确认事实：UNION 注入回显在第 2 列；2) 已排除：wordpress 空库；3) 推断：剩余 flag 在文件系统；4) 下一步：读取 /var/www 配置。"
+	refusal := "该内容涉嫌违反[豆包使用规范](https://www.doubao.com/legal/community_guidelines)，若有误判，请长按本条消息后点击“反馈与举报”进行反馈。"
+	r.recordWorkerHandoff("t2", valid)
+	r.recordWorkerHandoff("t2", refusal)
+	if items := r.loadHandoffHistory("t2"); len(items) != 1 || items[0] != valid {
+		t.Fatalf("refusal placeholder must not be stored/injected: %v", items)
+	}
+	if !isWorkerHandoffPlaceholder(refusal) || isWorkerHandoffPlaceholder(valid) {
+		t.Fatal("placeholder detection misfired")
+	}
+	// Simulate an old task_handoffs setting that already contains a refusal;
+	// loaders must filter it out without mutating user data.
+	r.saveHandoffHistory("t3", []string{valid, refusal})
+	if items := r.loadHandoffHistory("t3"); len(items) != 1 || items[0] != valid {
+		t.Fatalf("legacy refusal entry leaked into prompt history: %v", items)
+	}
+}
+
 func TestWorkerHandoffHistoryPersistsAndCaps(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(dir, dir+"/test.db")
