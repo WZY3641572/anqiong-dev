@@ -102,6 +102,50 @@ func TestSearchAttempts(t *testing.T) {
 	}
 }
 
+func TestSearchAttemptsSkipsInternalMetaTools(t *testing.T) {
+	st := newTestStore(t)
+	// The actual target observation is older than several wrapper rows that
+	// echo the same token. Only the target-facing attempt must be returned.
+	httpID, err := st.BeginAttempt("p1", "t1", "http_request", `{"url":"http://10.0.0.5/api?public=true"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishAttempt(httpID, `HTTP 200 {"email":"flag{test-token}"}`, "ok", 20); err != nil {
+		t.Fatal(err)
+	}
+	metaCalls := []struct {
+		tool, args, result string
+	}{
+		{"list_research", `{}`, `{"facts":[{"statement":"在响应中获取 flag{test-token}"}]}`},
+		{"update_brief", `{"section":"fact","text":"flag{test-token}"}`, `已记入简报：flag{test-token}`},
+		{"finish_intent", `{"note":"flag{test-token} 已确认"}`, `意图已更新为 done`},
+		{"record_capability", `{"name":"cap"}`, `已记录能力 flag{test-token}`},
+	}
+	for _, c := range metaCalls {
+		id, err := st.BeginAttempt("p1", "t1", c.tool, c.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.FinishAttempt(id, c.result, "ok", 5); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hits, err := st.SearchAttempts("t1", "flag{test-token}", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].ID != httpID || hits[0].Tool != "http_request" {
+		t.Fatalf("expected only the target-facing http attempt, got %+v", hits)
+	}
+	hits, err = st.SearchAttempts("t1", "list_research", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("meta tools must not be recallable via search_attempts: %+v", hits)
+	}
+}
+
 func TestSearchAttemptsForTasksAcrossSiblingTasks(t *testing.T) {
 	st := newTestStore(t)
 	oldID, err := st.BeginAttempt("p1", "t-old", "port_scan", `{"host":"10.0.0.5","ports":"5050"}`)

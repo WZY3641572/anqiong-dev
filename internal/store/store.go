@@ -701,6 +701,27 @@ func (s *Store) SearchAttempts(taskID, query string, limit int) ([]*model.TaskAt
 	return s.SearchAttemptsForTasks([]string{taskID}, query, limit)
 }
 
+// internalAttemptTools are wrapper/meta tools whose results only echo the
+// agent's own brief, facts, goals or intent bookkeeping. They are already
+// present in the prompt and must not crowd out target-facing evidence in
+// search_attempts: a query for a token seen in a response would otherwise hit
+// several list_research/update_brief rows and hide the actual HTTP attempt.
+var internalAttemptTools = []string{
+	"search_attempts", "search_knowledge", "list_goals", "list_intents",
+	"list_research", "start_intent", "finish_intent", "update_goal",
+	"update_brief", "record_fact", "record_capability", "cookie_jar",
+	"scope_check",
+}
+
+func isInternalAttemptTool(tool string) bool {
+	for _, name := range internalAttemptTools {
+		if tool == name {
+			return true
+		}
+	}
+	return false
+}
+
 // SearchAttemptsForTasks 在显式给出的同题任务集合中检索历史尝试（最多 64 个任务、
 // 最近 1600 条）。赛事 autopilot 每次版本重启都会创建新的 task_id；若只查当前
 // task，新任务里的 search_attempts 就看不到上一任务已验证过的端口/路径/报错，
@@ -731,12 +752,16 @@ func (s *Store) SearchAttemptsForTasks(taskIDs []string, query string, limit int
 		scanLimit = 1600
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	args := make([]any, 0, len(ids)+1)
+	metaPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(internalAttemptTools)), ",")
+	args := make([]any, 0, len(ids)+len(internalAttemptTools)+1)
 	for _, id := range ids {
 		args = append(args, id)
 	}
+	for _, name := range internalAttemptTools {
+		args = append(args, name)
+	}
 	args = append(args, scanLimit)
-	rows, err := s.db.Query("SELECT "+attemptColumns+" FROM task_attempts WHERE task_id IN ("+placeholders+") ORDER BY id DESC LIMIT ?", args...)
+	rows, err := s.db.Query("SELECT "+attemptColumns+" FROM task_attempts WHERE task_id IN ("+placeholders+") AND COALESCE(tool,'') NOT IN ("+metaPlaceholders+") ORDER BY id DESC LIMIT ?", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -752,7 +777,7 @@ func (s *Store) SearchAttemptsForTasks(taskIDs []string, query string, limit int
 			// 把这条回显给模型只会污染结果并诱发重复检索。
 			continue
 		}
-		if a.Tool == "search_attempts" || a.Tool == "list_goals" || a.Tool == "list_intents" {
+		if isInternalAttemptTool(a.Tool) {
 			continue
 		}
 		if q != "" &&
