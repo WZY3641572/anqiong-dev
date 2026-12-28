@@ -12,7 +12,7 @@ func TestTaskBudgetCtlSoftNudgeAndGrant(t *testing.T) {
 	task := &model.Task{Options: model.TaskOptions{
 		TimeBudgetSeconds:    2400,
 		MaxTimeBudgetSeconds: 3600,
-		UnlimitedBudget:      true,
+		UnlimitedBudget:      false,
 		SoftTokenBudget:      100_000,
 		SoftRequestBudget:    80,
 		BudgetPoolTotal:      206_440_000,
@@ -50,5 +50,26 @@ func TestTaskBudgetCtlSoftNudgeAndGrant(t *testing.T) {
 	}
 	if target := ctl.softTokenTarget(); target <= 100_000 {
 		t.Fatalf("追加后软 token 提醒线应上调，got %d", target)
+	}
+}
+
+func TestTaskBudgetCtlUnlimitedNoCap(t *testing.T) {
+	task := &model.Task{Options: model.TaskOptions{
+		TimeBudgetSeconds:    8 * 3600,
+		MaxTimeBudgetSeconds: 8 * 3600,
+		UnlimitedBudget:      true,
+		SoftTokenBudget:      2_000_000,
+		SoftRequestBudget:    100,
+	}}
+	ctl := newTaskBudgetCtl(task)
+	block := ctl.promptBlock()
+	if !strings.Contains(block, "不限额度") || strings.Contains(block, "主动调用 request_budget") {
+		t.Fatalf("不限额度模式应说明无硬上限且无需申请，got %q", block)
+	}
+	if note := ctl.checkpoint(10_000_000, 500, 6*time.Hour, 8*time.Hour); note != "" {
+		t.Fatalf("不限额度模式不应再发预算提醒，got %q", note)
+	}
+	if _, err := ctl.grant(15, "继续"); err == nil {
+		t.Fatal("不限额度模式不应再要求申请追加")
 	}
 }

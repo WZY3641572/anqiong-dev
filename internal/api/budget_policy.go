@@ -94,6 +94,29 @@ func challengeBudgetWeight(ch *model.CompetitionChallenge) float64 {
 	return w
 }
 
+// unlimitedTaskTimeSeconds 返回不限额度模式下的单任务时间预算：不设 40/60
+// 分钟上限，直接给到赛事剩余总时长（最多 8 小时引擎上限），仅在赛事结束时停止。
+func unlimitedTaskTimeSeconds(remaining time.Duration) int {
+	const maxSeconds = 8 * 60 * 60
+	secs := maxSeconds
+	if remaining > 0 {
+		usable := int((remaining - 2*time.Minute).Seconds())
+		if usable < 60 {
+			usable = int(remaining.Seconds())
+			if usable < 30 {
+				usable = 30
+			}
+		}
+		if usable < secs {
+			secs = usable
+		}
+	}
+	if secs < 30 {
+		secs = 30
+	}
+	return secs
+}
+
 // applyDynamicBudget 把赛事总池按当前未完成题目的权重切一块软预算给本题。
 // 它只在赛事显式开启策略后生效；普通单题任务不会走到这里。
 func (s *Server) applyDynamicBudget(comp *model.Competition, ch *model.CompetitionChallenge, opts *model.TaskOptions, remaining time.Duration) bool {
@@ -130,6 +153,13 @@ func (s *Server) applyDynamicBudget(comp *model.Competition, ch *model.Competiti
 		if maxTask > maxSecs {
 			maxTask = maxSecs
 		}
+	}
+	if policy.Unlimited {
+		// 渗透测试不限额度模式：Token、模型请求数与单题时间都不设业务上限，
+		// 只保留引擎 8 小时上限和赛事剩余总时长。不再把单题压到 40/60 分钟。
+		secs := unlimitedTaskTimeSeconds(remaining)
+		base = secs
+		maxTask = secs
 	}
 	if base < 180 {
 		base = 180

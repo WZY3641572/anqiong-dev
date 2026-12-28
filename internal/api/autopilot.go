@@ -438,13 +438,12 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				}
 			}
 			// 多 flag 题只拿到部分 flag 时，容器内往往还有未提交的 flag。
-			// 关闭容器等于把剩余 flag 丢掉；保留容器重新排队，让新任务带着
-			// 已提交进度继续找剩余 flag。每个 challenge 在两次新增 flag 之间
-			// 优先连续续跑 2 次（新增 flag 会重置额度）；额度用完后也不能关闭
-			// 容器或丢弃题目，而是保留状态并排到队尾，让其他题目先跑，后续
-			// 继续带着已提交进度寻找剩余 flag。v4.11.0 之前在额度用尽时会
-			// 落入 CloseChallenge，把未完成的题重置为 imported 并移出队列
-			// （run 81241 的 pace-19 在 17:51 因此被停止容器且不再调度）。
+			// 每个 challenge 在两次新增 flag 之间优先连续续跑 2 次（新增 flag
+			// 会重置额度）；额度用完后释放容器并把题目排到队尾，稍后重新
+			// 分配容器继续寻找剩余 flag。释放而不是永久占用容器是必须的：
+			// TSecBench 同时只允许 3 个活跃容器，若一直保留部分 flag 题的容器，
+			// 其余题目会被永久饿死。v4.11.0 之前额度用尽时直接关闭并丢弃，
+			// 会把 1/3 的题重置为 imported 后移出队列（run 81241 pace-19）。
 			productive := taskNow != nil && (taskNow.TokensTotal > 0 || taskNow.AITurns > 0)
 			remainingOK := remaining <= 0 || remainingNow() > 6*time.Minute
 			switch planPartialFlagFollowup(latest, partialRetries[j.ch.ID], productive, remainingOK) {
@@ -459,9 +458,19 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				s.autoMu.Unlock()
 				continue
 			case partialFollowupDefer:
-				s.setAutoError(state, fmt.Sprintf("「%s」多 flag 已提交 %d/%d，保留容器并排到队尾稍后续跑寻找剩余 flag", j.ch.Title, latest.AcceptedFlags, latest.FlagCount))
+				closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				closeErr := s.comp.CloseChallenge(closeCtx, j.ch.ID)
+				cancel()
+				requeued := latest
+				if refreshed, err := s.st.GetChallenge(j.ch.ID); err == nil && refreshed != nil {
+					requeued = refreshed
+				}
+				s.setAutoError(state, fmt.Sprintf("「%s」多 flag 已提交 %d/%d，释放容器并排到队尾稍后用新容器续跑寻找剩余 flag", j.ch.Title, latest.AcceptedFlags, latest.FlagCount))
+				if closeErr != nil {
+					s.setAutoError(state, "释放「"+j.ch.Title+"」容器失败: "+closeErr.Error())
+				}
 				delete(active, id)
-				queue = append(queue, latest)
+				queue = append(queue, requeued)
 				s.autoMu.Lock()
 				state.Active = len(active)
 				state.UpdatedAt = time.Now().UTC()
@@ -494,9 +503,9 @@ const (
 )
 
 // planPartialFlagFollowup 决定一个多 flag 题在任务结束后如何处理。
-// 已经拿到部分 flag 且有真实推理产出的任务，不能因连续续跑额度用尽就关闭
-// 容器：关闭会把题目重置为 imported 并丢掉容器内现场。额度内优先插队续跑，
-// 额度用尽后保留进度排到队尾，等其他题跑过一轮再继续寻找剩余 flag。
+// 已经拿到部分 flag 且有真实推理产出的任务，额度内优先插队续跑；额度用尽
+// 后必须释放容器（平台活跃容器槽位有限）并把题目重新入队，等其他题跑过一轮
+// 后重新开容器继续寻找剩余 flag，既不让容器被永久占用，也不丢弃题目。
 func planPartialFlagFollowup(latest *model.CompetitionChallenge, retries int, productive, remainingOK bool) partialFlagAction {
 	if latest == nil || latest.Status == model.ChallengeSolved || !productive || !remainingOK ||
 		latest.FlagCount <= 1 || latest.AcceptedFlags <= 0 || latest.AcceptedFlags >= latest.FlagCount {

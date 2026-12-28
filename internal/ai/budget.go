@@ -92,6 +92,9 @@ func (b *taskBudgetCtl) promptBlock() string {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.unlimited {
+		return "【渗透测试不限额度模式】\n- 本题不设 Token、模型请求次数与单题时长硬上限，只受赛事剩余总时长约束；无需调用 request_budget。\n- 请依据实时证据持续推进、验证并提交 flag；出现连续无新证据时主动更换攻击面，禁止机械重复请求。"
+	}
 	if b.softTokens <= 0 && b.maxTime <= b.baseTime && !b.unlimited {
 		return ""
 	}
@@ -118,6 +121,9 @@ func (b *taskBudgetCtl) checkpoint(usedTokens, usedReq int, elapsed, timeBudget 
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.unlimited {
+		return ""
+	}
 	var notes []string
 	if b.softTokens > 0 {
 		target := b.softTokenTarget()
@@ -171,6 +177,9 @@ func (b *taskBudgetCtl) grant(extraMinutes int, reason string) (time.Duration, e
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.unlimited {
+		return 0, fmt.Errorf("当前为渗透测试不限额度模式，无需申请追加；请直接继续推进并提交 flag")
+	}
 	if b.maxTime <= 0 || b.maxTime <= b.baseTime {
 		return 0, fmt.Errorf("本任务未设置可追加的时间上限")
 	}

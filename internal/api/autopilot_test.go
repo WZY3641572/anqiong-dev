@@ -26,7 +26,7 @@ func TestPlanPartialFlagFollowup(t *testing.T) {
 		{"no accepted flag", ch(model.ChallengeSolving, 0, 3), 0, true, true, partialFollowupClose},
 		{"first partial retry", ch(model.ChallengeSolving, 1, 3), 0, true, true, partialFollowupResume},
 		{"second partial retry", ch(model.ChallengeSolving, 1, 3), 1, true, true, partialFollowupResume},
-		{"retry quota exhausted keeps container", ch(model.ChallengeSolving, 1, 3), 2, true, true, partialFollowupDefer},
+		{"retry quota exhausted releases container for requeue", ch(model.ChallengeSolving, 1, 3), 2, true, true, partialFollowupDefer},
 		{"imported partial challenge is requeued", ch(model.ChallengeImported, 1, 3), 2, true, true, partialFollowupDefer},
 	}
 	for _, tc := range cases {
