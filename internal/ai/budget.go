@@ -93,7 +93,12 @@ func (b *taskBudgetCtl) promptBlock() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.unlimited {
-		return "【渗透测试不限额度模式】\n- 本题不设 Token、模型请求次数与单题时长硬上限，只受赛事剩余总时长约束；无需调用 request_budget。\n- 请依据实时证据持续推进、验证并提交 flag；出现连续无新证据时主动更换攻击面，禁止机械重复请求。"
+		msg := "【渗透测试不限额度模式】\n- 本题不设 Token、模型请求次数与单题时长硬上限，只受赛事剩余总时长约束；无需调用 request_budget。\n"
+		if b.maxTime > 0 {
+			msg += fmt.Sprintf("- 本任务启动时距赛事时间线约 %s（已预留提交/收尾缓冲）。请按剩余时间安排节奏：临近截止时优先完成当前已验证利用链并立即提交 flag，避免开启未经验证的长链路。\n", formatBudgetDuration(b.maxTime))
+		}
+		msg += "- 请依据实时证据持续推进、验证并提交 flag；出现连续无新证据时主动更换攻击面，禁止机械重复请求。"
+		return msg
 	}
 	if b.softTokens <= 0 && b.maxTime <= b.baseTime && !b.unlimited {
 		return ""
@@ -122,7 +127,32 @@ func (b *taskBudgetCtl) checkpoint(usedTokens, usedReq int, elapsed, timeBudget 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.unlimited {
-		return ""
+		// 不限额度模式不设 Token/请求提醒，但赛事总时长仍有效；只在 75%/90%/95%
+		// 各提醒一次剩余时间，帮助 Agent 在截止前收束到已验证利用链并提交 flag。
+		if timeBudget <= 0 {
+			return ""
+		}
+		pct := int(float64(elapsed) / float64(timeBudget) * 100)
+		left := timeBudget - elapsed
+		if left < 0 {
+			left = 0
+		}
+		var note string
+		switch {
+		case pct >= 95 && b.lastTimePct < 95:
+			note = fmt.Sprintf("本任务赛事时间线即将耗尽（剩余约 %s）。请立即停止开启新链路，优先提交当前所有已验证候选并收束。", formatBudgetDuration(left))
+			b.lastTimePct = 95
+		case pct >= 90 && b.lastTimePct < 90:
+			note = fmt.Sprintf("赛事剩余时间约 %s（已用 %d%%）。请优先沿已验证利用链直接取 flag 并提交，避免新增长期枚举或大范围扫描。", formatBudgetDuration(left), pct)
+			b.lastTimePct = 90
+		case pct >= 75 && b.lastTimePct < 75:
+			note = fmt.Sprintf("赛事剩余时间约 %s（已用 %d%%）。请收紧探索范围，优先高收益验证与取 flag，不要开启未经验证的长链路。", formatBudgetDuration(left), pct)
+			b.lastTimePct = 75
+		}
+		if note == "" {
+			return ""
+		}
+		return "【赛事时间提醒】\n" + note
 	}
 	var notes []string
 	if b.softTokens > 0 {
@@ -167,6 +197,21 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func formatBudgetDuration(d time.Duration) string {
+	if d <= 0 {
+		return "0 秒"
+	}
+	if d >= time.Minute {
+		mins := int(d / time.Minute)
+		secs := int((d % time.Minute) / time.Second)
+		if secs == 0 {
+			return fmt.Sprintf("%d 分钟", mins)
+		}
+		return fmt.Sprintf("%d 分 %d 秒", mins, secs)
+	}
+	return fmt.Sprintf("%d 秒", int(d/time.Second))
 }
 
 // grant 审批一次追加请求：从本题剩余可延长时间里切一段；同时把软 token/请求

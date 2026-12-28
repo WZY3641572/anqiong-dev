@@ -611,7 +611,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		}
 		if note := budgetCtl.checkpoint(stats.TotalTokens, modelRequests, time.Since(startedAI), timeBudget); note != "" {
 			messages = append(messages, ChatMessage{Role: "user", Content: note})
-			logf("ai", "注入动态预算思考提醒（token %d，请求 %d，已用 %s）", stats.TotalTokens, modelRequests, time.Since(startedAI).Round(time.Second))
+			logf("ai", "注入预算或赛事时间提醒（token %d，请求 %d，已用 %s）", stats.TotalTokens, modelRequests, time.Since(startedAI).Round(time.Second))
 		}
 		if tokenBudget > 0 && stats.TotalTokens >= tokenBudget {
 			budgetStop = fmt.Sprintf("已达到 token 预算 %d（已用 %d），停止继续推理。", tokenBudget, stats.TotalTokens)

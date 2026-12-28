@@ -55,8 +55,8 @@ func TestTaskBudgetCtlSoftNudgeAndGrant(t *testing.T) {
 
 func TestTaskBudgetCtlUnlimitedNoCap(t *testing.T) {
 	task := &model.Task{Options: model.TaskOptions{
-		TimeBudgetSeconds:    8 * 3600,
-		MaxTimeBudgetSeconds: 8 * 3600,
+		TimeBudgetSeconds:    31 * 60,
+		MaxTimeBudgetSeconds: 31 * 60,
 		UnlimitedBudget:      true,
 		SoftTokenBudget:      2_000_000,
 		SoftRequestBudget:    100,
@@ -66,8 +66,24 @@ func TestTaskBudgetCtlUnlimitedNoCap(t *testing.T) {
 	if !strings.Contains(block, "不限额度") || strings.Contains(block, "主动调用 request_budget") {
 		t.Fatalf("不限额度模式应说明无硬上限且无需申请，got %q", block)
 	}
-	if note := ctl.checkpoint(10_000_000, 500, 6*time.Hour, 8*time.Hour); note != "" {
-		t.Fatalf("不限额度模式不应再发预算提醒，got %q", note)
+	if !strings.Contains(block, "31 分钟") || !strings.Contains(block, "避免开启未经验证的长链路") {
+		t.Fatalf("不限额度模式应提示赛事剩余时间与收束节奏，got %q", block)
+	}
+	if note := ctl.checkpoint(10_000_000, 500, 10*time.Minute, 31*time.Minute); note != "" {
+		t.Fatalf("未到 75%% 不应发赛事时间提醒，got %q", note)
+	}
+	note := ctl.checkpoint(10_000_000, 500, 24*time.Minute, 31*time.Minute)
+	if !strings.Contains(note, "赛事时间提醒") || !strings.Contains(note, "7 分钟") || strings.Contains(note, "request_budget") {
+		t.Fatalf("75%% 应提醒剩余赛事时间且不要求申请预算，got %q", note)
+	}
+	if again := ctl.checkpoint(10_000_000, 500, 24*time.Minute, 31*time.Minute); again != "" {
+		t.Fatalf("同一时间阈值不应重复提醒，got %q", again)
+	}
+	if note := ctl.checkpoint(10_000_000, 500, 28*time.Minute, 31*time.Minute); !strings.Contains(note, "避免新增长期枚举") {
+		t.Fatalf("90%% 应提醒优先沿已验证利用链取 flag，got %q", note)
+	}
+	if note := ctl.checkpoint(10_000_000, 500, 30*time.Minute, 31*time.Minute); !strings.Contains(note, "即将耗尽") {
+		t.Fatalf("95%% 应提醒立即提交已验证候选并收束，got %q", note)
 	}
 	if _, err := ctl.grant(15, "继续"); err == nil {
 		t.Fatal("不限额度模式不应再要求申请追加")
