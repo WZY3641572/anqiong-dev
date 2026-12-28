@@ -160,10 +160,7 @@ func taskStepLimits(hasChallenge, unlimited bool) (maxTurns, maxToolCalls int) {
 // the model answer with more prose/planning. Only name tools actually exposed
 // in this process and require a real tool call on the next turn.
 func textOnlyContinuationPrompt() string {
-	actions := "http_raw/http_request/path_scan/port_scan/compute"
-	if execEnabled() {
-		actions += "/exec_command"
-	}
+	actions := availableActionToolsHint()
 	return "【继续解题】你还没有提交本题所需的全部 flag，不能用文字结论收尾。下一回合只输出至少一个真实工具调用（tool call），禁止只输出计划、解释或总结。立即选择尚未验证的一个攻击面，优先用 " + actions + " 做最小验证；出现任何疑似 flag 立即 submit_flag；即使不是 flag{...} 格式也要提交让平台判定。"
 }
 
@@ -539,7 +536,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				r.recordWorkerHandoff(task.ID, handoff)
 			}
 			if handoff != "" {
-				fresh += "\n\n【上一 Worker 交接】\n" + clipRunes(handoff, 1200)
+				fresh += "\n\n【上一 Worker 交接】\n" + clipHandoffForPrompt(handoff, workerHandoffPromptMaxRunes)
 			}
 			if block := r.renderEarlierHandoffs(task.ID, handoff); block != "" {
 				fresh += "\n\n" + block
@@ -552,6 +549,10 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				{Role: "system", Content: baseSystem},
 				{Role: "user", Content: fresh},
 			}
+			// The new worker has no tool results in context; allow it to recall
+			// prior searches via search_attempts instead of inheriting the old
+			// worker's duplicate-query suppression map.
+			guard.reset()
 			workerTurns = 0
 			workerNo++
 			logf("ai", "Worker #%d 启动：上下文已重置（第 %d 轮起，brief/目标/历史尝试承接进度）", workerNo, turns+1)

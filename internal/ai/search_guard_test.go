@@ -59,3 +59,49 @@ func TestSearchGuardIgnoresNonActionTools(t *testing.T) {
 		t.Fatalf("submit_flag should reset streak")
 	}
 }
+
+func TestSearchGuardResetRestoresCrossWorkerRecall(t *testing.T) {
+	g := newSearchGuard()
+	g.beginTurn()
+	if skip, _ := g.check(`{"query":"admin.php"}`); skip {
+		t.Fatal("first search should run")
+	}
+	if skip, _ := g.check(`{"query":"admin.php"}`); !skip {
+		t.Fatal("duplicate query in same context should be suppressed")
+	}
+	// A new worker has an empty transcript: recall of the same keyword must be
+	// allowed again, otherwise the cross-worker search tool is unusable.
+	g.reset()
+	g.beginTurn()
+	if skip, reason := g.check(`{"query":"admin.php"}`); skip {
+		t.Fatalf("search after worker reset should run, got: %s", reason)
+	}
+}
+
+func TestSearchGuardHintsDoNotSuggestDisabledExec(t *testing.T) {
+	t.Setenv("ANQIONG_EXEC_ENABLED", "")
+	g := newSearchGuard()
+	g.beginTurn()
+	var suppressed string
+	for i := 0; i < maxSearchCallsPerTurn+1; i++ {
+		skip, reason := g.check(`{"query":"unique-` + string(rune('a'+i)) + `"}`)
+		if skip {
+			suppressed = reason
+			break
+		}
+	}
+	if suppressed == "" {
+		t.Fatal("expected per-turn search limit to trigger")
+	}
+	if strings.Contains(suppressed, "exec_command") {
+		t.Fatalf("disabled exec_command must not be hinted: %s", suppressed)
+	}
+	if !strings.Contains(suppressed, "http_raw/http_request") {
+		t.Fatalf("hint should list available HTTP actions: %s", suppressed)
+	}
+
+	t.Setenv("ANQIONG_EXEC_ENABLED", "1")
+	if hint := availableActionToolsHint(); !strings.Contains(hint, "exec_command") {
+		t.Fatalf("enabled exec_command should be listed: %s", hint)
+	}
+}

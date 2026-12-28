@@ -64,3 +64,26 @@ func TestWorkerHandoffHistoryPersistsAndCaps(t *testing.T) {
 		t.Fatalf("duplicate handoff was stored again: len=%d", got)
 	}
 }
+
+func TestClipHandoffForPromptPreservesHeadAndTail(t *testing.T) {
+	head := "1) 已确认事实：R12 已确认后台登录；"
+	tail := "4) 下一步：读取 /tmp/flag.txt 并立即 submit_flag。"
+	body := strings.Repeat("已排除重复路径；", 220)
+	full := head + body + tail
+	out := clipHandoffForPrompt(full, workerHandoffPromptMaxRunes)
+	if got := len([]rune(out)); got > workerHandoffPromptMaxRunes {
+		t.Fatalf("clipped handoff length = %d, want <= %d", got, workerHandoffPromptMaxRunes)
+	}
+	if !strings.Contains(out, head) {
+		t.Fatalf("clipped handoff lost confirmed facts at head: %q", out[:80])
+	}
+	if !strings.Contains(out, tail) {
+		t.Fatalf("clipped handoff lost prioritized next actions at tail: %q", out[len(out)-80:])
+	}
+	if !strings.Contains(out, "中段省略") {
+		t.Fatalf("clipped handoff should mark omitted middle: %q", out)
+	}
+	if short := "短交接"; clipHandoffForPrompt(short, workerHandoffPromptMaxRunes) != short {
+		t.Fatalf("short handoff should remain unchanged")
+	}
+}

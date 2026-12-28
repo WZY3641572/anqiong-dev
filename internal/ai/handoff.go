@@ -24,10 +24,32 @@ func isWorkerHandoffPlaceholder(text string) bool {
 // database columns, working RCE path, failed branches) across resets instead of
 // making each new worker restart the same enumeration from scratch.
 const (
-	handoffHistoryStoreLimit  = 4
-	handoffHistoryPromptCount = 2
-	handoffHistoryClipRunes   = 600
+	handoffHistoryStoreLimit    = 4
+	handoffHistoryPromptCount   = 2
+	handoffHistoryClipRunes     = 600
+	workerHandoffPromptMaxRunes = 1600
 )
+
+// clipHandoffForPrompt keeps both the concrete findings at the start and the
+// prioritized next actions at the end. Worker conclude outputs frequently run
+// longer than the prompt's 450-character target; head-only truncation at 1200
+// runes discarded the final "next worker should do" section, which is the most
+// actionable part of the handoff. Preserve the tail and elide only the middle.
+func clipHandoffForPrompt(text string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(text))
+	if maxRunes <= 0 || len(r) <= maxRunes {
+		return string(r)
+	}
+	const sep = "\n…（中段省略）…\n"
+	sepLen := len([]rune(sep))
+	if maxRunes <= sepLen+20 {
+		return clipRunes(string(r), maxRunes)
+	}
+	budget := maxRunes - sepLen
+	head := budget * 3 / 5
+	tail := budget - head
+	return strings.TrimSpace(string(r[:head])) + sep + strings.TrimSpace(string(r[len(r)-tail:]))
+}
 
 func (r *Runner) loadHandoffHistory(taskID string) []string {
 	if r == nil || r.st == nil || strings.TrimSpace(taskID) == "" {
