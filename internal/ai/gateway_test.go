@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -223,6 +224,14 @@ func TestSearchAttemptsTool(t *testing.T) {
 	}
 	if len(hits) != 1 || hits[0]["receipt"] != "R1" || !strings.Contains(hits[0]["result"], "sqlite3") {
 		t.Fatalf("unexpected hits: %+v", hits)
+	}
+	// 回执号回查：worker 交接里引用 R 号后，可按 R 号取回原始证据。
+	out, _, _ = reg.Execute(context.Background(), "search_attempts", fmt.Sprintf(`{"query":"R%d"}`, id))
+	if err := json.Unmarshal([]byte(out), &hits); err != nil {
+		t.Fatalf("receipt search_attempts output not JSON: %v (%s)", err, out)
+	}
+	if len(hits) != 1 || hits[0]["receipt"] != fmt.Sprintf("R%d", id) || !strings.Contains(hits[0]["result"], "sqlite3") {
+		t.Fatalf("unexpected receipt hits: %+v (%s)", hits, out)
 	}
 	// 当前任务无 5050 记录，但同题旧任务有，应能通过历史任务回查命中。
 	out, _, _ = reg.Execute(context.Background(), "search_attempts", `{"query":"5050"}`)

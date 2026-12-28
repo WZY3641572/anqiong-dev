@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -747,21 +748,31 @@ func (s *Store) SearchAttemptsForTasks(taskIDs []string, query string, limit int
 		return []*model.TaskAttempt{}, nil
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
+	receiptIDs := parseAttemptReceiptIDs(q)
 	scanLimit := 400
 	if len(ids) > 1 {
 		scanLimit = 1600
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
 	metaPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(internalAttemptTools)), ",")
-	args := make([]any, 0, len(ids)+len(internalAttemptTools)+1)
+	args := make([]any, 0, len(ids)+len(internalAttemptTools)+len(receiptIDs)+2)
 	for _, id := range ids {
 		args = append(args, id)
 	}
 	for _, name := range internalAttemptTools {
 		args = append(args, name)
 	}
+	sqlQuery := "SELECT " + attemptColumns + " FROM task_attempts WHERE task_id IN (" + placeholders + ") AND COALESCE(tool,'') NOT IN (" + metaPlaceholders + ")"
+	if len(receiptIDs) > 0 {
+		idPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(receiptIDs)), ",")
+		sqlQuery += " AND id IN (" + idPlaceholders + ")"
+		for _, id := range receiptIDs {
+			args = append(args, id)
+		}
+	}
+	sqlQuery += " ORDER BY id DESC LIMIT ?"
 	args = append(args, scanLimit)
-	rows, err := s.db.Query("SELECT "+attemptColumns+" FROM task_attempts WHERE task_id IN ("+placeholders+") AND COALESCE(tool,'') NOT IN ("+metaPlaceholders+") ORDER BY id DESC LIMIT ?", args...)
+	rows, err := s.db.Query(sqlQuery, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -780,7 +791,7 @@ func (s *Store) SearchAttemptsForTasks(taskIDs []string, query string, limit int
 		if isInternalAttemptTool(a.Tool) {
 			continue
 		}
-		if q != "" &&
+		if len(receiptIDs) == 0 && q != "" &&
 			!strings.Contains(strings.ToLower(a.Tool), q) &&
 			!strings.Contains(strings.ToLower(a.Args), q) &&
 			!strings.Contains(strings.ToLower(a.Result), q) {
@@ -792,6 +803,49 @@ func (s *Store) SearchAttemptsForTasks(taskIDs []string, query string, limit int
 		}
 	}
 	return out, rows.Err()
+}
+
+// parseAttemptReceiptIDs parses receipt references such as "R33644" or
+// "R33644/R33647" into task_attempts.id values. Receipts are the IDs exposed
+// to the model in tool results and worker handoffs; without this lookup a
+// worker following a handoff by receipt gets zero hits because the R-number
+// is not stored inside args/result. Bare numbers remain keyword searches so
+// ports, offsets and other numeric evidence keep working unchanged.
+func parseAttemptReceiptIDs(query string) []int64 {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return nil
+	}
+	fields := strings.FieldsFunc(q, func(r rune) bool {
+		switch r {
+		case ',', '，', '/', ';', '；', '、', ' ', '\t', '\r', '\n':
+			return true
+		}
+		return false
+	})
+	if len(fields) == 0 || len(fields) > 16 {
+		return nil
+	}
+	ids := make([]int64, 0, len(fields))
+	seen := map[int64]bool{}
+	for _, f := range fields {
+		if len(f) < 2 || f[0] != 'r' {
+			return nil
+		}
+		n, err := strconv.ParseInt(f[1:], 10, 64)
+		if err != nil || n <= 0 || seen[n] {
+			if err != nil || n <= 0 {
+				return nil
+			}
+			continue
+		}
+		seen[n] = true
+		ids = append(ids, n)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
 }
 
 func clipText(s string, max int) string {

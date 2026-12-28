@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -143,6 +144,54 @@ func TestSearchAttemptsSkipsInternalMetaTools(t *testing.T) {
 	}
 	if len(hits) != 0 {
 		t.Fatalf("meta tools must not be recallable via search_attempts: %+v", hits)
+	}
+}
+
+func TestSearchAttemptsByReceipt(t *testing.T) {
+	st := newTestStore(t)
+	httpID, err := st.BeginAttempt("p1", "t1", "http_request", `{"url":"http://10.0.0.5/admin"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishAttempt(httpID, "HTTP 200 admin panel", "ok", 12); err != nil {
+		t.Fatal(err)
+	}
+	metaID, err := st.BeginAttempt("p1", "t1", "list_research", `{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishAttempt(metaID, "facts listing", "ok", 1); err != nil {
+		t.Fatal(err)
+	}
+	otherID, err := st.BeginAttempt("p1", "t-other", "http_request", `{"url":"http://10.0.0.9/admin"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishAttempt(otherID, "HTTP 200 other task", "ok", 10); err != nil {
+		t.Fatal(err)
+	}
+
+	// Handoffs cite receipts (R<id>), which are not stored inside args/result.
+	for _, q := range []string{fmt.Sprintf("R%d", httpID), fmt.Sprintf("r%d", httpID)} {
+		hits, err := st.SearchAttempts("t1", q, 8)
+		if err != nil || len(hits) != 1 || hits[0].ID != httpID {
+			t.Fatalf("receipt query %q failed: %+v err=%v", q, hits, err)
+		}
+	}
+	// Multiple receipts may be separated by slash/comma; internal meta rows stay hidden.
+	hits, err := st.SearchAttempts("t1", fmt.Sprintf("R%d/R%d", httpID, metaID), 8)
+	if err != nil || len(hits) != 1 || hits[0].ID != httpID {
+		t.Fatalf("multi-receipt query should return only target-facing row: %+v err=%v", hits, err)
+	}
+	// Cross-task receipt lookup must not leak.
+	hits, err = st.SearchAttempts("t1", fmt.Sprintf("R%d", otherID), 8)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("cross-task receipt leak: %+v err=%v", hits, err)
+	}
+	// Bare numbers must remain keyword search (ports/offsets), not receipt IDs.
+	hits, err = st.SearchAttempts("t1", fmt.Sprintf("%d", otherID), 8)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("bare numeric query must not be treated as receipt: %+v err=%v", hits, err)
 	}
 }
 
