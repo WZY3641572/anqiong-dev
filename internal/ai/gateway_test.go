@@ -181,6 +181,33 @@ func TestSearchAttemptsTool(t *testing.T) {
 	if err := r.st.FinishAttempt(id, "HTTP 500: sqlite3.OperationalError near 'OR'", "ok", 15); err != nil {
 		t.Fatal(err)
 	}
+	// 同题旧任务（跨版本重启后新建的 task_id）必须可回查；不同题任务不能串入。
+	task.Options.CompetitionID = "comp1"
+	task.Options.ChallengeID = "ch1"
+	sibling := &model.Task{Name: "同题旧任务", Mode: "ai", ProjectID: project.ID,
+		Options: model.TaskOptions{CompetitionID: "comp1", ChallengeID: "ch1"}}
+	if err := r.st.CreateTask(sibling); err != nil {
+		t.Fatal(err)
+	}
+	sid, err := r.st.BeginAttempt(project.ID, sibling.ID, "port_scan", `{"host":"10.0.0.5","ports":"5050"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.FinishAttempt(sid, "5050 closed; 80 open", "ok", 20); err != nil {
+		t.Fatal(err)
+	}
+	other := &model.Task{Name: "不同题任务", Mode: "ai", ProjectID: project.ID,
+		Options: model.TaskOptions{CompetitionID: "comp1", ChallengeID: "ch2"}}
+	if err := r.st.CreateTask(other); err != nil {
+		t.Fatal(err)
+	}
+	oid, err := r.st.BeginAttempt(project.ID, other.ID, "port_scan", `{"host":"10.0.0.9","ports":"5050"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.FinishAttempt(oid, "5050 unrelated challenge", "ok", 20); err != nil {
+		t.Fatal(err)
+	}
 	scope, err := scan.NewScope(project)
 	if err != nil {
 		t.Fatal(err)
@@ -196,6 +223,14 @@ func TestSearchAttemptsTool(t *testing.T) {
 	}
 	if len(hits) != 1 || hits[0]["receipt"] != "R1" || !strings.Contains(hits[0]["result"], "sqlite3") {
 		t.Fatalf("unexpected hits: %+v", hits)
+	}
+	// 当前任务无 5050 记录，但同题旧任务有，应能通过历史任务回查命中。
+	out, _, _ = reg.Execute(context.Background(), "search_attempts", `{"query":"5050"}`)
+	if err := json.Unmarshal([]byte(out), &hits); err != nil {
+		t.Fatalf("cross-task search_attempts output not JSON: %v (%s)", err, out)
+	}
+	if len(hits) != 1 || !strings.Contains(hits[0]["result"], "5050 closed") || strings.Contains(out, "unrelated challenge") {
+		t.Fatalf("expected sibling-task hit only, got: %+v", hits)
 	}
 	// 空 query 拒绝。
 	out, _, _ = reg.Execute(context.Background(), "search_attempts", `{"query":"  "}`)

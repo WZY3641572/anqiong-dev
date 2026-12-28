@@ -418,7 +418,7 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 
 	// v4.6.0：执行轨迹全文检索（对标 ARTEX「worker 可检索其他 worker 轨迹」）。
 	// 没写成事实的报错、路径、响应片段也能按关键词找回，不必重复请求。
-	reg.defs = append(reg.defs, toolDef("search_attempts", "定向回查本任务此前的工具调用与响应（跨 worker、跨重启，最多回溯 400 条）。仅在确知要找某个具体报错/路径/参数时使用；每轮最多 1~2 次，同一关键词不要重复检索；禁止用猜测性关键词刷检索。",
+	reg.defs = append(reg.defs, toolDef("search_attempts", "定向回查当前任务及同题历史任务的工具调用与响应（跨 worker、跨版本重启、跨同题任务，最多回溯 1600 条）。仅在确知要找某个具体报错/路径/参数时使用；每轮最多 1~2 次，同一关键词不要重复检索；禁止用猜测性关键词刷检索。",
 		map[string]any{
 			"query": map[string]any{"type": "string", "description": "具体关键词（不区分大小写，匹配工具名/参数/响应）"},
 			"limit": map[string]any{"type": "integer", "description": "最多返回条数，默认 6，最大 12"},
@@ -440,7 +440,21 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		if in.Limit > 12 {
 			in.Limit = 12
 		}
-		hits, err := r.st.SearchAttempts(task.ID, in.Query, in.Limit)
+		searchTaskIDs := []string{task.ID}
+		if task.Options.CompetitionID != "" && task.Options.ChallengeID != "" {
+			if siblings, err := r.st.ListTasks(project.ID, 500); err == nil {
+				for _, sib := range siblings {
+					if sib == nil || sib.ID == task.ID {
+						continue
+					}
+					if sib.Options.CompetitionID == task.Options.CompetitionID &&
+						sib.Options.ChallengeID == task.Options.ChallengeID {
+						searchTaskIDs = append(searchTaskIDs, sib.ID)
+					}
+				}
+			}
+		}
+		hits, err := r.st.SearchAttemptsForTasks(searchTaskIDs, in.Query, in.Limit)
 		if err != nil {
 			return "ERROR: 检索失败: " + err.Error(), false, ""
 		}

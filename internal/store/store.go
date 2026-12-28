@@ -698,11 +698,45 @@ func (s *Store) ListReconcileAttempts(taskID string, limit int) ([]*model.TaskAt
 // 对标 ARTEX 的「worker 可检索其他 worker 轨迹」：没写成事实的报错和响应片段
 // 仍能按关键词找回，不必重复请求。
 func (s *Store) SearchAttempts(taskID, query string, limit int) ([]*model.TaskAttempt, error) {
+	return s.SearchAttemptsForTasks([]string{taskID}, query, limit)
+}
+
+// SearchAttemptsForTasks 在显式给出的同题任务集合中检索历史尝试（最多 64 个任务、
+// 最近 1600 条）。赛事 autopilot 每次版本重启都会创建新的 task_id；若只查当前
+// task，新任务里的 search_attempts 就看不到上一任务已验证过的端口/路径/报错，
+// 与工具“跨重启回查”的承诺不符，还会重复探测。调用方必须只传入同一道题的任务。
+func (s *Store) SearchAttemptsForTasks(taskIDs []string, query string, limit int) ([]*model.TaskAttempt, error) {
 	if limit <= 0 || limit > 20 {
 		limit = 8
 	}
+	seenTask := map[string]bool{}
+	ids := make([]string, 0, len(taskIDs))
+	for _, id := range taskIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seenTask[id] {
+			continue
+		}
+		seenTask[id] = true
+		ids = append(ids, id)
+		if len(ids) >= 64 {
+			break
+		}
+	}
+	if len(ids) == 0 {
+		return []*model.TaskAttempt{}, nil
+	}
 	q := strings.ToLower(strings.TrimSpace(query))
-	rows, err := s.db.Query("SELECT "+attemptColumns+" FROM task_attempts WHERE task_id=? ORDER BY id DESC LIMIT 400", taskID)
+	scanLimit := 400
+	if len(ids) > 1 {
+		scanLimit = 1600
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, 0, len(ids)+1)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	args = append(args, scanLimit)
+	rows, err := s.db.Query("SELECT "+attemptColumns+" FROM task_attempts WHERE task_id IN ("+placeholders+") ORDER BY id DESC LIMIT ?", args...)
 	if err != nil {
 		return nil, err
 	}

@@ -101,3 +101,34 @@ func TestSearchAttempts(t *testing.T) {
 		t.Fatalf("cross-task leak: %+v", hits)
 	}
 }
+
+func TestSearchAttemptsForTasksAcrossSiblingTasks(t *testing.T) {
+	st := newTestStore(t)
+	oldID, err := st.BeginAttempt("p1", "t-old", "port_scan", `{"host":"10.0.0.5","ports":"5050"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishAttempt(oldID, "5050 closed; 80 open", "ok", 20); err != nil {
+		t.Fatal(err)
+	}
+	otherID, err := st.BeginAttempt("p1", "t-other", "port_scan", `{"host":"10.0.0.9","ports":"5050"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishAttempt(otherID, "5050 unrelated challenge", "ok", 20); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := st.SearchAttemptsForTasks([]string{"t-current", "t-old"}, "5050", 8)
+	if err != nil || len(hits) != 1 || hits[0].ID != oldID || hits[0].TaskID != "t-old" {
+		t.Fatalf("sibling task hit missing/unexpected: %+v err=%v", hits, err)
+	}
+	hits, err = st.SearchAttemptsForTasks([]string{"t-current"}, "5050", 8)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("current task should not see unlisted sibling: %+v err=%v", hits, err)
+	}
+	// 不允许通过显式列表串到不同题任务。
+	hits, err = st.SearchAttemptsForTasks([]string{"t-other"}, "5050", 8)
+	if err != nil || len(hits) != 1 || hits[0].ID != otherID {
+		t.Fatalf("explicit task set search failed: %+v err=%v", hits, err)
+	}
+}
