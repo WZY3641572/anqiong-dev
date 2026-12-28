@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -170,6 +171,27 @@ func TestShouldRetrySameProvider(t *testing.T) {
 	}
 	if shouldRetrySameProvider(&APIError{Status: 429, Message: "model busy"}, true) {
 		t.Fatal("streaming response must not be retried after partial output")
+	}
+}
+
+func TestRetryDelaysForTransportOutage(t *testing.T) {
+	outage := fmt.Errorf("Post http://192.168.3.104:18720/v1/chat/completions: dial tcp 192.168.3.104:18720: connectex: No connection could be made because the target machine actively refused it.")
+	if !isTransportOutage(outage) {
+		t.Fatal("connection refused must be treated as a transport outage")
+	}
+	got := retryDelaysForError(outage)
+	if len(got) != len(providerOutageRetryDelays) {
+		t.Fatalf("outage retry attempts=%d want=%d", len(got), len(providerOutageRetryDelays))
+	}
+	var total time.Duration
+	for _, d := range got {
+		total += d
+	}
+	if total < 4*time.Minute {
+		t.Fatalf("outage retry window %s is shorter than docker desktop restart window", total)
+	}
+	if got := retryDelaysForError(&APIError{Status: 429, Message: "model busy"}); len(got) != len(providerRetryDelays) {
+		t.Fatalf("rate limit retry attempts=%d want=%d", len(got), len(providerRetryDelays))
 	}
 }
 

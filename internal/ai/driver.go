@@ -139,6 +139,45 @@ func retryBudget(current int) int {
 // 等 6s+15s+30s 通常即可跨过峰值；超过这个窗口才交给 autopilot 的队列级退避。
 var providerRetryDelays = []time.Duration{6 * time.Second, 15 * time.Second, 30 * time.Second}
 
+// providerOutageRetryDelays 用于连接被拒绝/EOF 等传输层中断。2026-12-28
+// run 81241 实测 Docker Desktop 重启约 3 分 30 秒，本地网关 18720/18700 同时
+// 短暂消失；原来的 51 秒窗口结束后任务被标 failed，已积累 39~104 轮的上下文
+// 被迫重启。把传输层恢复窗口扩到 6+15+30+60+150=261 秒，先原地等网关回来，
+// 超过窗口再交给 autopilot 队列退避；429/5xx 仍使用较短的 providerRetryDelays。
+var providerOutageRetryDelays = []time.Duration{6 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second, 150 * time.Second}
+
+// isTransportOutage 判断错误是否属于连接被拒绝、连接被断开或空响应等传输层
+// 中断（典型场景是本地模型网关/Docker Desktop 重启），这类故障恢复通常慢于
+// 限流峰值，值得使用更长的原地重试窗口。
+func isTransportOutage(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, sig := range []string{
+		"connection refused", "actively refused", "connectex",
+		"no connection could be made", "use of closed network connection",
+		"dial tcp", "connection reset", "econnreset", "broken pipe",
+	} {
+		if strings.Contains(msg, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// retryDelaysForError 为本次模型调用选择原地重试节奏：传输层中断用较长窗口，
+// 其余繁忙/5xx 保持短窗口，避免限流场景无谓地等待数分钟。
+func retryDelaysForError(err error) []time.Duration {
+	if isTransportOutage(err) {
+		return providerOutageRetryDelays
+	}
+	return providerRetryDelays
+}
+
 // waitProviderRetry 可在测试中替换为即时返回，避免拖慢单测。
 var waitProviderRetry = func(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
@@ -218,7 +257,8 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 		}
 		res, err := r.complete(ctx, p, opts)
 		res, err = retryReasoning(p, res, err)
-		for attempt, delay := range providerRetryDelays {
+		delays := retryDelaysForError(err)
+		for attempt, delay := range delays {
 			if err == nil || !shouldRetrySameProvider(err, opts.Stream) {
 				break
 			}
@@ -226,7 +266,7 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 				return nil, ctx.Err()
 			}
 			if logf != nil {
-				logf("warn", "端点 %s 瞬时不可用，%s 后本地重试（%d/%d）：%v", p.Name, delay, attempt+1, len(providerRetryDelays), err)
+				logf("warn", "端点 %s 瞬时不可用，%s 后本地重试（%d/%d）：%v", p.Name, delay, attempt+1, len(delays), err)
 			}
 			if waitErr := waitProviderRetry(ctx, delay); waitErr != nil {
 				return nil, waitErr
