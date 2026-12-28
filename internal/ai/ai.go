@@ -517,10 +517,15 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			return finalSummary, stats, ctx.Err()
 		}
 		if workerTurns >= workerLimit && finalSummary == "" && budgetStop == "" {
-			handoff := lastWorkerConclusion(messages)
+			prevHandoffs := r.loadHandoffHistory(task.ID)
+			prevHandoff := ""
+			if len(prevHandoffs) > 0 {
+				prevHandoff = prevHandoffs[len(prevHandoffs)-1]
+			}
+			handoff := selectSubstantiveWorkerHandoff(lastWorkerConclusion(messages), prevHandoff)
 			// v4.6.0 双阶段收尾（对标 Cairn）：worker 到点不直接丢弃上下文，
 			// 先做一次「只总结、不再探索」的 conclude 请求，再交给下一个 worker。
-			// 预算不足时跳过，退回最后一段 assistant 文本。
+			// 预算不足时跳过，退回上一份有效交接，而不是任意计划性散文。
 			canConclude := (requestBudget <= 0 || modelRequests < requestBudget) &&
 				(tokenBudget <= 0 || stats.TotalTokens < tokenBudget) &&
 				(timeBudget <= 0 || time.Since(startedAI) < timeBudget)
@@ -530,6 +535,9 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 					handoff = text
 					logf("ai", "Worker #%d 收尾 conclude 完成（%d 字），再重置交接", workerNo, len([]rune(text)))
 				}
+			}
+			if strings.TrimSpace(handoff) == "" && prevHandoff != "" {
+				handoff = prevHandoff
 			}
 			fresh := r.rebuildWorkerSituation(project, task, comp, challenge)
 			if strings.TrimSpace(handoff) != "" {
@@ -1076,6 +1084,10 @@ func (r *Runner) concludeWorker(ctx context.Context, messages []ChatMessage, log
 	}
 	if isWorkerHandoffPlaceholder(text) {
 		logf("warn", "Worker 收尾 conclude 返回了内容审核占位文本，丢弃该交接并退回上一份有效记录")
+		return "", false
+	}
+	if !isSubstantiveWorkerHandoff(text) {
+		logf("warn", "Worker 收尾 conclude 缺少已确认事实/已排除/推断/下一步中的多数信息（%d 字），丢弃该交接并沿用上一份有效记录", len([]rune(text)))
 		return "", false
 	}
 	return text, true

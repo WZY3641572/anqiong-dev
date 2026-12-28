@@ -10,11 +10,58 @@ import (
 
 var workerHandoffRefusalRE = regexp.MustCompile(`(?i)(涉嫌违反.{0,24}(规范|community_guidelines)|豆包使用规范|反馈与举报|content policy|violates? our (policy|guidelines)|cannot assist with that)`)
 
+// A worker handoff is the only structured state carried across context resets.
+// Models occasionally return a one-paragraph plan ("I will continue ...") when
+// conclude is interrupted by moderation/transport retries. Such text is not a
+// placeholder, but it lacks confirmed facts, exclusions, inference and next
+// actions. Persisting it as the latest handoff demotes a useful previous
+// handoff to the shorter background window and makes the next worker redo
+// enumeration. Require at least three of the four handoff dimensions before a
+// real handoff is stored or injected.
+var (
+	workerHandoffFactRE      = regexp.MustCompile(`(?i)(已确认|确认事实|关键事实|事实[：:]|confirmed|facts?\b)`)
+	workerHandoffExcludedRE  = regexp.MustCompile(`(?i)(已排除|已试无效|尝试(?:过)?无效|死路|排除[：:]|无效路径|excluded|dead\s*end|tried\s+without)`)
+	workerHandoffInferenceRE = regexp.MustCompile(`(?i)(推断|推测|未验证|假设|inferred|hypothes|unverified)`)
+	workerHandoffNextStepRE  = regexp.MustCompile(`(?i)(下一步|下一优先|接下来|最优先|优先动作|优先验证|继续(?:尝试|验证|读取|执行|测试|探测)|next\s*(?:step|action)|priorit)`)
+)
+
 // isWorkerHandoffPlaceholder rejects moderation/refusal placeholders that some
 // upstream gateways return as ordinary assistant text. They carry no CTF state
 // and must never be injected into the next worker as if they were progress.
 func isWorkerHandoffPlaceholder(text string) bool {
 	return workerHandoffRefusalRE.MatchString(strings.TrimSpace(text))
+}
+
+func isSubstantiveWorkerHandoff(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" || isWorkerHandoffPlaceholder(text) || len([]rune(text)) < 24 {
+		return false
+	}
+	sections := 0
+	for _, re := range []*regexp.Regexp{
+		workerHandoffFactRE,
+		workerHandoffExcludedRE,
+		workerHandoffInferenceRE,
+		workerHandoffNextStepRE,
+	} {
+		if re.MatchString(text) {
+			sections++
+		}
+	}
+	return sections >= 3
+}
+
+// selectSubstantiveWorkerHandoff keeps the latest valid handoff. If a model's
+// last prose or conclude result is plan-only, retain the previous structured
+// handoff instead of overwriting it with a low-information summary.
+func selectSubstantiveWorkerHandoff(candidate, previous string) string {
+	if isSubstantiveWorkerHandoff(candidate) {
+		return strings.TrimSpace(candidate)
+	}
+	if isSubstantiveWorkerHandoff(previous) {
+		return strings.TrimSpace(previous)
+	}
+	return ""
 }
 
 // Long challenge runs reset the worker context every few turns. The brief is
@@ -65,7 +112,7 @@ func (r *Runner) loadHandoffHistory(taskID string) []string {
 	}
 	filtered := out[:0]
 	for _, item := range out {
-		if strings.TrimSpace(item) == "" || isWorkerHandoffPlaceholder(item) {
+		if strings.TrimSpace(item) == "" || isWorkerHandoffPlaceholder(item) || !isSubstantiveWorkerHandoff(item) {
 			continue
 		}
 		filtered = append(filtered, item)
@@ -87,7 +134,7 @@ func (r *Runner) saveHandoffHistory(taskID string, items []string) {
 
 func (r *Runner) recordWorkerHandoff(taskID, text string) {
 	text = strings.TrimSpace(text)
-	if text == "" || isWorkerHandoffPlaceholder(text) {
+	if text == "" || isWorkerHandoffPlaceholder(text) || !isSubstantiveWorkerHandoff(text) {
 		return
 	}
 	items := r.loadHandoffHistory(taskID)

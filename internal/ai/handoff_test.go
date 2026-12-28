@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -42,26 +43,62 @@ func TestWorkerHandoffHistoryPersistsAndCaps(t *testing.T) {
 	defer st.Close()
 	r := &Runner{st: st}
 	for i := 1; i <= 5; i++ {
-		r.recordWorkerHandoff("t1", "handoff-"+string(rune('0'+i)))
+		r.recordWorkerHandoff("t1", fmt.Sprintf("1) 已确认事实：R%d 回显命中；2) 已排除：旧路径；3) 推断：剩余 flag 在文件系统；4) 下一步：读取 /tmp/f%d。", i, i))
 	}
 	items := r.loadHandoffHistory("t1")
 	if len(items) != handoffHistoryStoreLimit {
 		t.Fatalf("history len = %d, want %d", len(items), handoffHistoryStoreLimit)
 	}
-	if items[0] != "handoff-2" || items[len(items)-1] != "handoff-5" {
+	if !strings.Contains(items[0], "R2") || !strings.Contains(items[len(items)-1], "R5") {
 		t.Fatalf("unexpected history window: %v", items)
 	}
-	out := r.renderEarlierHandoffs("t1", "handoff-5")
-	if !strings.Contains(out, "handoff-4") || !strings.Contains(out, "handoff-3") {
+	out := r.renderEarlierHandoffs("t1", items[len(items)-1])
+	if !strings.Contains(out, "R4") || !strings.Contains(out, "R3") {
 		t.Fatalf("earlier handoffs missing: %q", out)
 	}
-	if strings.Contains(out, "handoff-5") || strings.Contains(out, "handoff-2") {
+	if strings.Contains(out, "R5") || strings.Contains(out, "R2") {
 		t.Fatalf("should exclude current and older-than-two entries: %q", out)
 	}
 	// Identical consecutive handoff is not stored twice.
-	r.recordWorkerHandoff("t1", "handoff-5")
+	r.recordWorkerHandoff("t1", items[len(items)-1])
 	if got := len(r.loadHandoffHistory("t1")); got != handoffHistoryStoreLimit {
 		t.Fatalf("duplicate handoff was stored again: len=%d", got)
+	}
+}
+
+func TestWorkerHandoffRejectsPlanOnlyAndKeepsPrevious(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	r := &Runner{st: st}
+	valid := "1) 已确认事实：R32390 数据库为 blog_admin_db；2) 已排除：editors_choice 只有短文本；3) 推断：剩余 flag 在 logs 表；4) 下一步：继续分段枚举 logs。"
+	plan := "149 的配置接口已确认没有可用的信息泄漏路径。接下来我继续使用 150 的报错型 SQL 注入，分段补全完整表清单（从偏移 31 开始），以便找到尚未检查过的表。"
+	if isSubstantiveWorkerHandoff(plan) {
+		t.Fatal("plan-only prose must not be treated as a structured handoff")
+	}
+	r.recordWorkerHandoff("t4", valid)
+	r.recordWorkerHandoff("t4", plan)
+	items := r.loadHandoffHistory("t4")
+	if len(items) != 1 || items[0] != valid {
+		t.Fatalf("plan-only handoff must not overwrite valid history: %v", items)
+	}
+	if got := selectSubstantiveWorkerHandoff(plan, valid); got != valid {
+		t.Fatalf("fallback should retain previous valid handoff, got %q", got)
+	}
+	if got := selectSubstantiveWorkerHandoff(valid, plan); got != valid {
+		t.Fatalf("valid candidate should win over invalid previous, got %q", got)
+	}
+	if got := selectSubstantiveWorkerHandoff(plan, ""); got != "" {
+		t.Fatalf("no valid handoff should not invent one, got %q", got)
+	}
+	// Simulate already-persisted low-quality history: loaders ignore it without
+	// mutating the user's stored settings.
+	r.saveHandoffHistory("t5", []string{valid, plan})
+	if items := r.loadHandoffHistory("t5"); len(items) != 1 || items[0] != valid {
+		t.Fatalf("legacy plan-only handoff leaked into prompt history: %v", items)
 	}
 }
 
