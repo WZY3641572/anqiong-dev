@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -227,6 +228,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	}
 	active := map[string]*job{}
 	partialRetries := map[string]int{}
+	partialBest := map[string]int{}
 	attempted := 0
 	consecutiveStartFails := 0
 	var backpressureUntil time.Time
@@ -410,6 +412,10 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				outageLevel = 0
 			}
 			latest, _ := s.st.GetChallenge(j.ch.ID)
+			if latest != nil && latest.AcceptedFlags > partialBest[j.ch.ID] {
+				partialBest[j.ch.ID] = latest.AcceptedFlags
+				partialRetries[j.ch.ID] = 0 // 每多拿到一个 flag 重置续跑额度
+			}
 			if latest != nil && latest.Status == model.ChallengeSolved {
 				outageLevel = 0
 				s.incAutoDone(state)
@@ -433,13 +439,14 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			}
 			// 多 flag 题只拿到部分 flag 时，容器内往往还有未提交的 flag。
 			// 关闭容器等于把剩余 flag 丢掉；保留容器重新排队，让新任务带着
-			// 已提交进度继续找剩余 flag。每个 challenge 在一次 autopilot 运行里
-			// 最多续跑 1 次——旧实现用 task ID 做 key，每次新任务都会获得新的
-			// 续跑额度；2026-12-24 模型配额故障期间据此把 3 道部分 flag 题空转
-			// 了 407 个 0-token 任务（12 个/分钟持续 35 分钟）。
-			if latest != nil && latest.Status != model.ChallengeSolved && latest.FlagCount > 1 &&
-				latest.AcceptedFlags > 0 && latest.AcceptedFlags < latest.FlagCount &&
-				partialRetries[j.ch.ID] < 1 && (remaining <= 0 || remainingNow() > 6*time.Minute) {
+			// 已提交进度继续找剩余 flag。每个 challenge 在两次新增 flag 之间
+			// 最多续跑 2 次（新增 flag 会重置额度），并跳过 0 token/0 轮的
+			// 空失败任务，避免旧模型故障型空转；对 pace-19/20/21 这类
+			// 2/3 或 1/3 的题给足临门一脚的上下文接续机会。
+			productive := taskNow != nil && (taskNow.TokensTotal > 0 || taskNow.AITurns > 0)
+			if latest != nil && latest.Status != model.ChallengeSolved && productive &&
+				latest.FlagCount > 1 && latest.AcceptedFlags > 0 && latest.AcceptedFlags < latest.FlagCount &&
+				partialRetries[j.ch.ID] < 2 && (remaining <= 0 || remainingNow() > 6*time.Minute) {
 				partialRetries[j.ch.ID]++
 				s.setAutoError(state, fmt.Sprintf("「%s」多 flag 已提交 %d/%d，保留容器续跑寻找剩余 flag", j.ch.Title, latest.AcceptedFlags, latest.FlagCount))
 				delete(active, id)
@@ -574,32 +581,59 @@ func (s *Server) recordCompetitionLesson(compID string, ch *model.CompetitionCha
 	detail = strings.ReplaceAll(detail, "\n", " ")
 	detail = strings.ReplaceAll(detail, "\t", " ")
 	detail = lessonFlagRE.ReplaceAllString(detail, "[flag已隐去]")
-	if len(detail) > 220 {
-		detail = detail[:220] + "…"
+	detail = stripHandoffBoilerplate(detail)
+	// v4.11.0：任务的 AISummary 经常只有引擎样板（预算耗尽/收题），真正可复用
+	// 的事实、排除项和下一步在 task_brief 里。优先把简报中的下一步与关键事实
+	// 提炼进跨题经验和角色长期经验，避免“经验”全是无信息量的失败样板。
+	briefDetail := ""
+	var b taskBriefData
+	if raw := strings.TrimSpace(s.st.GetSetting("task_brief:" + taskID)); raw != "" && json.Unmarshal([]byte(raw), &b) == nil {
+		join := func(items []string, max int) string {
+			parts := make([]string, 0, max)
+			for _, it := range items {
+				it = strings.Join(strings.Fields(lessonFlagRE.ReplaceAllString(it, "[flag已隐去]")), " ")
+				if it != "" {
+					parts = append(parts, clipHandoff(it, 110))
+				}
+				if len(parts) >= max {
+					break
+				}
+			}
+			return strings.Join(parts, "；")
+		}
+		if solved {
+			if f := join(b.Facts, 2); f != "" {
+				briefDetail = "成功事实：" + f
+			}
+		} else {
+			if n := join(b.Next, 2); n != "" {
+				briefDetail = "下一步：" + n
+			} else if e := join(append(append([]string{}, b.Excluded...), b.DeadEnds...), 2); e != "" {
+				briefDetail = "已排除：" + e
+			}
+		}
+	}
+	if solved {
+		if briefDetail != "" {
+			detail = briefDetail
+		}
+	} else if briefDetail != "" {
+		if detail == "" {
+			detail = briefDetail
+		} else if len([]rune(detail)) < 40 {
+			detail = detail + "；" + briefDetail
+		} else if !strings.Contains(detail, "下一步") {
+			detail = briefDetail + "；" + detail
+		}
+	}
+	if len([]rune(detail)) > 220 {
+		detail = string([]rune(detail)[:220]) + "…"
 	}
 	if detail == "" {
 		if solved {
 			detail = "flag 提交成功（任务未留存结论）"
 		} else {
 			detail = "未产出一句话结论"
-		}
-	}
-	if !solved {
-		// Drop the engine's boilerplate stop reasons; they carry no reuse value.
-		for _, noise := range []string{
-			"连续 4 次重复同一个动作且没有新增证据，已停止该路径；建议人工换攻击面或补充前置能力。",
-			"连续 10 轮工具调用没有产生新的证据，已停止该路径；建议人工换攻击面或补充前置能力。",
-			"已轮换全部攻击面且无新增证据，收题；建议人工补充前置能力。",
-			"连续重复同一动作且无新证据，已轮换全部攻击面，收题；建议人工补充前置能力。",
-			"连续 40 轮工具调用没有产生新的证据，已收题；建议人工换攻击面或补充前置能力。",
-			"已达到模型请求预算",
-			"已达到 token 预算",
-			"已达到时间预算",
-		} {
-			detail = strings.TrimSpace(strings.Replace(detail, noise, "", 1))
-		}
-		if detail == "" {
-			detail = "预算耗尽或重复动作止损，未拿到 flag"
 		}
 	}
 	category := strings.TrimSpace(ch.Category)
@@ -627,4 +661,20 @@ func (s *Server) recordCompetitionLesson(compID string, ch *model.CompetitionCha
 		lines = lines[len(lines)-12:]
 	}
 	_ = s.st.SetSetting(key, strings.Join(lines, "\n"))
+
+	// 自动把本轮可复用经验沉淀到角色节点的 EXPERIENCE.md（与主动维护共用
+	// 1600 字上限与脱敏逻辑），让下一题/下一轮即使 worker 忘记写记忆也能变强。
+	if s.cfg != nil && strings.TrimSpace(s.cfg.DataDir) != "" {
+		role := "pentest_solver"
+		if comp, err := s.st.GetCompetition(compID); err == nil && comp != nil {
+			text := strings.ToLower(comp.Name + " " + comp.GuideText)
+			for _, kw := range []string{"ctf", "tsec", "pace", "xbow", "cybench", "cve-bench", "juice"} {
+				if strings.Contains(text, kw) {
+					role = "ctf_solver"
+					break
+				}
+			}
+		}
+		_ = ai.AppendRoleExperience(s.cfg.DataDir, "competition_"+compID, role, fmt.Sprintf("- [%s] %s（%s）：%s", category, ch.Title, mark, detail))
+	}
 }

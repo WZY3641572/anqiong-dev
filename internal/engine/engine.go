@@ -751,6 +751,15 @@ func (m *Manager) run(taskID string) {
 					finish(model.TaskFailed, "模型服务暂不可用，保留容器等待调度层退避重试", ai.ModelUnavailableMarker+": "+err.Error())
 					return
 				}
+				if baseCtx.Err() != nil {
+					finish(model.TaskStopped, "任务已停止或超时", err.Error())
+					return
+				}
+				// 非端点不可用的 AI 错误也不能伪装成 done：旧版继续生成报告并
+				// TaskDone，autopilot 会误以为一轮解题正常结束，立刻新开任务
+				// 从零重扫。明确标记 failed 并带上错误，让调度层记录问题/续跑。
+				finish(model.TaskFailed, "AI 研判失败，等待下一轮接手", "AI 研判失败: "+err.Error())
+				return
 			} else if strings.TrimSpace(summary) != "" {
 				_ = m.st.SetTaskAISummary(taskID, summary)
 				logf("ai", "AI 研判完成，已生成分析结论")

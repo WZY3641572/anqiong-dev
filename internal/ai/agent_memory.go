@@ -184,6 +184,46 @@ func compactAgentMemory(content string, limit int) (string, bool) {
 	return strings.Join(kept, "\n"), true
 }
 
+// AppendRoleExperience 把任务结果自动沉淀到指定角色节点的 EXPERIENCE.md，
+// 与 Agent 主动调用 update_agent_memory 写入的记忆共用同一文件与字数上限。
+// 这样即使 worker 在预算耗尽前忘记更新记忆，下一轮任务仍能继承已验证路径、
+// 死路和下一步假设，形成跨任务/跨重启的可控经验累积。
+func AppendRoleExperience(dataDir, scope, role, entry string) error {
+	dataDir = strings.TrimSpace(dataDir)
+	entry = sanitizeAgentMemory(entry)
+	if dataDir == "" || entry == "" {
+		return nil
+	}
+	role = normalizeRoleID(role)
+	if role == "" || role == "evidence_verifier" {
+		role = "ctf_solver"
+	}
+	scope = safeID(scope)
+	dir := filepath.Join(dataDir, "agent-memory", scope, safeID(role))
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	target := filepath.Join(dir, agentExperienceMemoryFile)
+	existing := ""
+	if raw, err := os.ReadFile(target); err == nil {
+		existing = strings.TrimSpace(string(raw))
+	}
+	combined := entry
+	if existing != "" {
+		combined = existing + "\n" + entry
+	}
+	compacted, _ := compactAgentMemory(combined, agentExperienceMemoryMaxRunes)
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, []byte(compacted+"\n"), 0o640); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 type agentMemorySnapshot struct {
 	Role            string
 	Scope           string

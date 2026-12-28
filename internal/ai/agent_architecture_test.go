@@ -19,6 +19,12 @@ import (
 )
 
 func TestAgentRolePromptFilesAreEmbedded(t *testing.T) {
+	if ctfPrompt := agentRoleCatalog["ctf_solver"].Prompt; !strings.Contains(ctfPrompt, "多 flag") || !strings.Contains(ctfPrompt, "首个 flag 被接受后不要收尾") {
+		t.Fatal("ctf_solver prompt must carry multi-flag continuation guidance")
+	}
+	if !strings.Contains(competitionContractText, "多 flag 计分题") || !strings.Contains(competitionContractText, "update_brief") {
+		t.Fatal("competition contract must carry multi-flag and handoff guidance")
+	}
 	if !strings.Contains(sharedPromptText, "update_agent_memory") {
 		t.Fatal("shared prompt must describe role memory protocol")
 	}
@@ -124,6 +130,31 @@ func TestAgentMemoryBoundedAndRedacted(t *testing.T) {
 	block := r.agentMemoryPromptBlock(task, "ctf_solver")
 	if !strings.Contains(block, "EXPERIENCE.md 经验") || !strings.Contains(block, "TOOLS.md 工具清单") {
 		t.Fatalf("memory block missing sections: %s", block)
+	}
+}
+
+func TestAppendRoleExperienceRedactsAndStaysBounded(t *testing.T) {
+	dir := t.TempDir()
+	entry := "- [pace-19] 下一步：用已得会话访问 /admin/export；flag{donotpersist}；Authorization: Bearer secret-token-123"
+	for i := 0; i < 20; i++ {
+		if err := AppendRoleExperience(dir, "competition_c1", "ctf_solver", entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "agent-memory", "competition_c1", "ctf_solver", "EXPERIENCE.md")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "donotpersist") || strings.Contains(text, "secret-token-123") {
+		t.Fatalf("auto experience leaked secret: %s", text)
+	}
+	if len([]rune(strings.TrimSpace(text))) > agentExperienceMemoryMaxRunes {
+		t.Fatalf("auto experience exceeded cap: %d", len([]rune(strings.TrimSpace(text))))
+	}
+	if !strings.Contains(text, "下一步") || !strings.Contains(text, "已脱敏") {
+		t.Fatalf("auto experience missing expected content: %s", text)
 	}
 }
 
