@@ -138,6 +138,35 @@ func addAIUsage(stats *aiTaskStats, result *ChatResult) {
 	stats.TotalTokens += result.TotalTokens
 }
 
+// taskStepLimits returns local loop ceilings. In unlimited competition mode
+// both values are 0, meaning no local cap: the remaining contest time and the
+// platform container lifetime are the only stop conditions. Long-running
+// multi-flag tasks must not be cut off by an arbitrary turn/tool counter.
+func taskStepLimits(hasChallenge, unlimited bool) (maxTurns, maxToolCalls int) {
+	maxTurns, maxToolCalls = 14, 36
+	if hasChallenge {
+		maxTurns, maxToolCalls = 200, 400
+	}
+	if unlimited {
+		return 0, 0
+	}
+	return maxTurns, maxToolCalls
+}
+
+// decideTextOnlyContinuation handles a solver model that emits prose instead
+// of tool calls while the challenge is still unsolved. In unlimited mode the
+// harness never lets a couple of prose replies terminate the task; otherwise a
+// finite-budget task gets two consecutive nudges before allowing the summary.
+func decideTextOnlyContinuation(hasChallenge bool, challengeID, challengeStatus string, noSubmit, unlimited bool, consecutive int) (bool, int) {
+	if !hasChallenge || challengeID == "" || noSubmit || challengeStatus == model.ChallengeSolved {
+		return false, consecutive
+	}
+	if unlimited || consecutive < 2 {
+		return true, consecutive + 1
+	}
+	return false, consecutive
+}
+
 var volatileFingerprintRE = regexp.MustCompile(`(?i)(csrf|nonce|session[_-]?id|request[_-]?id|timestamp|expires|_token)`)
 
 // evidenceFingerprint keeps only the stable part of a tool response. A second
@@ -336,19 +365,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	baseSystem := messages[0].Content
 	var finalSummary string
 	turns := 0
-	maxTurns := 14
-	maxToolCalls := 36
-	// 赛事任务不再用固定 14 轮当上限：预算足够时允许长程链式验证。
-	if challenge != nil {
-		maxTurns = 200
-		maxToolCalls = 400
-	}
-	if task.Options.UnlimitedBudget {
-		// 本周实验模式：token/请求不设硬上限，轮次与工具调用只保留一个很高的
-		// 安全天花板，真正约束来自单题时间上限与平台容器寿命。
-		maxTurns = 600
-		maxToolCalls = 1600
-	}
+	maxTurns, maxToolCalls := taskStepLimits(challenge != nil, task.Options.UnlimitedBudget)
 	tokenBudget := task.Options.TokenBudget
 	timeBudget := time.Duration(task.Options.TimeBudgetSeconds) * time.Second
 	requestBudget := task.Options.MaxModelRequests
@@ -398,7 +415,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	workerNo := 1
 	aiFails := 0
 	prematureStops := 0
-	for turns < maxTurns {
+	for maxTurns <= 0 || turns < maxTurns {
 		if ctx.Err() != nil {
 			return finalSummary, stats, ctx.Err()
 		}
@@ -551,20 +568,26 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		msg := result.Message
 		messages = append(messages, msg)
 		if len(msg.ToolCalls) == 0 {
-			// 竞赛/CTF 场景下模型不该用一段文字提前收题：只要本题尚未 solved
-			// 且预算尚在，就把文字结论当作“想收尾”而不是结束，最多纠偏 2 次。
-			if challenge != nil && task.Options.ChallengeID != "" && prematureStops < 2 && !submitDisabled() {
-				if chNow, _ := r.st.GetChallenge(task.Options.ChallengeID); chNow != nil && chNow.Status != model.ChallengeSolved {
-					prematureStops++
-					logf("warn", "模型未调用工具输出结论但本题尚未完成，注入继续解题指令（第 %d 次）", prematureStops)
-					messages = append(messages, ChatMessage{Role: "user", Content: "【继续解题】你还没有提交本题所需的全部 flag，不要用文字结论收尾。立即选择尚未验证的一个攻击面，给出下一批具体工具调用（优先 http_raw/http_request/exec_command），拿到疑似 flag 立即 submit_flag；即使不是 flag{...} 格式也要提交让平台判定。"})
-					workerTurns = 0
-					continue
+			// 竞赛/CTF 场景下模型不该用一段文字提前收题：只要本题尚未 solved，
+			// 就把文字结论当作“想收尾”而不是结束。不限额度模式不设次数上限，
+			// 直到平台判题完成或赛事时间耗尽；有限预算模式保留连续 2 次纠偏。
+			if challenge != nil && task.Options.ChallengeID != "" {
+				if chNow, _ := r.st.GetChallenge(task.Options.ChallengeID); chNow != nil {
+					if keepGoing, next := decideTextOnlyContinuation(true, task.Options.ChallengeID, chNow.Status, submitDisabled(), task.Options.UnlimitedBudget, prematureStops); keepGoing {
+						prematureStops = next
+						logf("warn", "模型未调用工具输出结论但本题尚未完成，注入继续解题指令（连续第 %d 次）", prematureStops)
+						messages = append(messages, ChatMessage{Role: "user", Content: "【继续解题】你还没有提交本题所需的全部 flag，不要用文字结论收尾。立即选择尚未验证的一个攻击面，给出下一批具体工具调用（优先 http_raw/http_request/exec_command），拿到疑似 flag 立即 submit_flag；即使不是 flag{...} 格式也要提交让平台判定。"})
+						workerTurns = 0
+						continue
+					}
 				}
 			}
 			finalSummary = strings.TrimSpace(msg.Content)
 			break
 		}
+		// Any concrete tool call means the worker is exploring again; only
+		// consecutive text-only responses should count toward finite-mode stop.
+		prematureStops = 0
 		// turnNotes 收集本回合要追加的提示，等所有 tool 响应写完后统一追加。
 		// 直接插在 tool 响应之间会破坏 tool_call 配对，部分 endpoint 直接返回 400。
 		guard.beginTurn()
@@ -608,7 +631,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		for _, call := range msg.ToolCalls {
 			toolCalls++
 			stats.ToolCalls = toolCalls
-			if toolCalls > maxToolCalls {
+			if maxToolCalls > 0 && toolCalls > maxToolCalls {
 				finalSummary = "已达到工具调用上限，停止自主分析。"
 				break
 			}
