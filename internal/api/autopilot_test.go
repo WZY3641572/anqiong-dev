@@ -1,6 +1,42 @@
 package api
 
-import "testing"
+import (
+	"testing"
+
+	"anqiong/internal/model"
+)
+
+func TestPlanPartialFlagFollowup(t *testing.T) {
+	ch := func(status string, accepted, flags int) *model.CompetitionChallenge {
+		return &model.CompetitionChallenge{Status: status, AcceptedFlags: accepted, FlagCount: flags}
+	}
+	cases := []struct {
+		name       string
+		latest     *model.CompetitionChallenge
+		retries    int
+		productive bool
+		remaining  bool
+		want       partialFlagAction
+	}{
+		{"nil challenge", nil, 0, true, true, partialFollowupClose},
+		{"solved", ch(model.ChallengeSolved, 3, 3), 0, true, true, partialFollowupClose},
+		{"unproductive task", ch(model.ChallengeSolving, 1, 3), 0, false, true, partialFollowupClose},
+		{"no remaining time", ch(model.ChallengeSolving, 1, 3), 0, true, false, partialFollowupClose},
+		{"single flag challenge", ch(model.ChallengeSolving, 0, 1), 0, true, true, partialFollowupClose},
+		{"no accepted flag", ch(model.ChallengeSolving, 0, 3), 0, true, true, partialFollowupClose},
+		{"first partial retry", ch(model.ChallengeSolving, 1, 3), 0, true, true, partialFollowupResume},
+		{"second partial retry", ch(model.ChallengeSolving, 1, 3), 1, true, true, partialFollowupResume},
+		{"retry quota exhausted keeps container", ch(model.ChallengeSolving, 1, 3), 2, true, true, partialFollowupDefer},
+		{"imported partial challenge is requeued", ch(model.ChallengeImported, 1, 3), 2, true, true, partialFollowupDefer},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := planPartialFlagFollowup(tc.latest, tc.retries, tc.productive, tc.remaining); got != tc.want {
+				t.Fatalf("planPartialFlagFollowup(...) = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestAutoTaskFinishedRequiresEngineNotRunning(t *testing.T) {
 	cases := []struct {
