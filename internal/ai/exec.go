@@ -170,17 +170,25 @@ func (r *Runner) registerExecTools(reg *Registry, scope *scan.Scope, task *model
 	if task.Options.CompetitionID == "" || r.cfg == nil {
 		return
 	}
-	// Register the schema even when disabled: a model that asks for it gets a
-	// precise explanation instead of silently pretending the capability exists.
-	reg.defs = append(reg.defs, toolDef("exec_command",
-		"在隔离工作区执行受控 shell 命令（仅赛事任务，需服务端开启 ANQIONG_EXEC_ENABLED）。适合运行 curl/nmap/python3/pwntools/sqlmap/ffuf 等。命令首词必须在白名单内；输出最多 64KB，超时默认 30 秒。",
-		map[string]any{
-			"command": map[string]any{"type": "string", "description": "完整 shell 命令"},
-			"timeout": map[string]any{"type": "integer", "description": "秒，5-120，默认 30"},
-			"cwd":     map[string]any{"type": "string", "description": "工作区内相对目录，可留空"},
-			"intent_id": map[string]any{"type": "string",
-				"description": "本任务已有 Planner 意图时必填；先 start_intent"},
-		}, []string{"command"}))
+	// A tool schema advertised to the model is a standing invitation to call it.
+	// Run 81241 (v4.11.8, Windows host without isolation) showed the model
+	// repeatedly calling exec_command even after being told it was disabled:
+	// pace-24 issued the same blocked call 4 times in a row. Keep the handlers
+	// registered for direct/legacy calls (returning the precise disabled error),
+	// but only advertise execution/file schemas when the isolated workspace is
+	// actually enabled. jsfuck_payload and scope_check remain available.
+	execOn := execEnabled()
+	if execOn {
+		reg.defs = append(reg.defs, toolDef("exec_command",
+			"在隔离工作区执行受控 shell 命令（仅赛事任务，需服务端开启 ANQIONG_EXEC_ENABLED=true）。适合运行 curl/nmap/python3/pwntools/sqlmap/ffuf 等。命令首词必须在白名单内；输出最多 64KB，超时默认 30 秒。",
+			map[string]any{
+				"command": map[string]any{"type": "string", "description": "完整 shell 命令"},
+				"timeout": map[string]any{"type": "integer", "description": "秒，5-120，默认 30"},
+				"cwd":     map[string]any{"type": "string", "description": "工作区内相对目录，可留空"},
+				"intent_id": map[string]any{"type": "string",
+					"description": "本任务已有 Planner 意图时必填；先 start_intent"},
+			}, []string{"command"}))
+	}
 	reg.handlers["exec_command"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
 			Command  string `json:"command"`
@@ -267,11 +275,13 @@ func (r *Runner) registerExecTools(reg *Registry, scope *scan.Scope, task *model
 		return jsfuckAlertXSS, false, ""
 	}
 
-	reg.defs = append(reg.defs, toolDef("read_file",
-		"读取赛事任务工作区内的文本/二进制文件（最大 512KB），返回内容；二进制以 base64 返回。",
-		map[string]any{"path": map[string]any{"type": "string", "description": "工作区相对路径"},
-			"intent_id": map[string]any{"type": "string"}},
-		[]string{"path"}))
+	if execOn {
+		reg.defs = append(reg.defs, toolDef("read_file",
+			"读取赛事任务工作区内的文本/二进制文件（最大 512KB），返回内容；二进制以 base64 返回。",
+			map[string]any{"path": map[string]any{"type": "string", "description": "工作区相对路径"},
+				"intent_id": map[string]any{"type": "string"}},
+			[]string{"path"}))
+	}
 	reg.handlers["read_file"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
 			Path string `json:"path"`
@@ -299,14 +309,16 @@ func (r *Runner) registerExecTools(reg *Registry, scope *scan.Scope, task *model
 		return "BASE64\n" + base64.StdEncoding.EncodeToString(data), false, ""
 	}
 
-	reg.defs = append(reg.defs, toolDef("write_file",
-		"写入赛事任务工作区文件（最大 1MB），用于生成 POC、字典、上传载荷。支持 text 或 base64 编码。",
-		map[string]any{
-			"path":      map[string]any{"type": "string", "description": "工作区相对路径"},
-			"content":   map[string]any{"type": "string"},
-			"encoding":  map[string]any{"type": "string", "enum": []string{"text", "base64"}},
-			"intent_id": map[string]any{"type": "string"},
-		}, []string{"path", "content"}))
+	if execOn {
+		reg.defs = append(reg.defs, toolDef("write_file",
+			"写入赛事任务工作区文件（最大 1MB），用于生成 POC、字典、上传载荷。支持 text 或 base64 编码。",
+			map[string]any{
+				"path":      map[string]any{"type": "string", "description": "工作区相对路径"},
+				"content":   map[string]any{"type": "string"},
+				"encoding":  map[string]any{"type": "string", "enum": []string{"text", "base64"}},
+				"intent_id": map[string]any{"type": "string"},
+			}, []string{"path", "content"}))
+	}
 	reg.handlers["write_file"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
 			Path     string `json:"path"`

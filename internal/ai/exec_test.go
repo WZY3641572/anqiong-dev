@@ -72,3 +72,51 @@ func TestExecDisabledByDefault(t *testing.T) {
 		t.Fatalf("expected disabled error, got %q", out)
 	}
 }
+
+func execDefNames(reg *Registry) map[string]bool {
+	names := map[string]bool{}
+	for _, def := range reg.Definitions() {
+		fn, _ := def["function"].(map[string]any)
+		if name, _ := fn["name"].(string); name != "" {
+			names[name] = true
+		}
+	}
+	return names
+}
+
+func TestExecToolsHiddenFromModelWhenDisabled(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	r := &Runner{cfg: &config.Config{DataDir: dir}, st: st, hub: events.NewHub()}
+	task := &model.Task{ID: "t-hidden", Options: model.TaskOptions{CompetitionID: "c1"}}
+
+	t.Setenv("ANQIONG_EXEC_ENABLED", "")
+	disabled := &Registry{handlers: map[string]toolHandler{}}
+	r.registerExecTools(disabled, nil, task, func(string) error { return nil }, func(string, string, ...any) {})
+	names := execDefNames(disabled)
+	for _, name := range []string{"exec_command", "read_file", "write_file"} {
+		if names[name] {
+			t.Fatalf("disabled tool %q must not be advertised to the model", name)
+		}
+		if _, ok := disabled.handlers[name]; !ok {
+			t.Fatalf("disabled tool %q handler should stay registered for a precise direct-call error", name)
+		}
+	}
+	if !names["jsfuck_payload"] || !names["scope_check"] {
+		t.Fatalf("non-exec competition tools must remain advertised: %v", names)
+	}
+
+	t.Setenv("ANQIONG_EXEC_ENABLED", "1")
+	enabled := &Registry{handlers: map[string]toolHandler{}}
+	r.registerExecTools(enabled, nil, task, func(string) error { return nil }, func(string, string, ...any) {})
+	names = execDefNames(enabled)
+	for _, name := range []string{"exec_command", "read_file", "write_file"} {
+		if !names[name] {
+			t.Fatalf("enabled tool %q should be advertised", name)
+		}
+	}
+}

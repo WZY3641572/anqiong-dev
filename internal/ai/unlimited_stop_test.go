@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"strings"
 	"testing"
 
 	"anqiong/internal/model"
@@ -45,5 +46,25 @@ func TestDecideTextOnlyContinuation(t *testing.T) {
 				t.Fatalf("decideTextOnlyContinuation = (%v,%d), want (%v,%d)", keep, count, tc.wantKeep, tc.wantCount)
 			}
 		})
+	}
+}
+
+func TestTextOnlyContinuationPromptReflectsToolAvailability(t *testing.T) {
+	t.Setenv("ANQIONG_EXEC_ENABLED", "")
+	disabled := textOnlyContinuationPrompt()
+	if !strings.Contains(disabled, "只输出至少一个真实工具调用") || !strings.Contains(disabled, "禁止只输出计划") {
+		t.Fatalf("prompt must demand a real tool call: %q", disabled)
+	}
+	if strings.Contains(disabled, "exec_command") {
+		t.Fatalf("disabled exec_command must not be suggested: %q", disabled)
+	}
+	if !strings.Contains(disabled, "http_raw/http_request") {
+		t.Fatalf("prompt should point at available HTTP tools: %q", disabled)
+	}
+
+	t.Setenv("ANQIONG_EXEC_ENABLED", "1")
+	enabled := textOnlyContinuationPrompt()
+	if !strings.Contains(enabled, "exec_command") {
+		t.Fatalf("enabled exec_command should remain available in the hint: %q", enabled)
 	}
 }

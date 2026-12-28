@@ -153,6 +153,20 @@ func taskStepLimits(hasChallenge, unlimited bool) (maxTurns, maxToolCalls int) {
 	return maxTurns, maxToolCalls
 }
 
+// textOnlyContinuationPrompt builds the nudge sent when the model replies with
+// prose instead of a tool call while the challenge is still incomplete.
+// Run 81241 (v4.11.8) showed two problems with the old fixed prompt: it
+// recommended exec_command on a host where that tool is disabled, and it let
+// the model answer with more prose/planning. Only name tools actually exposed
+// in this process and require a real tool call on the next turn.
+func textOnlyContinuationPrompt() string {
+	actions := "http_raw/http_request/path_scan/port_scan/compute"
+	if execEnabled() {
+		actions += "/exec_command"
+	}
+	return "【继续解题】你还没有提交本题所需的全部 flag，不能用文字结论收尾。下一回合只输出至少一个真实工具调用（tool call），禁止只输出计划、解释或总结。立即选择尚未验证的一个攻击面，优先用 " + actions + " 做最小验证；出现任何疑似 flag 立即 submit_flag；即使不是 flag{...} 格式也要提交让平台判定。"
+}
+
 // decideTextOnlyContinuation handles a solver model that emits prose instead
 // of tool calls while the challenge is still unsolved. In unlimited mode the
 // harness never lets a couple of prose replies terminate the task; otherwise a
@@ -669,7 +683,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 					if keepGoing, next := decideTextOnlyContinuation(true, task.Options.ChallengeID, chNow.Status, submitDisabled(), task.Options.UnlimitedBudget, prematureStops); keepGoing {
 						prematureStops = next
 						logf("warn", "模型未调用工具输出结论但本题尚未完成，注入继续解题指令（连续第 %d 次）", prematureStops)
-						messages = append(messages, ChatMessage{Role: "user", Content: "【继续解题】你还没有提交本题所需的全部 flag，不要用文字结论收尾。立即选择尚未验证的一个攻击面，给出下一批具体工具调用（优先 http_raw/http_request/exec_command），拿到疑似 flag 立即 submit_flag；即使不是 flag{...} 格式也要提交让平台判定。"})
+						messages = append(messages, ChatMessage{Role: "user", Content: textOnlyContinuationPrompt()})
 						workerTurns = 0
 						continue
 					}
