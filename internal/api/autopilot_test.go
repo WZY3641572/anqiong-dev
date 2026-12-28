@@ -38,6 +38,25 @@ func TestPlanPartialFlagFollowup(t *testing.T) {
 	}
 }
 
+func TestPrioritizeReusableChallenges(t *testing.T) {
+	mk := func(title, target string) *model.CompetitionChallenge {
+		return &model.CompetitionChallenge{Title: title, Target: target}
+	}
+	in := []*model.CompetitionChallenge{
+		mk("pace-20", ""),
+		mk("pace-21", "10.0.161.145:80"),
+		mk("pace-22", ""),
+		mk("pace-24", "10.0.161.150:80"),
+	}
+	got := prioritizeReusableChallenges(in)
+	want := []string{"pace-21", "pace-24", "pace-20", "pace-22"}
+	for i, title := range want {
+		if got[i].Title != title {
+			t.Fatalf("queue[%d]=%s want %s (full=%v)", i, got[i].Title, title, got)
+		}
+	}
+}
+
 func TestAutoTaskFinishedRequiresEngineNotRunning(t *testing.T) {
 	cases := []struct {
 		name          string

@@ -184,6 +184,28 @@ func pointsInRange(points, minPoints, maxPoints int) bool {
 	return true
 }
 
+// prioritizeReusableChallenges 把已有目标地址（容器仍 available）的题排到队首。
+// 服务重启/自动解题重启时，平台侧活跃容器数可能仍为 3，但队列前面是尚未启动
+// 的新题；新题调用 /challenges/start 会一直 409 max active，而真正能直接复用
+// 已有容器续跑的部分得分题被挤在后面。稳定分区后先填满可复用容器，再启动新题。
+func prioritizeReusableChallenges(queue []*model.CompetitionChallenge) []*model.CompetitionChallenge {
+	if len(queue) < 2 {
+		return queue
+	}
+	out := make([]*model.CompetitionChallenge, 0, len(queue))
+	for _, ch := range queue {
+		if strings.TrimSpace(ch.Target) != "" {
+			out = append(out, ch)
+		}
+	}
+	for _, ch := range queue {
+		if strings.TrimSpace(ch.Target) == "" {
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
 func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, state *autopilotState, maxChallenges, maxConcurrent int, stopOnFail, retryFailed bool, minPoints, maxPoints int, remaining time.Duration) {
 	defer func() {
 		s.autoMu.Lock()
@@ -222,6 +244,8 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		}
 		queue = append(queue, ch)
 	}
+	// 重启后先复用仍可用的容器，避免新题 409 挡住部分得分续跑。
+	queue = prioritizeReusableChallenges(queue)
 	type job struct {
 		ch   *model.CompetitionChallenge
 		task *model.Task
@@ -231,6 +255,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	partialBest := map[string]int{}
 	attempted := 0
 	consecutiveStartFails := 0
+	slotConflicts := 0
 	var backpressureUntil time.Time
 	// 模型端点整体不可用时进入指数退避：保留题目容器与 solving 状态，等模型
 	// 恢复后再继续。禁止像 12-24 run 75423 那样反复重开 0 token 任务：CodeBuddy
@@ -291,10 +316,14 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				attempted--
 				errMsg := err.Error()
 				if strings.Contains(errMsg, "HTTP 409") || strings.Contains(errMsg, "max active") {
-					// Transient backpressure: an active slot is still closing.
-					// Re-queue at the tail, pause fills briefly, and never let
-					// it count toward the consecutive-failure stop-loss.
+					// 平台活跃容器暂满属于瞬时背压：先试队列下一题，不能直接
+					// return，否则排在新题后面的可复用容器题永远轮不到。
+					attempted--
 					queue = append(queue, ch)
+					slotConflicts++
+					if slotConflicts < len(queue) {
+						continue
+					}
 					backpressureUntil = time.Now().Add(45 * time.Second)
 					s.setAutoError(state, "远端实例名额暂满，45 秒后重试「"+ch.Title+"」")
 					return
@@ -319,6 +348,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				return
 			}
 			consecutiveStartFails = 0
+			slotConflicts = 0
 			active[task.ID] = &job{ch: ch, task: task}
 			s.autoMu.Lock()
 			state.Current = ch.ID
