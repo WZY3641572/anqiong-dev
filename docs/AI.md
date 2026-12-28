@@ -1,5 +1,7 @@
 # AI 接入与对话
 
+> v4.10.0 起执行层升级为三层角色节点架构：赛题派发智能体（`dispatcher.md`）→ 第三层解题手节点（`ctf_solver.md` / `pentest_solver.md` / `blackbox_recon.md`）+ 证据校准手（`evidence_verifier.md`），角色提示词与记忆文件见 `docs/AGENT-ROLES.md`。
+
 黯穹 2.2.0 的 AI 层支持三类协议：
 
 - `openai`：OpenAI 兼容接口（OpenAI、DeepSeek、Moonshot、DashScope、智谱、SiliconFlow、OpenRouter、Groq、Ollama、LM Studio）
