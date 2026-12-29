@@ -863,19 +863,9 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				receiptID = fmt.Sprintf("R%d", attemptID)
 			}
 			// 回执头由 harness 生成，放在不可信边界之外：模型引用结论时可写明回执号。
-			var content string
-			if duplicateResp {
-				content = fmt.Sprintf("【回执 %s · %s · %s】\n[重复动作·已省略重复响应] 本动作与此前调用响应结构一致，没有新证据；完整响应已省略。禁止原样重放，请立即换参数/攻击面，或用 update_brief 记录 dead_end 后再验证新假设。\n",
-					receiptID, callStatus, callDur.Round(time.Millisecond))
-			} else {
-				content = fmt.Sprintf("【回执 %s · %s · %s】\n", receiptID, callStatus, callDur.Round(time.Millisecond)) +
-					wrapUntrusted(compactToolHistory(result))
-				// v4.6.0：不可信输出注入检测（对标 ARTEX/CyberStrikeAI）。命中只告警
-				// 并在同一条工具消息末尾加注记，不改变工具结果本身。
-				if m := detectPromptInjection(result); m != "" {
-					logf("warn", "工具 %s 输出包含疑似指令注入文本：%s", name, m)
-					content += injectionNotice(m)
-				}
+			content, injectionMatch := formatToolResultContent(receiptID, callStatus, callDur, name, result, duplicateResp, suppressedSearch)
+			if injectionMatch != "" {
+				logf("warn", "工具 %s 输出包含疑似指令注入文本：%s", name, injectionMatch)
 			}
 			if done {
 				finalSummary = summary
