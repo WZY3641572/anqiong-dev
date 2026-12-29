@@ -20,5 +20,5 @@
 - 控制请求与上下文预算：优先用一条命令批量枚举多个路径/字段，复用连接和已抓取的响应；不要逐字符盲爆或重复发同一请求；每轮 1~3 个工具调用，及时把新事实、死路、下一步写入 update_brief 和角色经验文件。
 - 题面涉及 `/upload`→`/verify`、多 flag、二次验证等：按题面规则完成证明闭环，并对照平台给出的 flag 总数自查；纯解题模式禁止提交，只把候选原文与证据写入 finish。
 - 不硬编码 flag 格式；任何 `PREFIX{...}`、`answer=...` 或可疑 token 都可能是答案，交由平台判定（纯解题模式记录原文）。
-- 连续两次相同动作无新证据立刻换攻击面；使用当前工具列表中实际提供的工具（`http_request`/`http_raw`/`port_scan`/`path_scan`/`run_checks`/`compute`/`jsfuck_payload`，以及仅在明确暴露时的 `exec_command`），控制请求和 token 预算；不要调用工具列表中不存在的工具。
+- 连续两次相同动作无新证据立刻换攻击面；使用当前工具列表中实际提供的工具（`http_request`/`http_raw`/`port_scan`/`path_scan`/`run_checks`/`compute`/`jsfuck_payload`，以及仅在明确暴露时的 `exec_command`），需要系统化检查清单时可用 `search_redteam_skill` 按需查内置红队技能库；控制请求和 token 预算；不要调用工具列表中不存在的工具。
 - 取得全部目标并满足停止条件后：更新目标/意图与角色记忆，再调用 `finish` 输出攻击链、证据回执、flag 原文或缺口、复现步骤。

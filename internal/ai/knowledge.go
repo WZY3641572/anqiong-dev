@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+
+	"anqiong/internal/pentest"
 )
 
 // knowledgeCorpus is compiled into the binary so retrieval works with no
@@ -218,6 +220,70 @@ func (r *Runner) registerKnowledge(reg *Registry) {
 			}
 			b.WriteString(body)
 		}
+		return b.String(), false, ""
+	}
+}
+
+// registerRedteamSkill exposes the embedded dsh-redteam pentest skill library
+// as a bounded, on-demand retrieval tool. It is registered as a meta tool: it
+// never touches the target, so repeated lookups do not count as attack-surface
+// exhaustion in the rotation loop.
+func (r *Runner) registerRedteamSkill(reg *Registry) {
+	reg.defs = append(reg.defs, toolDef("search_redteam_skill",
+		"按需检索内置红队渗透技能库（dsh-purge-optimized 的 23 个技能：未授权服务利用、目录爆破、凭据攻击、Nuclei 扫描、Web 指纹、代理/隧道、横向移动、WebShell 等）。卡住、需要系统化检查清单或不确定某类暴露服务怎么验证时调用；默认只返回 1 个最相关技能、最多 2 个，省上下文。只采用当前工具列表可执行的步骤，忽略文档里未安装的工具路径，不硬编码 flag 格式。",
+		map[string]any{
+			"query": map[string]any{"type": "string", "description": "技术点或服务名，如「Redis 未授权」「Tomcat 管理台」「目录爆破 备份」"},
+			"top_k": map[string]any{"type": "integer", "description": "返回技能数，默认 1，最大 2"},
+		}, []string{"query"}))
+	reg.handlers["search_redteam_skill"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
+		var in struct {
+			Query string `json:"query"`
+			TopK  int    `json:"top_k"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "ERROR: 参数解析失败: " + err.Error(), false, ""
+		}
+		if strings.TrimSpace(in.Query) == "" {
+			return "红队技能库未命中（query 为空）。请给出具体服务/组件/动作关键词，如「Redis 未授权」「nuclei 模板」「目录爆破」「隧道」。", false, ""
+		}
+		topK := in.TopK
+		if topK <= 0 {
+			topK = 1
+		}
+		if topK > 2 {
+			topK = 2
+		}
+		skills := pentest.SearchSkills(in.Query, topK, "")
+		if len(skills) == 0 {
+			return fmt.Sprintf("红队技能库未命中（query=%q）。可换更具体的服务/组件/动作关键词，如「Redis 未授权」「nuclei 模板」「目录爆破」「隧道」；或直接探测目标。", in.Query), false, ""
+		}
+		var b strings.Builder
+		for i, sk := range skills {
+			if i > 0 {
+				b.WriteString("\n\n")
+			}
+			b.WriteString("### ")
+			b.WriteString(sk.Name)
+			if sk.Role != "" {
+				b.WriteString(" [")
+				b.WriteString(sk.Role)
+				b.WriteString("]")
+			}
+			b.WriteString("\n")
+			if sk.WhenToUse != "" {
+				b.WriteString("适用：")
+				b.WriteString(sk.WhenToUse)
+				b.WriteString("\n")
+			}
+			body := sk.Body
+			if len([]rune(body)) > 1600 {
+				body = string([]rune(body)[:1600]) + "…"
+			}
+			b.WriteString(body)
+		}
+		b.WriteString("\n\n【")
+		b.WriteString(pentest.SkillSourceNote)
+		b.WriteString("】")
 		return b.String(), false, ""
 	}
 }

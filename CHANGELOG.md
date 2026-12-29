@@ -1,5 +1,12 @@
 # 更新日志
 
+## 4.12.1（2026-12-29）
+
+- **内置红队渗透插件 `dsh-redteam`**：迁入 `dsh-purge-optimized` 1.1.91-opt.3 的 23 个红队技能文档，覆盖主动扫描、Web 指纹、目录爆破、凭据攻击、未授权服务利用、Nuclei 扫描、代理/隧道、横向移动、WebShell 等主题；保留上游 `HunYiSage/dsh-purge` 与本分支 `lzzzz666888/dsh-purge-optimized` 的 Apache-2.0 署名与 LICENSE/NOTICE。
+- **插件与技能 API**：新增 `GET /api/pentest/plugins`、`GET /api/pentest/skills?q=&role=&limit=`、`GET /api/pentest/skills/{name}`；`/api/meta/checks` 同步返回已安装插件摘要，任务创建页无需改动即可感知插件存在。
+- **AI 按需加载工具**：新增 `search_redteam_skill`，按关键词从内嵌技能库召回最相关的 1~2 个技能（默认 1 个、正文截断 1600 字），注入来源与工具适配说明；只作为方法论参考，必须使用当前会话真实提供的工具并遵守授权范围、请求预算和禁用写死 flag 格式规则。该工具属于元操作，不计入重复动作轮换。
+- **验证**：新增技能库完整性/检索排序/角色过滤测试、AI 工具注册与边界测试；`go test ./internal/pentest ./internal/ai ./internal/api -count=1` 通过。
+
 ## 3.4.0（2026-12-10）
 
 这一版基于 TSecBench `task_20261226ak09qitz` 的实跑复盘：6 道 300 分题只解出 1 道，另外 5 道合计烧掉约 300 万 token，且单题前 2–3 分钟完全花在已知端口的全量扫描上。核心变化是**把预算花在漏洞类上，而不是扫描和重复请求上**。

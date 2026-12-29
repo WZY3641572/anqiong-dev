@@ -1066,6 +1066,7 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 	// top of the leaderboard from the middle; both are stateless and safe to
 	// expose on every task.
 	r.registerKnowledge(reg)
+	r.registerRedteamSkill(reg)
 	r.registerCompute(reg)
 	if len(budget) > 0 && budget[0] != nil {
 		registerBudgetTool(reg, task, budget[0], logf)

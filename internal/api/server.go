@@ -21,6 +21,7 @@ import (
 	"anqiong/internal/events"
 	"anqiong/internal/lab"
 	"anqiong/internal/model"
+	"anqiong/internal/pentest"
 	"anqiong/internal/store"
 )
 
@@ -86,6 +87,9 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/account/password", s.auth(s.handleChangePassword))
 	m.HandleFunc("GET /api/stats", s.auth(s.handleStats))
 	m.HandleFunc("GET /api/meta/checks", s.auth(s.handleChecksMeta))
+	m.HandleFunc("GET /api/pentest/plugins", s.auth(s.handlePentestPlugins))
+	m.HandleFunc("GET /api/pentest/skills", s.auth(s.handlePentestSkills))
+	m.HandleFunc("GET /api/pentest/skills/{name}", s.auth(s.handlePentestSkill))
 	m.HandleFunc("GET /api/events", s.auth(s.handleEvents))
 
 	m.HandleFunc("GET /api/projects", s.auth(s.handleListProjects))
@@ -441,6 +445,7 @@ func (s *Server) handleChecksMeta(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"checks":   allChecks(),
 		"defaults": defaultChecks(),
+		"plugins":  pentest.Plugins(),
 	})
 }
 

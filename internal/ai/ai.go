@@ -1443,7 +1443,7 @@ var builtinToolNames = map[string]bool{
 	"cookie_jar": true, "port_scan": true, "path_scan": true, "run_checks": true,
 	"record_finding": true, "save_note": true, "finish": true, "submit_flag": true,
 	"update_brief": true, "list_goals": true, "add_goal": true, "update_goal": true,
-	"search_knowledge": true, "compute": true, "exec_command": true, "jsfuck_payload": true,
+	"search_knowledge": true, "search_redteam_skill": true, "compute": true, "exec_command": true, "jsfuck_payload": true,
 	"read_file": true, "write_file": true, "scope_check": true, "search_attempts": true,
 	"update_agent_memory": true,
 }
