@@ -136,6 +136,10 @@ func retryBudget(current int) int {
 	return next
 }
 
+// providerHTTPTimeout 是单次模型 HTTP 调用的总超时。抽成变量便于单测验证
+// “主端点挂起超时后立即切换其它已启用端点”的故障转移路径。
+var providerHTTPTimeout = 300 * time.Second
+
 // providerRetryDelays 控制同一端点在模型繁忙/瞬时故障时的本地重试退避。
 // WorkBuddy 网关自身会对 429 重试两次（约 10s），但实测上游繁忙窗口偶尔持续
 // 十几秒；直接判整题 model_unavailable 会让已跑半小时的任务白白重启。本地再
@@ -368,10 +372,28 @@ func (r *Runner) filterRoleProviders(providers []*model.ProviderSecret, role str
 	if binding == "" {
 		return providers
 	}
+	matches := func(p *model.ProviderSecret) bool {
+		return p.ID == binding || strings.EqualFold(p.Name, binding) || strings.EqualFold(p.Model, binding)
+	}
+	ordered := make([]*model.ProviderSecret, 0, len(providers))
+	matched := false
+	// 角色绑定表示首选端点，而不是唯一端点：2026-12-30 run 83212 中 18720
+	// 单次请求挂起 300s 超时后，只返回绑定端点会让 18700 这个已启用备用端点
+	// 完全失效，整题被误判 model_unavailable 重启并丢失在途上下文。保留已
+	// 启用的其它端点排在后面，正常时仍只走绑定端点，故障时可立即切换。
 	for _, p := range providers {
-		if p.ID == binding || strings.EqualFold(p.Name, binding) || strings.EqualFold(p.Model, binding) {
-			return []*model.ProviderSecret{p}
+		if matches(p) {
+			ordered = append(ordered, p)
+			matched = true
 		}
+	}
+	if matched {
+		for _, p := range providers {
+			if !matches(p) {
+				ordered = append(ordered, p)
+			}
+		}
+		return ordered
 	}
 	// A stale binding must not silently make the whole task unrunnable; fall
 	// back to the configured pool but make the reason visible in logs.
@@ -426,7 +448,7 @@ func (r *Runner) openAI(ctx context.Context, p *model.ProviderSecret, opts ChatO
 	if p.APIKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+p.APIKey)
 	}
-	resp, err := (&http.Client{Timeout: 300 * time.Second}).Do(httpReq)
+	resp, err := (&http.Client{Timeout: providerHTTPTimeout}).Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -606,7 +628,7 @@ func (r *Runner) anthropic(ctx context.Context, p *model.ProviderSecret, opts Ch
 	httpReq.Header.Set("x-api-key", p.APIKey)
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
 	httpReq.Header.Set("User-Agent", "Anqiong/2.1")
-	resp, err := (&http.Client{Timeout: 300 * time.Second}).Do(httpReq)
+	resp, err := (&http.Client{Timeout: providerHTTPTimeout}).Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -796,7 +818,7 @@ func (r *Runner) gemini(ctx context.Context, p *model.ProviderSecret, opts ChatO
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("x-goog-api-key", p.APIKey)
 	httpReq.Header.Set("User-Agent", "Anqiong/2.1")
-	resp, err := (&http.Client{Timeout: 300 * time.Second}).Do(httpReq)
+	resp, err := (&http.Client{Timeout: providerHTTPTimeout}).Do(httpReq)
 	if err != nil {
 		return nil, err
 	}

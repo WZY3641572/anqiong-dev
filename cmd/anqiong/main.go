@@ -28,7 +28,7 @@ import (
 )
 
 var (
-	version   = "4.15.4"
+	version   = "4.15.5"
 	buildTime = "2026-12-29"
 )
 

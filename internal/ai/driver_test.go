@@ -152,6 +152,88 @@ func TestCompleteWithFallback(t *testing.T) {
 	}
 }
 
+func TestFilterRoleProvidersKeepsEnabledFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SetSetting("ai.role.executor", "role-primary"); err != nil {
+		t.Fatal(err)
+	}
+	fallback := testProvider("openai", "http://127.0.0.1:18700/v1")
+	fallback.Name = "role-fallback"
+	fallback.Enabled = true
+	primary := testProvider("openai", "http://127.0.0.1:18720/v1")
+	primary.Name = "role-primary"
+	primary.Enabled = true
+	got := (&Runner{st: st}).filterRoleProviders([]*model.ProviderSecret{fallback, primary}, "executor")
+	if len(got) != 2 {
+		t.Fatalf("want bound primary plus fallback pool, got %d providers", len(got))
+	}
+	if got[0].Name != primary.Name || got[1].Name != fallback.Name {
+		t.Fatalf("provider order=%q,%q want %q,%q", got[0].Name, got[1].Name, primary.Name, fallback.Name)
+	}
+}
+
+func TestRoleBoundEndpointTimeoutFallsBackToOtherEnabled(t *testing.T) {
+	oldTimeout, oldDelays, oldWait := providerHTTPTimeout, providerRetryDelays, waitProviderRetry
+	providerHTTPTimeout = 60 * time.Millisecond
+	providerRetryDelays = []time.Duration{0}
+	waitProviderRetry = func(context.Context, time.Duration) error { return nil }
+	defer func() {
+		providerHTTPTimeout, providerRetryDelays, waitProviderRetry = oldTimeout, oldDelays, oldWait
+	}()
+
+	var slowCalls, fallbackCalls atomic.Int32
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowCalls.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer slow.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"fallback after timeout"},"finish_reason":"stop"}],"usage":{"total_tokens":3}}`)
+	}))
+	defer fallback.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pSlow := testProvider("openai", slow.URL)
+	pSlow.Name = "stalled-primary"
+	pSlow.Enabled = true
+	if err := st.CreateProvider(&pSlow.Provider, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	pFallback := testProvider("openai", fallback.URL)
+	pFallback.Name = "healthy-fallback"
+	pFallback.Enabled = true
+	if err := st.CreateProvider(&pFallback.Provider, "k2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting("ai.role.executor", pSlow.Name); err != nil {
+		t.Fatal(err)
+	}
+	res, err := (&Runner{st: st}).completeWithFallback(context.Background(), ChatOptions{
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32, Role: "executor",
+	}, nil)
+	if err != nil {
+		t.Fatalf("role-bound timeout should fall back to enabled endpoint: %v", err)
+	}
+	if res.Message.Content != "fallback after timeout" || slowCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+		t.Fatalf("content=%q slowCalls=%d fallbackCalls=%d", res.Message.Content, slowCalls.Load(), fallbackCalls.Load())
+	}
+}
+
 func TestShouldRetrySameProvider(t *testing.T) {
 	cases := []struct {
 		name string
