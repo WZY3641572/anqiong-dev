@@ -266,6 +266,7 @@ func orderAutopilotQueue(queue []*model.CompetitionChallenge, fairRotation bool)
 
 const (
 	startConflictPriorityRetries = 3
+	startResourcePriorityRetries = 3
 	startResourceInitialBackoff  = 20 * time.Second
 	startResourceSecondBackoff   = 30 * time.Second
 	startResourceMaxBackoff      = 45 * time.Second
@@ -305,6 +306,32 @@ func requeueAfterStartConflict(queue []*model.CompetitionChallenge, ch *model.Co
 		return append([]*model.CompetitionChallenge{ch}, queue...)
 	}
 	return append(queue, ch)
+}
+
+// requeueAfterResourceUnavailable 在远端返回 HTTP 503 resource_unavailable 时
+// 保留“从未启动题”的队列优先级。503 是全局瞬时容量不足，不是该题自身失败；
+// 若像旧逻辑那样直接把它放到队尾，所有已尝试题（甚至已有部分 flag 的题）都会
+// 排在它前面，重启后的首轮优先级在一次 503 后即失效，导致从未启动的题一直
+// 0 任务直到终局。重试若干次仍不可用时再退回队尾，避免长期阻塞其他题。
+func requeueAfterResourceUnavailable(queue []*model.CompetitionChallenge, ch *model.CompetitionChallenge, attempts int) []*model.CompetitionChallenge {
+	if strings.TrimSpace(ch.TaskID) != "" || attempts > startResourcePriorityRetries {
+		return append(queue, ch)
+	}
+	// 保持队首的“可复用容器”和“其他从未启动题”在前，把当前题插在它们之后、
+	// 所有已尝试题之前，让同批未启动题轮换尝试，而不是某一题独占退避窗口。
+	insertAt := 0
+	for insertAt < len(queue) {
+		q := queue[insertAt]
+		if strings.TrimSpace(q.Target) == "" && strings.TrimSpace(q.TaskID) != "" {
+			break
+		}
+		insertAt++
+	}
+	out := make([]*model.CompetitionChallenge, 0, len(queue)+1)
+	out = append(out, queue[:insertAt]...)
+	out = append(out, ch)
+	out = append(out, queue[insertAt:]...)
+	return out
 }
 
 // fairRotationSlice 计算一个容器时段的长度：把剩余总槽位时间按待跑题数均分，
@@ -415,6 +442,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	partialRetries := map[string]int{}
 	partialBest := map[string]int{}
 	startConflicts := map[string]int{}
+	resourcePriorityRetries := map[string]int{}
 	attempted := 0
 	consecutiveStartFails := 0
 	resourceUnavailableLevel := 0
@@ -514,7 +542,11 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 					resourceUnavailableLevel++
 					delay := startResourceBackoff(resourceUnavailableLevel)
 					consecutiveStartFails = 0
-					queue = append(queue, ch)
+					resourcePriorityRetries[ch.ID]++
+					queue = requeueAfterResourceUnavailable(queue, ch, resourcePriorityRetries[ch.ID])
+					if resourcePriorityRetries[ch.ID] > startResourcePriorityRetries {
+						delete(resourcePriorityRetries, ch.ID)
+					}
 					backpressureUntil = time.Now().Add(delay)
 					s.setAutoError(state, fmt.Sprintf("远端实例暂时不可用（HTTP 503），%s 后重试「%s」：%s", delay, ch.Title, errMsg))
 					return
@@ -540,6 +572,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				return
 			}
 			delete(startConflicts, ch.ID)
+			delete(resourcePriorityRetries, ch.ID)
 			consecutiveStartFails = 0
 			resourceUnavailableLevel = 0
 			slotConflicts = 0

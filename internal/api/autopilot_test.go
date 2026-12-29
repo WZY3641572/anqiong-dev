@@ -130,6 +130,33 @@ func TestRequeueAfterStartConflictPrioritizesUnstartedChallenge(t *testing.T) {
 	}
 }
 
+func TestRequeueAfterResourceUnavailablePreservesUnstartedPriority(t *testing.T) {
+	mk := func(id, taskID, target string) *model.CompetitionChallenge {
+		return &model.CompetitionChallenge{ID: id, Title: id, TaskID: taskID, Target: target}
+	}
+	target := mk("pace-24", "task-24", "10.0.160.139:80")
+	otherUnstarted := mk("pace-22", "", "")
+	attempted := mk("pace-18", "task-18", "")
+	ch := mk("pace-21", "", "")
+	queue := []*model.CompetitionChallenge{target, otherUnstarted, attempted}
+
+	got := requeueAfterResourceUnavailable(queue, ch, 1)
+	want := []string{"pace-24", "pace-22", "pace-21", "pace-18"}
+	for i, title := range want {
+		if got[i].Title != title {
+			t.Fatalf("503 requeue[%d]=%s want %s (full=%v)", i, got[i].Title, title, got)
+		}
+	}
+	got = requeueAfterResourceUnavailable(queue, ch, startResourcePriorityRetries)
+	if got[2].Title != "pace-21" || got[3].Title != "pace-18" {
+		t.Fatalf("last priority retry should keep unstarted challenge ahead of attempted: %v", got)
+	}
+	got = requeueAfterResourceUnavailable(queue, ch, startResourcePriorityRetries+1)
+	if got[0].Title != "pace-24" || got[3].Title != "pace-21" {
+		t.Fatalf("exhausted 503 retries should rotate unstarted challenge to tail: %v", got)
+	}
+}
+
 func TestStartResourceUnavailableIsTransientAndBackedOff(t *testing.T) {
 	errMsg := `题目未启动且自动启动失败: 远端服务暂时不可用（HTTP 503），稍后重试: {"code":"resource_unavailable","message":"resource not ready or request timeout, please retry later"}`
 	if !isStartResourceUnavailable(errMsg) {
