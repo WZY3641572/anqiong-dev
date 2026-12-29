@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -62,6 +63,9 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 		// RemainingMinutes lets the caller pass the real contest clock. The
 		// task budget then shrinks instead of running into a dead platform.
 		RemainingMinutes int `json:"remaining_minutes"`
+		// FairRotationMinutes 控制不限额度模式下的槽位公平轮转：0=按剩余时间
+		// 与待跑题数自动计算时段；正数=指定每个容器时段；负数=关闭轮转。
+		FairRotationMinutes int `json:"fair_rotation_minutes"`
 	}
 	_ = decode(r, &in)
 	if in.MaxChallenges < 0 {
@@ -141,7 +145,7 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	if in.RemainingMinutes > 0 {
 		remaining = time.Duration(in.RemainingMinutes) * time.Minute
 	}
-	go s.runAutopilot(ctx, comp, state, in.MaxChallenges, in.MaxConcurrent, in.StopOnFail, in.RetryFailed, in.MinPoints, in.MaxPoints, remaining)
+	go s.runAutopilot(ctx, comp, state, in.MaxChallenges, in.MaxConcurrent, in.StopOnFail, in.RetryFailed, in.MinPoints, in.MaxPoints, remaining, in.FairRotationMinutes)
 	writeJSON(w, http.StatusAccepted, state)
 }
 
@@ -206,7 +210,109 @@ func prioritizeReusableChallenges(queue []*model.CompetitionChallenge) []*model.
 	return out
 }
 
-func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, state *autopilotState, maxChallenges, maxConcurrent int, stopOnFail, retryFailed bool, minPoints, maxPoints int, remaining time.Duration) {
+// orderAutopilotQueue 决定首轮派题顺序。公平轮转开启时，先接管仍有活跃
+// 容器的题和已有部分 flag 的题，其余按 easy→medium→hard、单 flag 优先、
+// 低分优先排序：先用有限槽位把 19 道单 flag 题全部验证一遍，再回到长链题，
+// 避免 run 81241 中 3 个槽位被 5 道高分多 flag 题占满、25 题零调度的饥饿。
+// 关闭轮转时保持旧的“可复用容器优先”顺序，便于回滚和已有部署兼容。
+func orderAutopilotQueue(queue []*model.CompetitionChallenge, fairRotation bool) []*model.CompetitionChallenge {
+	if !fairRotation {
+		return prioritizeReusableChallenges(queue)
+	}
+	out := append([]*model.CompetitionChallenge(nil), queue...)
+	difficultyRank := func(s string) int {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "easy":
+			return 0
+		case "medium":
+			return 1
+		case "hard":
+			return 2
+		default:
+			return 1
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		ar, br := strings.TrimSpace(a.Target) != "", strings.TrimSpace(b.Target) != ""
+		if ar != br {
+			return ar
+		}
+		ap, bp := a.AcceptedFlags > 0, b.AcceptedFlags > 0
+		if ap != bp {
+			return ap
+		}
+		ad, bd := difficultyRank(a.Difficulty), difficultyRank(b.Difficulty)
+		if ad != bd {
+			return ad < bd
+		}
+		if a.FlagCount != b.FlagCount {
+			return a.FlagCount < b.FlagCount
+		}
+		if a.Points != b.Points {
+			return a.Points < b.Points
+		}
+		return a.Title < b.Title
+	})
+	return out
+}
+
+// fairRotationSlice 计算一个容器时段的长度：把剩余总槽位时间按待跑题数均分，
+// 只取其中约 60% 做首轮片长，预留约 40% 给高价值题的续跑；显式配置优先。
+// 它只安排“哪个题先用容器”，不会限制题目累计 Token、请求或最终可续跑时长。
+func fairRotationSlice(remaining time.Duration, slots, pending, configuredMinutes int) time.Duration {
+	if configuredMinutes < 0 || remaining <= 6*time.Minute {
+		return 0
+	}
+	maxSlice := remaining - 2*time.Minute
+	if maxSlice < 3*time.Minute {
+		return 0
+	}
+	if configuredMinutes > 0 {
+		d := time.Duration(configuredMinutes) * time.Minute
+		if d > maxSlice {
+			d = maxSlice
+		}
+		return d
+	}
+	if slots <= 0 || pending <= slots {
+		return 0
+	}
+	totalSlotTime := remaining * time.Duration(slots)
+	share := totalSlotTime / time.Duration(pending) * 3 / 5
+	if share < 12*time.Minute {
+		share = 12 * time.Minute
+	}
+	if share > 45*time.Minute {
+		share = 45 * time.Minute
+	}
+	if share > maxSlice {
+		share = maxSlice
+	}
+	return share.Round(time.Minute)
+}
+
+func effectivePartialFollowup(action partialFlagAction, fairRotation bool) partialFlagAction {
+	if fairRotation && action == partialFollowupResume {
+		return partialFollowupDefer
+	}
+	return action
+}
+
+func shouldRequeueAfterRotation(productive bool, elapsed, slice, remaining time.Duration, maxChallenges int) bool {
+	if !productive || maxChallenges > 0 {
+		return false
+	}
+	if remaining > 0 && remaining < 6*time.Minute {
+		return false
+	}
+	if slice > 0 && elapsed < slice/2 {
+		return false
+	}
+	return true
+}
+
+func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, state *autopilotState, maxChallenges, maxConcurrent int, stopOnFail, retryFailed bool, minPoints, maxPoints int, remaining time.Duration, fairRotationMinutes int) {
 	defer func() {
 		s.autoMu.Lock()
 		state.Running = false
@@ -244,11 +350,16 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		}
 		queue = append(queue, ch)
 	}
-	// 重启后先复用仍可用的容器，避免新题 409 挡住部分得分续跑。
-	queue = prioritizeReusableChallenges(queue)
+	// 公平轮转（默认自动）时按“易到难 + 单 flag 优先”排首轮，并在任务结束
+	// 后把可继续推进的题放回队尾，让 30 道题都拿到容器，而不是少数长链题
+	// 占满 3 个槽位直到赛事结束。负数配置可回退旧的“可复用容器优先”顺序。
+	fairRotation := fairRotationMinutes >= 0 && remaining > 0
+	queue = orderAutopilotQueue(queue, fairRotation)
 	type job struct {
-		ch   *model.CompetitionChallenge
-		task *model.Task
+		ch        *model.CompetitionChallenge
+		task      *model.Task
+		startedAt time.Time
+		slice     time.Duration
 	}
 	active := map[string]*job{}
 	partialRetries := map[string]int{}
@@ -302,13 +413,17 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			// 已有任务时先接管它，避免对同一容器重复发起 AI。
 			if ch.Status == model.ChallengeSolving && ch.TaskID != "" {
 				if t, err := s.st.GetTask(ch.TaskID); err == nil && t != nil && !isTerminalTask(t.Status) {
-					active[t.ID] = &job{ch: ch, task: t}
+					active[t.ID] = &job{ch: ch, task: t, startedAt: time.Now()}
 					attempted++
 					continue
 				}
 			}
 			attempted++
-			task, err := s.createChallengeTaskWithDeadline(ctx, comp, ch, comp.CreatedBy, remainingNow())
+			slice := time.Duration(0)
+			if fairRotation {
+				slice = fairRotationSlice(remainingNow(), maxConcurrent, len(active)+len(queue)+1, fairRotationMinutes)
+			}
+			task, err := s.createChallengeTaskWithSchedule(ctx, comp, ch, comp.CreatedBy, remainingNow(), slice)
 			if err != nil {
 				// 启动失败不占「本次最多题数」名额：原实现先 attempted++ 再
 				// create，失败题回队尾后会把名额吃掉（2026-12-17 cvebench-17
@@ -349,7 +464,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			}
 			consecutiveStartFails = 0
 			slotConflicts = 0
-			active[task.ID] = &job{ch: ch, task: task}
+			active[task.ID] = &job{ch: ch, task: task, startedAt: time.Now(), slice: slice}
 			s.autoMu.Lock()
 			state.Current = ch.ID
 			state.CurrentTitle = ch.Title
@@ -476,7 +591,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			// 会把 1/3 的题重置为 imported 后移出队列（run 81241 pace-19）。
 			productive := taskNow != nil && (taskNow.TokensTotal > 0 || taskNow.AITurns > 0)
 			remainingOK := remaining <= 0 || remainingNow() > 6*time.Minute
-			switch planPartialFlagFollowup(latest, partialRetries[j.ch.ID], productive, remainingOK) {
+			switch effectivePartialFollowup(planPartialFlagFollowup(latest, partialRetries[j.ch.ID], productive, remainingOK), fairRotation) {
 			case partialFollowupResume:
 				partialRetries[j.ch.ID]++
 				s.setAutoError(state, fmt.Sprintf("「%s」多 flag 已提交 %d/%d，保留容器续跑寻找剩余 flag", j.ch.Title, latest.AcceptedFlags, latest.FlagCount))
@@ -508,10 +623,22 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				continue
 			}
 			closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			if err := s.comp.CloseChallenge(closeCtx, j.ch.ID); err != nil {
-				s.setAutoError(state, "关闭「"+j.ch.Title+"」容器失败: "+err.Error())
-			}
+			closeErr := s.comp.CloseChallenge(closeCtx, j.ch.ID)
 			cancel()
+			solvedNow := latest != nil && latest.Status == model.ChallengeSolved
+			if closeErr != nil {
+				s.setAutoError(state, "关闭「"+j.ch.Title+"」容器失败: "+closeErr.Error())
+			} else if !solvedNow && fairRotation && shouldRequeueAfterRotation(productive, time.Since(j.startedAt), j.slice, remainingNow(), maxChallenges) {
+				// 公平轮转：这一时段已有真实推理产出但尚未解出，关闭容器释放
+				// 槽位后把题排到队尾，让其他题先获得验证机会；稍后新容器会继承
+				// 本题 task_brief 与历史证据继续推进，不丢进度也不永久占槽。
+				requeued := latest
+				if refreshed, err := s.st.GetChallenge(j.ch.ID); err == nil && refreshed != nil {
+					requeued = refreshed
+				}
+				queue = append(queue, requeued)
+				s.setAutoError(state, fmt.Sprintf("「%s」本轮时段结束，已保存交接并把题目排到队尾，稍后自动续跑", j.ch.Title))
+			}
 			delete(active, id)
 			s.autoMu.Lock()
 			state.Active = len(active)

@@ -89,3 +89,38 @@ func TestTaskBudgetCtlUnlimitedNoCap(t *testing.T) {
 		t.Fatal("不限额度模式不应再要求申请追加")
 	}
 }
+
+func TestTaskBudgetCtlFairRotationSlice(t *testing.T) {
+	task := &model.Task{Options: model.TaskOptions{
+		TimeBudgetSeconds:    30 * 60,
+		MaxTimeBudgetSeconds: 30 * 60,
+		UnlimitedBudget:      true,
+		ScheduleSliceSeconds: 30 * 60,
+		SoftTokenBudget:      2_000_000,
+		SoftRequestBudget:    100,
+	}}
+	ctl := newTaskBudgetCtl(task)
+	block := ctl.promptBlock()
+	if !strings.Contains(block, "公平轮转") || !strings.Contains(block, "30 分钟") || !strings.Contains(block, "不设 Token") || strings.Contains(block, "主动调用 request_budget") {
+		t.Fatalf("轮转时段应说明无额度上限、30 分钟槽位与自动续跑，got %q", block)
+	}
+	note := ctl.checkpoint(10_000_000, 500, 24*time.Minute, 30*time.Minute)
+	if !strings.Contains(note, "公平轮转时段提醒") || !strings.Contains(note, "6 分钟") || !strings.Contains(note, "update_brief") {
+		t.Fatalf("75%% 应提醒收束与交接，got %q", note)
+	}
+	if strings.Contains(note, "request_budget") {
+		t.Fatalf("轮转时段不得要求申请预算，got %q", note)
+	}
+	if again := ctl.checkpoint(10_000_000, 500, 24*time.Minute, 30*time.Minute); again != "" {
+		t.Fatalf("同一阈值不应重复提醒，got %q", again)
+	}
+	if note := ctl.checkpoint(10_000_000, 500, 27*time.Minute+30*time.Second, 30*time.Minute); !strings.Contains(note, "不要开启新链路") || !strings.Contains(note, "update_brief") {
+		t.Fatalf("90%% 应提醒先交接再提交，got %q", note)
+	}
+	if note := ctl.checkpoint(10_000_000, 500, 29*time.Minute, 30*time.Minute); !strings.Contains(note, "update_brief") || !strings.Contains(note, "自动") {
+		t.Fatalf("95%% 应提醒立即固化交接并自动续跑，got %q", note)
+	}
+	if _, err := ctl.grant(15, "继续"); err == nil {
+		t.Fatal("不限额度轮转不应要求申请追加")
+	}
+}

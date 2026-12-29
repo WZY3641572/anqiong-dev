@@ -692,6 +692,7 @@ func (s *Server) competitionLessonsFor(compID, excludeTitle string) string {
 	noise := []string{
 		"已轮换全部攻击面", "无新增证据", "连续重复同一动作", "建议人工补充前置能力",
 		"已达到模型请求预算", "已达到 token 预算", "已达到时间预算",
+		"本轮公平轮转时段", "停止本轮以释放容器槽位",
 		"停止继续推理", "已收题", "预算耗尽或重复动作止损", "未产出一句话结论",
 	}
 	var kept []string
@@ -724,6 +725,13 @@ func (s *Server) createChallengeTask(ctx context.Context, comp *model.Competitio
 }
 
 func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *model.Competition, ch *model.CompetitionChallenge, userID string, remaining time.Duration) (*model.Task, error) {
+	return s.createChallengeTaskWithSchedule(ctx, comp, ch, userID, remaining, 0)
+}
+
+// createChallengeTaskWithSchedule 在常规赛事任务之上支持公平轮转时段。
+// scheduleSlice 只作用于不限额度策略：把一次占用容器的时段缩短、结束后自动
+// 续跑，防止少数长链题永久占满 3 个槽位；它不是 Token/请求/轮次上限。
+func (s *Server) createChallengeTaskWithSchedule(ctx context.Context, comp *model.Competition, ch *model.CompetitionChallenge, userID string, remaining, scheduleSlice time.Duration) (*model.Task, error) {
 	if strings.TrimSpace(ch.Target) == "" {
 		started, err := s.comp.StartChallenge(ctx, ch.ID)
 		if err != nil {
@@ -819,6 +827,9 @@ func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *mode
 			}
 		}
 	}
+	// 公平轮转只在“不限额度”策略下启用：额度仍不封顶，只把一次占用槽位的
+	// 时段均匀分给全队列，到期由 autopilot 释放容器并于后续轮次自动续跑。
+	applyUnlimitedScheduleSlice(&opts, scheduleSlice)
 	// AI 模式沿用已有的默认选项，避免赛事任务绕过普通任务的端口/并发约束。
 	defaultOptions(&opts, "ai")
 	// Keep the tiny port list after defaultOptions, which may reset Ports.
@@ -860,6 +871,21 @@ func (s *Server) createChallengeTaskWithDeadline(ctx context.Context, comp *mode
 		return nil, err
 	}
 	return task, nil
+}
+
+// applyUnlimitedScheduleSlice 把轮转时长写入不限额度任务的选项。
+// 非不限额度/未配置轮转时原样返回，确保旧动态预算路径不受影响。
+func applyUnlimitedScheduleSlice(opts *model.TaskOptions, scheduleSlice time.Duration) {
+	if opts == nil || scheduleSlice <= 0 || !opts.UnlimitedBudget {
+		return
+	}
+	secs := int(scheduleSlice.Round(time.Second).Seconds())
+	if secs < 180 {
+		secs = 180
+	}
+	opts.TimeBudgetSeconds = secs
+	opts.MaxTimeBudgetSeconds = secs
+	opts.ScheduleSliceSeconds = secs
 }
 
 func (s *Server) handleSubmitFlag(w http.ResponseWriter, r *http.Request) {

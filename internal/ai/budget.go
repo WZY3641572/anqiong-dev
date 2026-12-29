@@ -33,6 +33,7 @@ type taskBudgetCtl struct {
 	poolTotal        int64
 	poolRemaining    int64
 	unlimited        bool
+	scheduleSlice    time.Duration
 }
 
 func newTaskBudgetCtl(task *model.Task) *taskBudgetCtl {
@@ -51,6 +52,7 @@ func newTaskBudgetCtl(task *model.Task) *taskBudgetCtl {
 		poolTotal:       opts.BudgetPoolTotal,
 		poolRemaining:   opts.BudgetPoolRemaining,
 		unlimited:       opts.UnlimitedBudget,
+		scheduleSlice:   time.Duration(opts.ScheduleSliceSeconds) * time.Second,
 	}
 	if b.maxTime < b.baseTime {
 		b.maxTime = b.baseTime
@@ -93,6 +95,12 @@ func (b *taskBudgetCtl) promptBlock() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.unlimited {
+		if b.scheduleSlice > 0 {
+			return fmt.Sprintf("【不限额度·公平轮转时段】\n"+
+				"- 本题不设 Token、模型请求次数硬上限，整题可在赛事剩余时间内续跑；本时段只是 3 个容器槽位之间的公平轮转，约 %s 后保存交接、释放槽位给其他题目，之后自动续跑。\n"+
+				"- 请把本时段用于最高收益链路：快速信息收集→基于证据的漏洞假设→单次最小验证→利用→取 flag并立即提交。优先一条命令批量确认，避免大范围扫描、逐字符盲爆和无证据重复请求。\n"+
+				"- 时段 75%%/90%%/95%% 会提醒收束：先用 update_brief 固化已确认事实、已排除死路和下一步，再提交所有已验证候选；交接会被下一时段直接继承，不要从头重做。\n", formatBudgetDuration(b.scheduleSlice))
+		}
 		msg := "【渗透测试不限额度模式】\n- 本题不设 Token、模型请求次数与单题时长硬上限，只受赛事剩余总时长约束；无需调用 request_budget。\n"
 		if b.maxTime > 0 {
 			msg += fmt.Sprintf("- 本任务启动时距赛事时间线约 %s（已预留提交/收尾缓冲）。请按剩余时间安排节奏：临近截止时优先完成当前已验证利用链并立即提交 flag，避免开启未经验证的长链路。\n", formatBudgetDuration(b.maxTime))
@@ -128,7 +136,7 @@ func (b *taskBudgetCtl) checkpoint(usedTokens, usedReq int, elapsed, timeBudget 
 	defer b.mu.Unlock()
 	if b.unlimited {
 		// 不限额度模式不设 Token/请求提醒，但赛事总时长仍有效；只在 75%/90%/95%
-		// 各提醒一次剩余时间，帮助 Agent 在截止前收束到已验证利用链并提交 flag。
+		// 各提醒一次，帮助 Agent 在截止或轮转前收束到已验证利用链并提交 flag。
 		if timeBudget <= 0 {
 			return ""
 		}
@@ -138,6 +146,25 @@ func (b *taskBudgetCtl) checkpoint(usedTokens, usedReq int, elapsed, timeBudget 
 			left = 0
 		}
 		var note string
+		if b.scheduleSlice > 0 {
+			// 公平轮转时段的 75%/90%/95% 提醒用于保存交接与释放槽位，不改变
+			// Token/请求额度，也不宣称整道题结束（稍后自动续跑）。
+			switch {
+			case pct >= 95 && b.lastTimePct < 95:
+				note = fmt.Sprintf("本轮槽位时段即将轮转（剩余约 %s）。立即停止开新链路：先调用 update_brief 固化已确认事实、已排除死路和下一步，并提交所有已验证候选；下一时段会自动从交接续跑。", formatBudgetDuration(left))
+				b.lastTimePct = 95
+			case pct >= 90 && b.lastTimePct < 90:
+				note = fmt.Sprintf("本轮槽位时段只剩约 %s（已用 %d%%）。不要开启新链路；先 update_brief 写好交接并提交当前 flag 候选，把剩余验证留给下一时段。", formatBudgetDuration(left), pct)
+				b.lastTimePct = 90
+			case pct >= 75 && b.lastTimePct < 75:
+				note = fmt.Sprintf("本轮槽位时段已用 %d%%（剩余约 %s）。请停止扩大扫描面，集中完成当前最有证据的 1 条利用链；无新证据立即换攻击面并用 update_brief 记录排除项。", pct, formatBudgetDuration(left))
+				b.lastTimePct = 75
+			}
+			if note == "" {
+				return ""
+			}
+			return "【公平轮转时段提醒】\n" + note
+		}
 		switch {
 		case pct >= 95 && b.lastTimePct < 95:
 			note = fmt.Sprintf("本任务赛事时间线即将耗尽（剩余约 %s）。请立即停止开启新链路，优先提交当前所有已验证候选并收束。", formatBudgetDuration(left))

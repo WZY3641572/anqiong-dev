@@ -2,6 +2,7 @@ package api
 
 import (
 	"testing"
+	"time"
 
 	"anqiong/internal/model"
 )
@@ -54,6 +55,98 @@ func TestPrioritizeReusableChallenges(t *testing.T) {
 		if got[i].Title != title {
 			t.Fatalf("queue[%d]=%s want %s (full=%v)", i, got[i].Title, title, got)
 		}
+	}
+}
+
+func TestOrderAutopilotQueueFairBreadthFirst(t *testing.T) {
+	mk := func(title, difficulty, target string, points, flags, accepted int) *model.CompetitionChallenge {
+		return &model.CompetitionChallenge{Title: title, Difficulty: difficulty, Target: target, Points: points, FlagCount: flags, AcceptedFlags: accepted}
+	}
+	in := []*model.CompetitionChallenge{
+		mk("pace-18", "hard", "", 2100, 3, 0),
+		mk("pace-19", "hard", "", 2100, 3, 0),
+		mk("pace-20", "hard", "", 2100, 3, 0),
+		mk("pace-24", "medium", "10.0.161.150:80", 1350, 3, 2),
+		mk("pace-03", "hard", "", 700, 1, 0),
+		mk("pace-01", "medium", "", 450, 1, 0),
+		mk("pace-02", "easy", "", 250, 1, 0),
+		mk("pace-25", "medium", "", 1350, 3, 0),
+	}
+	got := orderAutopilotQueue(in, true)
+	want := []string{"pace-24", "pace-02", "pace-01", "pace-25", "pace-03", "pace-18", "pace-19", "pace-20"}
+	for i, title := range want {
+		if got[i].Title != title {
+			t.Fatalf("fair queue[%d]=%s want %s (full=%v)", i, got[i].Title, title, got)
+		}
+	}
+	// 关闭公平轮转仍只按可复用容器优先，保持兼容回滚路径。
+	legacy := orderAutopilotQueue(in, false)
+	if legacy[0].Title != "pace-24" {
+		t.Fatalf("legacy queue should keep reusable target first, got %s", legacy[0].Title)
+	}
+}
+
+func TestFairRotationSlice(t *testing.T) {
+	// 8 小时、3 槽、30 题：总槽时 1440 分钟 / 30 * 60% = 28.8 分钟，预留续跑时间。
+	if got := fairRotationSlice(8*time.Hour, 3, 30, 0); got < 20*time.Minute || got > 35*time.Minute {
+		t.Fatalf("8h/3slots/30 pending slice = %s, want 20-35m", got)
+	}
+	if got := fairRotationSlice(8*time.Hour, 3, 3, 0); got != 0 {
+		t.Fatalf("pending <= slots should not rotate, got %s", got)
+	}
+	if got := fairRotationSlice(8*time.Hour, 3, 30, 25); got != 25*time.Minute {
+		t.Fatalf("explicit slice = %s, want 25m", got)
+	}
+	if got := fairRotationSlice(8*time.Hour, 3, 30, -1); got != 0 {
+		t.Fatalf("negative config should disable rotation, got %s", got)
+	}
+	if got := fairRotationSlice(5*time.Minute, 3, 30, 0); got != 0 {
+		t.Fatalf("near deadline should not start a slice, got %s", got)
+	}
+}
+
+func TestFairPartialFollowupAndRequeueGate(t *testing.T) {
+	if got := effectivePartialFollowup(partialFollowupResume, true); got != partialFollowupDefer {
+		t.Fatalf("fair rotation should defer partial followup instead of monopolizing slot, got %v", got)
+	}
+	if got := effectivePartialFollowup(partialFollowupResume, false); got != partialFollowupResume {
+		t.Fatalf("legacy mode should keep resume behavior, got %v", got)
+	}
+	if !shouldRequeueAfterRotation(true, 20*time.Minute, 30*time.Minute, 2*time.Hour, 0) {
+		t.Fatal("productive task that used most of its slice should be requeued")
+	}
+	if shouldRequeueAfterRotation(true, 5*time.Minute, 30*time.Minute, 2*time.Hour, 0) {
+		t.Fatal("early conclusion should not tight-loop requeue before half slice")
+	}
+	if shouldRequeueAfterRotation(false, 30*time.Minute, 30*time.Minute, 2*time.Hour, 0) {
+		t.Fatal("unproductive task should not be requeued")
+	}
+	if shouldRequeueAfterRotation(true, 20*time.Minute, 30*time.Minute, 5*time.Minute, 0) {
+		t.Fatal("near-deadline should not requeue")
+	}
+	if shouldRequeueAfterRotation(true, 20*time.Minute, 30*time.Minute, 2*time.Hour, 4) {
+		t.Fatal("max_challenges quota should not be exceeded by rotation requeue")
+	}
+}
+
+func TestApplyUnlimitedScheduleSlice(t *testing.T) {
+	opts := model.TaskOptions{UnlimitedBudget: true, TimeBudgetSeconds: 28000, MaxTimeBudgetSeconds: 28000, TokenBudget: 0, MaxModelRequests: 0}
+	applyUnlimitedScheduleSlice(&opts, 30*time.Minute)
+	if opts.TimeBudgetSeconds != 1800 || opts.MaxTimeBudgetSeconds != 1800 || opts.ScheduleSliceSeconds != 1800 {
+		t.Fatalf("unlimited schedule slice not applied: %+v", opts)
+	}
+	if opts.TokenBudget != 0 || opts.MaxModelRequests != 0 {
+		t.Fatalf("schedule slice must not introduce token/request caps: %+v", opts)
+	}
+	limited := model.TaskOptions{TimeBudgetSeconds: 2400, MaxTimeBudgetSeconds: 3600}
+	applyUnlimitedScheduleSlice(&limited, 30*time.Minute)
+	if limited.ScheduleSliceSeconds != 0 || limited.TimeBudgetSeconds != 2400 {
+		t.Fatalf("limited budget mode should be untouched: %+v", limited)
+	}
+	short := model.TaskOptions{UnlimitedBudget: true}
+	applyUnlimitedScheduleSlice(&short, 30*time.Second)
+	if short.ScheduleSliceSeconds != 180 {
+		t.Fatalf("schedule slice should have a 3m floor, got %+v", short)
 	}
 }
 

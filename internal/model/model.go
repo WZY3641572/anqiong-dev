@@ -155,10 +155,13 @@ type TaskOptions struct {
 	// 动态预算（v4.9.0）：UnlimitedBudget 时 TokenBudget/MaxModelRequests 只作为
 	// 软参考，不硬停；SoftTokenBudget/SoftRequestBudget 由赛事总预算池按难度
 	// 权重动态分配，接近软上限时由 Agent 自行判断是否调用 request_budget 追加。
-	UnlimitedBudget      bool  `json:"unlimited_budget,omitempty"`
-	SoftTokenBudget      int   `json:"soft_token_budget,omitempty"`
-	SoftRequestBudget    int   `json:"soft_request_budget,omitempty"`
-	MaxTimeBudgetSeconds int   `json:"max_time_budget_seconds,omitempty"`
+	UnlimitedBudget      bool `json:"unlimited_budget,omitempty"`
+	SoftTokenBudget      int  `json:"soft_token_budget,omitempty"`
+	SoftRequestBudget    int  `json:"soft_request_budget,omitempty"`
+	MaxTimeBudgetSeconds int  `json:"max_time_budget_seconds,omitempty"`
+	// ScheduleSliceSeconds 标记本任务处于自动队列的公平轮转时段：到时释放
+	// 容器槽位、保存交接并在稍后自动续跑。它不是额度上限，Token/请求仍不硬停。
+	ScheduleSliceSeconds int   `json:"schedule_slice_seconds,omitempty"`
 	BudgetPoolTotal      int64 `json:"budget_pool_total,omitempty"`
 	BudgetPoolRemaining  int64 `json:"budget_pool_remaining,omitempty"`
 	// WorkerTurnLimit 是单个一次性 worker 允许连续推理的最大轮数（v4.5）。
