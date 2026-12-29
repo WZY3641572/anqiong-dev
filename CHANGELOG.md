@@ -1,5 +1,10 @@
 # 更新日志
 
+## 4.12.6（2026-12-29）
+
+- **修复多入口题漏登记首个 container_addr**：`StartChallenge` 将非主入口写入题面「【本题其他入口】」时误从 `addrs[1:]` 开始遍历；当 `pickPrimary` 选中的主入口不是数组首项时，首项入口会被永久漏掉（实盘 pace-28 的 `10.0.160.136:8080` 未进入任务目标与题面）。改为遍历全部入口并跳过主入口，确保所有容器地址都纳入题面、项目授权范围与任务目标。
+- **回归测试**：新增 `TestStartChallengeRegistersAllEntryPointsWhenPrimaryNotFirst`，覆盖三入口且主入口位于数组第二项的场景，断言题面包含全部其他入口且项目授权范围完整。
+
 ## 4.12.5（2026-12-29）
 
 - **修复 101 协议升级导致任务永久挂起**：`http_request` 命中 `101 Switching Protocols`（pace-16 实盘 Jenkins `/cli/ws` WebSocket 升级）时，通用 HTTP 客户端把升级后的长连接当作响应体调用 `io.ReadAll`，目标保持连接就会永久阻塞，且越过任务硬 deadline 仍不退出，长期占用 autopilot 并发槽位。现在 `Fetcher` 收到 101 只保留握手响应头并立即关闭升级流，`http_request` 返回明确提示，需要后续帧交互时改用 `http_raw`。

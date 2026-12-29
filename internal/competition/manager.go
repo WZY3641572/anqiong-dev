@@ -797,7 +797,7 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 		baseDesc = strings.TrimSpace(baseDesc[:idx])
 	}
 	ch.Description = baseDesc
-	for _, extra := range addrs[1:] {
+	for _, extra := range addrs {
 		if extra == target {
 			continue
 		}

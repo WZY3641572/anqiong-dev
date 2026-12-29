@@ -228,6 +228,82 @@ func TestSyncAndStartChallengeWithWrappedResponse(t *testing.T) {
 	}
 }
 
+func TestStartChallengeRegistersAllEntryPointsWhenPrimaryNotFirst(t *testing.T) {
+	small := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("api"))
+	}))
+	defer small.Close()
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("<!doctype html><html><body>cacti login</body></html>"))
+	}))
+	defer primary.Close()
+	third := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("console"))
+	}))
+	defer third.Close()
+	trim := func(raw string) string { return strings.TrimPrefix(raw, "http://") }
+	addrs := []string{trim(small.URL), trim(primary.URL), trim(third.URL)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/challenges":
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"unique_code": "pace-multi", "total_score": 1350, "container_status": "stopped"},
+			})
+		case "/api/challenges/pace-multi/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{"container_addr": addrs, "container_id": "c-multi"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	project := &model.Project{Name: "p", Authorized: true, Targets: []string{addrs[0]}}
+	if err := st.CreateProject(project); err != nil {
+		t.Fatal(err)
+	}
+	comp := &model.Competition{Name: "multi", ProjectID: project.ID, APIBase: server.URL,
+		ListPath: "/api/challenges", StartPath: "/api/challenges/{challenge_id}/start"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	items, err := m.SyncChallenges(context.Background(), comp.ID)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("sync items=%d err=%v", len(items), err)
+	}
+	got, err := m.StartChallenge(context.Background(), items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Target != addrs[1] {
+		t.Fatalf("primary=%q want %q", got.Target, addrs[1])
+	}
+	for _, addr := range addrs {
+		if addr != got.Target && !strings.Contains(got.Description, "【本题其他入口】"+addr) {
+			t.Fatalf("missing non-primary entry %s in description %q", addr, got.Description)
+		}
+	}
+	updated, err := st.GetProject(project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, target := range updated.Targets {
+		seen[target] = true
+	}
+	for _, addr := range addrs {
+		if !seen[addr] {
+			t.Fatalf("project targets missing %s: %v", addr, updated.Targets)
+		}
+	}
+}
+
 func TestDraftFromTextExtractsCommonEndpoints(t *testing.T) {
 	guide := "赛事平台 https://tsecbench.example\nPOST /api/challenges/{challenge_id}/start\nPOST /api/challenges/{challenge_id}/submit\ntoken: abcdefghijklmnopqrstuvwxyz"
 	d := DraftFromText(guide, "", "")
