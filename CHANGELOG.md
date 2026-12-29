@@ -1,5 +1,11 @@
 # 更新日志
 
+## 4.12.9（2026-12-29）
+
+- **修复无 target 题在 409 背压下永久饥渴**：实盘 run 82084 中 pace-22 自导入起 `target` 为空且 `updated_at` 从未变化，最终 0 个任务、0 token、0/3 flag。根因是被排到队列尾部的未启动题每次轮到时都需要 `/start`，若撞上另一个容器刚关闭、远端名额尚未释放的瞬时 409，就被重新放到队尾；等它下次再轮到又撞上同样的关闭窗口，直到赛事结束。现在对原本无 target 的题，409 时先留在队首并在短退避（2 秒）后优先重试最多 3 次，仍失败才退回队尾，既避免被反复挤到最后，也不长期阻塞其他题。
+- **修正 start 失败计数重复扣减**：原 409 分支在进入失败处理时已经 `attempted--`，随后又多减一次，`max_challenges` 模式下会少计尝试次数；已移除重复扣减。
+- **回归测试**：新增 `TestRequeueAfterStartConflictPrioritizesUnstartedChallenge`，覆盖优先重试、达到上限后轮转到队尾及已有 target 的题不插队。
+
 ## 4.12.8（2026-12-29）
 
 - **修复字符串化嵌套参数导致 http_request 失败**：实盘 run 82084 中 DeepSeek V4.1 Flash 多次把 `form`/`headers` 输出为 JSON 编码字符串（pace-12 多次登录/CSRF 提交、pace-18 登录、pace-24 后台登录、pace-12 的 X-Forwarded-For 头），旧解析统一返回 `ERROR: 参数错误`，丢掉已构造好的有效请求。新增 `flexStringMap`，`http_request` 同时接受 JSON 对象和字符串化的 JSON 对象，并容忍标量值转字符串；解析失败时返回具体错误和改用 `http_raw` 的提示，减少重复失败请求。

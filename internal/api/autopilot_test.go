@@ -86,6 +86,33 @@ func TestOrderAutopilotQueueFairBreadthFirst(t *testing.T) {
 	}
 }
 
+func TestRequeueAfterStartConflictPrioritizesUnstartedChallenge(t *testing.T) {
+	mk := func(title string) *model.CompetitionChallenge {
+		return &model.CompetitionChallenge{ID: title, Title: title}
+	}
+	first, second := mk("pace-17"), mk("pace-29")
+	unstarted := mk("pace-22")
+	queue := []*model.CompetitionChallenge{first, second}
+
+	got := requeueAfterStartConflict(queue, unstarted, false, 1)
+	if len(got) != 3 || got[0].Title != "pace-22" || got[1].Title != "pace-17" || got[2].Title != "pace-29" {
+		t.Fatalf("first conflict should keep unstarted challenge at front: %v", got)
+	}
+	got = requeueAfterStartConflict(queue, unstarted, false, startConflictPriorityRetries)
+	if got[0].Title != "pace-22" {
+		t.Fatalf("last priority retry should stay at front: %v", got)
+	}
+	got = requeueAfterStartConflict(queue, unstarted, false, startConflictPriorityRetries+1)
+	if got[0].Title != "pace-17" || got[2].Title != "pace-22" {
+		t.Fatalf("exhausted retries should rotate unstarted challenge to tail: %v", got)
+	}
+	withTarget := &model.CompetitionChallenge{ID: "pace-24", Title: "pace-24", Target: "10.0.160.139:80"}
+	got = requeueAfterStartConflict(queue, withTarget, true, 1)
+	if got[0].Title != "pace-17" || got[2].Title != "pace-24" {
+		t.Fatalf("challenge with an existing target should not jump queue: %v", got)
+	}
+}
+
 func TestFairRotationSlice(t *testing.T) {
 	// 8 小时、3 槽、30 题：总槽时 1440 分钟 / 30 * 60% = 28.8 分钟，预留续跑时间。
 	if got := fairRotationSlice(8*time.Hour, 3, 30, 0); got < 20*time.Minute || got > 35*time.Minute {

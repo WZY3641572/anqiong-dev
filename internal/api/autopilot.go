@@ -257,6 +257,19 @@ func orderAutopilotQueue(queue []*model.CompetitionChallenge, fairRotation bool)
 	return out
 }
 
+const startConflictPriorityRetries = 3
+
+// requeueAfterStartConflict 在远端返回 max active / HTTP 409 时决定队列顺序。
+// 对原本没有 target、必须靠 /start 才能创建的题，先连续优先重试若干次，避免
+// 每次撞上刚释放但尚未回收的容器名额后被放到队尾直到赛事结束；超过次数后
+// 仍退回队尾，保证不会长期阻塞其他可跑题。
+func requeueAfterStartConflict(queue []*model.CompetitionChallenge, ch *model.CompetitionChallenge, hadTarget bool, attempts int) []*model.CompetitionChallenge {
+	if !hadTarget && strings.TrimSpace(ch.Target) == "" && attempts <= startConflictPriorityRetries {
+		return append([]*model.CompetitionChallenge{ch}, queue...)
+	}
+	return append(queue, ch)
+}
+
 // fairRotationSlice 计算一个容器时段的长度：把剩余总槽位时间按待跑题数均分，
 // 只取其中约 60% 做首轮片长，预留约 40% 给高价值题的续跑；显式配置优先。
 // 它只安排“哪个题先用容器”，不会限制题目累计 Token、请求或最终可续跑时长。
@@ -364,6 +377,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	active := map[string]*job{}
 	partialRetries := map[string]int{}
 	partialBest := map[string]int{}
+	startConflicts := map[string]int{}
 	attempted := 0
 	consecutiveStartFails := 0
 	slotConflicts := 0
@@ -423,6 +437,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			if fairRotation {
 				slice = fairRotationSlice(remainingNow(), maxConcurrent, len(active)+len(queue)+1, fairRotationMinutes)
 			}
+			hadTarget := strings.TrimSpace(ch.Target) != ""
 			task, err := s.createChallengeTaskWithSchedule(ctx, comp, ch, comp.CreatedBy, remainingNow(), slice)
 			if err != nil {
 				// 启动失败不占「本次最多题数」名额：原实现先 attempted++ 再
@@ -431,10 +446,19 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				attempted--
 				errMsg := err.Error()
 				if strings.Contains(errMsg, "HTTP 409") || strings.Contains(errMsg, "max active") {
-					// 平台活跃容器暂满属于瞬时背压：先试队列下一题，不能直接
-					// return，否则排在新题后面的可复用容器题永远轮不到。
-					attempted--
-					queue = append(queue, ch)
+					// 平台活跃容器暂满属于瞬时背压。尚未取得 target 的题需要
+					// /start 成功后才能进入任务队列；若每次 409 都把它放到队尾，
+					// 它会反复撞上刚关闭容器尚未释放的瞬时名额（run 82084 的
+					// pace-22 因此 0 任务、0 token、3 个 flag 全未调度）。
+					// 先在名额释放窗口内优先重试同一题，连续失败后再轮转到队尾，
+					// 同时避免永久堵住其他题。
+					startConflicts[ch.ID]++
+					if queue = requeueAfterStartConflict(queue, ch, hadTarget, startConflicts[ch.ID]); !hadTarget && startConflicts[ch.ID] <= startConflictPriorityRetries {
+						backpressureUntil = time.Now().Add(2 * time.Second)
+						s.setAutoError(state, "远端实例名额暂满，优先重试未启动题「"+ch.Title+"」")
+						return
+					}
+					delete(startConflicts, ch.ID)
 					slotConflicts++
 					if slotConflicts < len(queue) {
 						continue
@@ -443,6 +467,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 					s.setAutoError(state, "远端实例名额暂满，45 秒后重试「"+ch.Title+"」")
 					return
 				}
+				delete(startConflicts, ch.ID)
 				s.setAutoError(state, "启动「"+ch.Title+"」失败: "+errMsg)
 				consecutiveStartFails++
 				// 3.5 把失败题放回队首，遇到一道持续 503 的题就会永久挡住
@@ -462,6 +487,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				}
 				return
 			}
+			delete(startConflicts, ch.ID)
 			consecutiveStartFails = 0
 			slotConflicts = 0
 			active[task.ID] = &job{ch: ch, task: task, startedAt: time.Now(), slice: slice}
