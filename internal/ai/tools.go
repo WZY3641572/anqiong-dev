@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -20,6 +21,12 @@ import (
 )
 
 type toolHandler func(ctx context.Context, args json.RawMessage) (string, bool, string)
+
+type toolExecution struct {
+	result  string
+	done    bool
+	summary string
+}
 
 type Registry struct {
 	defs     []map[string]any
@@ -56,14 +63,29 @@ func (r *Registry) Execute(ctx context.Context, name, args string) (result strin
 			return "ERROR: 策略拒绝: " + err.Error(), false, ""
 		}
 	}
-	defer func() {
-		if rec := recover(); rec != nil {
-			result = fmt.Sprintf("ERROR: 工具执行异常: %v", rec)
-			done = false
-			summary = ""
-		}
+	if err := ctx.Err(); err != nil {
+		return "ERROR: 工具执行已取消或超时: " + err.Error(), false, ""
+	}
+	// Run the handler in a goroutine and also watch ctx. Some tools do network
+	// I/O where a remote peer can hold a stream open; without this guard a
+	// single handler that ignores cancellation can block the whole task well
+	// past its hard deadline and occupy an autopilot slot forever.
+	outCh := make(chan toolExecution, 1)
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				outCh <- toolExecution{result: fmt.Sprintf("ERROR: 工具执行异常: %v", rec)}
+			}
+		}()
+		res, d, s := handler(ctx, json.RawMessage(args))
+		outCh <- toolExecution{result: res, done: d, summary: s}
 	}()
-	return handler(ctx, json.RawMessage(args))
+	select {
+	case out := <-outCh:
+		return out.result, out.done, out.summary
+	case <-ctx.Done():
+		return "ERROR: 工具执行已取消或超时: " + ctx.Err().Error(), false, ""
+	}
 }
 
 const httpCacheTTL = 20 * time.Second
@@ -576,7 +598,7 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		return competition.GuideContract(comp.GuideText) + "\n\n指南原文（token 已脱敏，仅供理解）：\n" + truncate(raw, 6000), false, ""
 	}
 
-	reg.defs = append(reg.defs, toolDef("http_request", "对授权范围内 URL 发起 HTTP 请求。支持全方法（GET/HEAD/OPTIONS/POST/PUT/PATCH/DELETE）、自定义头、原始 body、base64 body 与 multipart 文件上传；Cookie 由会话 jar 自动保持。",
+	reg.defs = append(reg.defs, toolDef("http_request", "对授权范围内 URL 发起 HTTP 请求。支持全方法（GET/HEAD/OPTIONS/POST/PUT/PATCH/DELETE）、自定义头、原始 body、base64 body 与 multipart 文件上传；Cookie 由会话 jar 自动保持。101 协议升级只返回握手响应头，不读取持续升级流；需要 WebSocket/双工帧交互时用 http_raw。",
 		map[string]any{
 			"method":       map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}},
 			"url":          map[string]any{"type": "string"},
@@ -732,7 +754,11 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			}
 			cookieText = "\n[cookie jar] " + strings.Join(lines, "; ")
 		}
-		resultText := fmt.Sprintf("HTTP %d（%s）\n%s%s\n\n%s", resp.Status, resp.Duration.Round(time.Millisecond), header, cookieText, truncate(string(resp.Body), 12000))
+		bodyText := truncate(string(resp.Body), 12000)
+		if resp.Status == http.StatusSwitchingProtocols {
+			bodyText = "[101 Switching Protocols：已收到协议升级握手，框架关闭了持续升级流，不等待后续帧。需要 WebSocket/双工交互时请改用 http_raw 发送单次握手或帧并遵守超时；不要用 http_request 读取升级流。]\n" + bodyText
+		}
+		resultText := fmt.Sprintf("HTTP %d（%s）\n%s%s\n\n%s", resp.Status, resp.Duration.Round(time.Millisecond), header, cookieText, bodyText)
 		if cacheKey != "" {
 			reg.storeHTTP(cacheKey, resultText)
 		}

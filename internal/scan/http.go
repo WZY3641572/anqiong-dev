@@ -261,6 +261,25 @@ func (f *Fetcher) do(ctx context.Context, method, rawURL string, headers map[str
 		f.recordExchange(reqDump, "", rawURL)
 		return nil, err
 	}
+	// A 101 Switching Protocols response hands the connection to an arbitrary
+	// upgraded protocol (WebSocket, Jenkins CLI duplex, ...). net/http returns
+	// the live stream as resp.Body, and io.ReadAll on that body can block
+	// forever after the client timeout has fired (observed on Jenkins /cli/ws:
+	// the task stayed pending 18+ minutes past its hard deadline). A generic
+	// HTTP client has no frame boundary for upgraded streams, so stop at the
+	// handshake headers and let raw/custom tooling handle the stream.
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		_ = resp.Body.Close()
+		f.recordExchange(reqDump, dumpResponse(resp, nil), rawURL, resp.Request.URL.String())
+		return &Response{
+			URL:      resp.Request.URL.String(),
+			Status:   resp.StatusCode,
+			Headers:  resp.Header,
+			Body:     nil,
+			Duration: time.Since(start),
+			TLS:      resp.TLS,
+		}, nil
+	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
 	f.recordExchange(reqDump, dumpResponse(resp, data), rawURL, resp.Request.URL.String())

@@ -1,5 +1,11 @@
 # 更新日志
 
+## 4.12.5（2026-12-29）
+
+- **修复 101 协议升级导致任务永久挂起**：`http_request` 命中 `101 Switching Protocols`（pace-16 实盘 Jenkins `/cli/ws` WebSocket 升级）时，通用 HTTP 客户端把升级后的长连接当作响应体调用 `io.ReadAll`，目标保持连接就会永久阻塞，且越过任务硬 deadline 仍不退出，长期占用 autopilot 并发槽位。现在 `Fetcher` 收到 101 只保留握手响应头并立即关闭升级流，`http_request` 返回明确提示，需要后续帧交互时改用 `http_raw`。
+- **工具执行上下文兜底**：`Registry.Execute` 改为在 goroutine 中运行 handler 并同时监听 `ctx.Done()`；即使某个工具忽略 context，任务在取消/硬 deadline 到达时也能立即拿到错误并收尾，不会拖死调度器。
+- **回归测试**：新增 `TestDoStopsAtSwitchingProtocolsHandshake` 与 `TestRegistryExecuteReturnsWhenContextCanceled`，覆盖 101 长连接不阻塞及忽略 ctx 的 handler 取消返回。
+
 ## 4.12.4（2026-12-29）
 
 - **加长赛事容器冷启动扫描窗口**：实盘 pace-17 在新切片启动后端口监听超过 9 秒仍未就绪，v4.12.3 的单次 3 秒复扫仍返回 0 开放；改为最多复扫 3 轮、每轮间隔 4 秒（仅首轮 0 开放时触发，总等待上限 12 秒，且可随任务 context 立即取消），覆盖容器启动 10~20 秒的就绪窗口。
