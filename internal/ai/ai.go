@@ -159,6 +159,33 @@ func taskStepLimits(hasChallenge, unlimited bool) (maxTurns, maxToolCalls int) {
 	return maxTurns, maxToolCalls
 }
 
+// timeBudgetStopMessage keeps fair-rotation and ordinary task deadlines
+// distinguishable: a slice timeout is a normal rotation with handoff, not a
+// failed task.
+func timeBudgetStopMessage(task *model.Task, timeBudget time.Duration) string {
+	if task != nil && task.Options.ScheduleSliceSeconds > 0 {
+		return fmt.Sprintf("本轮公平轮转时段即将结束（软预算 %s 已到，已预留收尾时间），停止本轮以释放容器槽位；交接与已得 flag 保留，稍后自动续跑。", timeBudget)
+	}
+	return fmt.Sprintf("已达到时间预算 %s，停止继续推理。", timeBudget)
+}
+
+// softBudgetContext bounds one in-flight model request to the AI loop's soft
+// deadline while leaving the outer engine context's wrap-up reserve intact.
+// Without this, a long reasoning call started just before the soft deadline
+// can consume the whole reserve, hit the engine hard deadline, and turn a
+// normal rotation into TaskStopped/context deadline exceeded (run 82693
+// pace-16). When the outer deadline is earlier, the parent context still wins.
+func softBudgetContext(ctx context.Context, started time.Time, budget time.Duration) (context.Context, context.CancelFunc) {
+	if budget <= 0 {
+		return ctx, func() {}
+	}
+	deadline := started.Add(budget)
+	if outer, ok := ctx.Deadline(); ok && !deadline.Before(outer) {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+
 // textOnlyContinuationPrompt builds the nudge sent when the model replies with
 // prose instead of a tool call while the challenge is still incomplete.
 // Run 81241 (v4.11.8) showed two problems with the old fixed prompt: it
@@ -568,7 +595,10 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				(timeBudget <= 0 || time.Since(startedAI) < timeBudget)
 			if canConclude {
 				modelRequests++
-				if text, ok := r.concludeWorker(ctx, messages, logf, &stats); ok {
+				concludeCtx, concludeCancel := softBudgetContext(ctx, startedAI, timeBudget)
+				text, ok := r.concludeWorker(concludeCtx, messages, logf, &stats)
+				concludeCancel()
+				if ok {
 					handoff = text
 					logf("ai", "Worker #%d 收尾 conclude 完成（%d 字），再重置交接", workerNo, len([]rune(text)))
 				}
@@ -655,11 +685,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			break
 		}
 		if timeBudget > 0 && time.Since(startedAI) >= timeBudget {
-			if task.Options.ScheduleSliceSeconds > 0 {
-				budgetStop = fmt.Sprintf("本轮公平轮转时段即将结束（软预算 %s 已到，已预留收尾时间），停止本轮以释放容器槽位；交接与已得 flag 保留，稍后自动续跑。", timeBudget)
-			} else {
-				budgetStop = fmt.Sprintf("已达到时间预算 %s，停止继续推理。", timeBudget)
-			}
+			budgetStop = timeBudgetStopMessage(task, timeBudget)
 			break
 		}
 		if requestBudget > 0 && modelRequests >= requestBudget {
@@ -675,7 +701,8 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			logf("ai", "智能体第 %d 轮推理...（token %d）", turns, stats.TotalTokens)
 		}
 		modelRequests++
-		result, err := r.completeWithFallback(ctx, ChatOptions{
+		callCtx, callCancel := softBudgetContext(ctx, startedAI, timeBudget)
+		result, err := r.completeWithFallback(callCtx, ChatOptions{
 			Messages:   messages,
 			Tools:      registry.Definitions(),
 			ToolChoice: "auto",
@@ -686,7 +713,20 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			MaxTokens: 32768,
 			Role:      "executor",
 		}, logf)
+		softExpired := callCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+		callCancel()
 		if err != nil {
+			// A model request cut off at the soft deadline is a normal rotation,
+			// not a task failure. Check the outer context first so a real hard
+			// deadline or manual stop still propagates unchanged.
+			if ctx.Err() != nil {
+				return finalSummary, stats, err
+			}
+			if softExpired && timeBudget > 0 {
+				budgetStop = timeBudgetStopMessage(task, timeBudget)
+				logf("ai", "软预算到点，已中止在途模型请求并进入优雅收尾（未触发硬 deadline）")
+				break
+			}
 			// 2026-12-17 全量 run：两题在 12~13 轮遇到推理模型单次输出被隐藏推理
 			// 吃满（16384 仍空 content），这里原样 return 把整道题提前 16 分钟结束。
 			// 单次模型调用失败不应处决整道题：短退避后重试同一轮最多 3 次，并注入
@@ -1065,7 +1105,10 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			Content: "请立即停止调用工具，基于当前已经获得的信息直接输出最终中文研判结论，包含：攻击面摘要、关键风险、可形成的攻击链、人工验证建议、修复优先级。不要输出工具调用。",
 		})
 		modelRequests++
-		if resp, err := r.completeWithFallback(ctx, ChatOptions{Messages: messages, MaxTokens: 1800, Role: "summarizer"}, logf); err == nil {
+		sumCtx, sumCancel := softBudgetContext(ctx, startedAI, timeBudget)
+		resp, err := r.completeWithFallback(sumCtx, ChatOptions{Messages: messages, MaxTokens: 1800, Role: "summarizer"}, logf)
+		sumCancel()
+		if err == nil {
 			addAIUsage(&stats, resp)
 			finalSummary = strings.TrimSpace(resp.Message.Content)
 		}
