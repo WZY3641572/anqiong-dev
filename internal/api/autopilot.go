@@ -257,7 +257,37 @@ func orderAutopilotQueue(queue []*model.CompetitionChallenge, fairRotation bool)
 	return out
 }
 
-const startConflictPriorityRetries = 3
+const (
+	startConflictPriorityRetries = 3
+	startResourceInitialBackoff  = 20 * time.Second
+	startResourceSecondBackoff   = 30 * time.Second
+	startResourceMaxBackoff      = 45 * time.Second
+)
+
+// isStartResourceUnavailable 识别 TSecBench 启动容器时的瞬时资源不足。
+// 平台返回 HTTP 503 resource_unavailable 时，这既不是某道题永久失败，也不应
+// 计入“连续启动失败 20 次就停止 autopilot”的硬故障阈值；容器槽位释放后仍可
+// 恢复派题。否则 16 道待启动题会在约 6 分钟内触发误停，整场评测空转。
+func isStartResourceUnavailable(errMsg string) bool {
+	low := strings.ToLower(errMsg)
+	return strings.Contains(low, "http 503") ||
+		strings.Contains(low, "resource_unavailable") ||
+		strings.Contains(low, "resource not ready")
+}
+
+// startResourceBackoff 给平台 503 资源不足做有界退避：20s → 30s → 45s。
+// 保留轮转队列，让调度器在容量恢复时能尽快换到可启动的题，同时避免空转刷
+// /start；退避有界也保证活跃容器释放后 45 秒内就能补位。
+func startResourceBackoff(level int) time.Duration {
+	switch {
+	case level <= 1:
+		return startResourceInitialBackoff
+	case level == 2:
+		return startResourceSecondBackoff
+	default:
+		return startResourceMaxBackoff
+	}
+}
 
 // requeueAfterStartConflict 在远端返回 max active / HTTP 409 时决定队列顺序。
 // 对原本没有 target、必须靠 /start 才能创建的题，先连续优先重试若干次，避免
@@ -380,6 +410,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	startConflicts := map[string]int{}
 	attempted := 0
 	consecutiveStartFails := 0
+	resourceUnavailableLevel := 0
 	slotConflicts := 0
 	var backpressureUntil time.Time
 	// 模型端点整体不可用时进入指数退避：保留题目容器与 solving 状态，等模型
@@ -468,6 +499,20 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 					return
 				}
 				delete(startConflicts, ch.ID)
+				if isStartResourceUnavailable(errMsg) {
+					// 平台 503 resource_unavailable 是容量/实例暂不可用，不是题面
+					// 永久失败，更不能累计到“20 次停止派题”里把整场 autopilot
+					// 提前收尾；换下一题并做 20→30→45 秒有界退避，等容器释放或
+					// 平台容量恢复后继续跑。
+					resourceUnavailableLevel++
+					delay := startResourceBackoff(resourceUnavailableLevel)
+					consecutiveStartFails = 0
+					queue = append(queue, ch)
+					backpressureUntil = time.Now().Add(delay)
+					s.setAutoError(state, fmt.Sprintf("远端实例暂时不可用（HTTP 503），%s 后重试「%s」：%s", delay, ch.Title, errMsg))
+					return
+				}
+				resourceUnavailableLevel = 0
 				s.setAutoError(state, "启动「"+ch.Title+"」失败: "+errMsg)
 				consecutiveStartFails++
 				// 3.5 把失败题放回队首，遇到一道持续 503 的题就会永久挡住
@@ -489,6 +534,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			}
 			delete(startConflicts, ch.ID)
 			consecutiveStartFails = 0
+			resourceUnavailableLevel = 0
 			slotConflicts = 0
 			active[task.ID] = &job{ch: ch, task: task, startedAt: time.Now(), slice: slice}
 			s.autoMu.Lock()

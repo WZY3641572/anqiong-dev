@@ -113,6 +113,30 @@ func TestRequeueAfterStartConflictPrioritizesUnstartedChallenge(t *testing.T) {
 	}
 }
 
+func TestStartResourceUnavailableIsTransientAndBackedOff(t *testing.T) {
+	errMsg := `题目未启动且自动启动失败: 远端服务暂时不可用（HTTP 503），稍后重试: {"code":"resource_unavailable","message":"resource not ready or request timeout, please retry later"}`
+	if !isStartResourceUnavailable(errMsg) {
+		t.Fatal("TSecBench HTTP 503 resource_unavailable must be classified as transient start backpressure")
+	}
+	if isStartResourceUnavailable("HTTP 409 max active containers") {
+		t.Fatal("409 slot conflict must stay on the existing conflict-requeue path")
+	}
+	if isStartResourceUnavailable("dial tcp: connection refused") {
+		t.Fatal("ordinary start errors must still count toward the hard-failure threshold")
+	}
+	if got := startResourceBackoff(1); got != startResourceInitialBackoff {
+		t.Fatalf("first 503 backoff = %s, want %s", got, startResourceInitialBackoff)
+	}
+	if got := startResourceBackoff(2); got != startResourceSecondBackoff {
+		t.Fatalf("second 503 backoff = %s, want %s", got, startResourceSecondBackoff)
+	}
+	for _, level := range []int{3, 4, 20} {
+		if got := startResourceBackoff(level); got != startResourceMaxBackoff {
+			t.Fatalf("503 backoff level %d = %s, want bounded %s", level, got, startResourceMaxBackoff)
+		}
+	}
+}
+
 func TestFairRotationSlice(t *testing.T) {
 	// 8 小时、3 槽、30 题：总槽时 1440 分钟 / 30 * 60% = 28.8 分钟，预留续跑时间。
 	if got := fairRotationSlice(8*time.Hour, 3, 30, 0); got < 20*time.Minute || got > 35*time.Minute {
