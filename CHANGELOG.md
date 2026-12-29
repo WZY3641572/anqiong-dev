@@ -1,5 +1,10 @@
 # 更新日志
 
+## 4.12.8（2026-12-29）
+
+- **修复字符串化嵌套参数导致 http_request 失败**：实盘 run 82084 中 DeepSeek V4.1 Flash 多次把 `form`/`headers` 输出为 JSON 编码字符串（pace-12 多次登录/CSRF 提交、pace-18 登录、pace-24 后台登录、pace-12 的 X-Forwarded-For 头），旧解析统一返回 `ERROR: 参数错误`，丢掉已构造好的有效请求。新增 `flexStringMap`，`http_request` 同时接受 JSON 对象和字符串化的 JSON 对象，并容忍标量值转字符串；解析失败时返回具体错误和改用 `http_raw` 的提示，减少重复失败请求。
+- **回归测试**：新增 `TestHTTPRequestAcceptsJSONEncodedFormAndHeaders`，验证 `form`/`headers` 均为字符串化 JSON 时仍能正确发出 urlencoded 表单并携带自定义头。
+
 ## 4.12.7（2026-12-29）
 
 - **修正平台 duplicate 语义，减少重复/变体提交**：TSecBench 对已正确提交过的 `flag_index` 的其它字符串/轮换值返回 HTTP 409 + `code=duplicate`，旧逻辑统一记成 `rejected`，上层提示还会诱导模型“若是正确 flag 变体请再次提交”。现在 `SubmitFlag` 将 409 duplicate 明确记为 `SubmissionDuplicate`，同一值再次提交时本地直接跳过；自动捕获提示解析 `flag_index=N`，明确要求不要提交该 index 的任何格式变体或轮换值，继续寻找其他 flag；普通错误候选也不再鼓励重复提交。

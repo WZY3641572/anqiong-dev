@@ -186,6 +186,52 @@ func TestHTTPRequestFormURLEncoded(t *testing.T) {
 	}
 }
 
+func TestHTTPRequestAcceptsJSONEncodedFormAndHeaders(t *testing.T) {
+	var gotUser, gotPass, gotHeader, gotCT string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		gotUser = r.PostFormValue("username")
+		gotPass = r.PostFormValue("password")
+		gotHeader = r.Header.Get("X-From-String")
+		gotCT = r.Header.Get("Content-Type")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	project := &model.Project{ID: "p1", Name: "字符串化对象参数", Authorized: true, Targets: []string{srv.URL}, MandateStrength: "active", AuthorizationBasis: "LAB"}
+	task := &model.Task{ID: "t1", Name: "登录", Mode: "ai"}
+	in := &model.Intent{ProjectID: "p1", TaskID: "t1", Title: "登录", Action: "POST /login", Status: model.IntentPlanned}
+	if err := st.InsertIntent(in); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := scan.NewScope(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st, hub: events.NewHub()}
+	reg := r.tools(scope, project, task, func(level, format string, args ...any) {})
+	if out, _, _ := reg.Execute(context.Background(), "start_intent", `{"id":"`+in.ID+`"}`); strings.Contains(out, "ERROR") {
+		t.Fatalf("start_intent: %s", out)
+	}
+	args := `{"method":"POST","url":"` + srv.URL + `/login","headers":"{\"X-From-String\":\"yes\"}","form":"{\"username\":\"admin\",\"password\":\"123456\"}","form_encoding":"urlencoded","intent_id":"` + in.ID + `"}`
+	out, _, _ := reg.Execute(context.Background(), "http_request", args)
+	if strings.Contains(out, "ERROR") {
+		t.Fatalf("http_request with JSON-encoded nested objects failed: %s", out)
+	}
+	if gotUser != "admin" || gotPass != "123456" || gotHeader != "yes" {
+		t.Fatalf("server saw user=%q pass=%q header=%q (ct=%q)", gotUser, gotPass, gotHeader, gotCT)
+	}
+	if !strings.Contains(gotCT, "application/x-www-form-urlencoded") {
+		t.Fatalf("content-type = %q, want urlencoded", gotCT)
+	}
+}
+
 func TestExtractFlagStrings(t *testing.T) {
 	in := `响应: flag{bench_weak_cred_dcb20f7b} 以及占位符 flag{...} 和非法 flag{a b}`
 	got := extractFlagStrings(in)

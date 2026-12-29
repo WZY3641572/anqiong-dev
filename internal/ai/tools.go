@@ -28,6 +28,57 @@ type toolExecution struct {
 	summary string
 }
 
+// flexStringMap accepts either a JSON object or a JSON-encoded string that
+// contains an object. DeepSeek V4.1 Flash intermittently emits nested tool
+// arguments such as form/headers as escaped JSON strings instead of objects;
+// rejecting them with a generic "参数错误" used to discard otherwise valid
+// login/CSRF POST attempts (run 82084 pace-12/18/24).
+type flexStringMap map[string]string
+
+func (m *flexStringMap) UnmarshalJSON(data []byte) error {
+	raw := bytes.TrimSpace(data)
+	if len(raw) == 0 || string(raw) == "null" {
+		*m = nil
+		return nil
+	}
+	if raw[0] == '"' {
+		var encoded string
+		if err := json.Unmarshal(raw, &encoded); err != nil {
+			return err
+		}
+		raw = bytes.TrimSpace([]byte(encoded))
+		if len(raw) == 0 {
+			*m = nil
+			return nil
+		}
+	}
+	if raw[0] != '{' {
+		return fmt.Errorf("must be a JSON object")
+	}
+	var generic map[string]any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		return err
+	}
+	out := make(map[string]string, len(generic))
+	for k, v := range generic {
+		switch tv := v.(type) {
+		case string:
+			out[k] = tv
+		case float64:
+			out[k] = strconv.FormatFloat(tv, 'f', -1, 64)
+		case bool:
+			out[k] = strconv.FormatBool(tv)
+		case nil:
+			out[k] = ""
+		default:
+			b, _ := json.Marshal(tv)
+			out[k] = string(b)
+		}
+	}
+	*m = out
+	return nil
+}
+
 type Registry struct {
 	defs     []map[string]any
 	handlers map[string]toolHandler
@@ -623,14 +674,14 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 		}, []string{"method", "url"}))
 	reg.handlers["http_request"] = func(ctx context.Context, args json.RawMessage) (string, bool, string) {
 		var in struct {
-			Method       string            `json:"method"`
-			URL          string            `json:"url"`
-			Headers      map[string]string `json:"headers"`
-			Body         string            `json:"body"`
-			BodyBase64   string            `json:"body_base64"`
-			ContentType  string            `json:"content_type"`
-			Form         map[string]string `json:"form"`
-			FormEncoding string            `json:"form_encoding"`
+			Method       string        `json:"method"`
+			URL          string        `json:"url"`
+			Headers      flexStringMap `json:"headers"`
+			Body         string        `json:"body"`
+			BodyBase64   string        `json:"body_base64"`
+			ContentType  string        `json:"content_type"`
+			Form         flexStringMap `json:"form"`
+			FormEncoding string        `json:"form_encoding"`
 			Files        []struct {
 				Field         string `json:"field"`
 				Filename      string `json:"filename"`
@@ -640,7 +691,7 @@ func (r *Runner) tools(scope *scan.Scope, project *model.Project, task *model.Ta
 			IntentID        string `json:"intent_id"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
-			return "ERROR: 参数错误", false, ""
+			return "ERROR: 参数错误（" + err.Error() + "）；form/headers 必须传 JSON 对象，不要传字符串化 JSON；参数过长或模型截断时改用 http_raw 原始请求", false, ""
 		}
 		if err := intentGate(in.IntentID); err != nil {
 			return "ERROR: 能力闸门: " + err.Error(), false, ""
