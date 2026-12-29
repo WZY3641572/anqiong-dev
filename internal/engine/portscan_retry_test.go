@@ -64,3 +64,20 @@ func TestScanHostWithStartupRetryStopsOnCancel(t *testing.T) {
 		t.Fatalf("canceled context should skip retry, calls=%d got=%+v", calls, got)
 	}
 }
+
+func TestScanHostWithStartupRetryBoundsTotalRetries(t *testing.T) {
+	calls := 0
+	logs := 0
+	got := scanHostWithStartupRetry(context.Background(), "10.0.0.1", []int{8080}, time.Millisecond,
+		func(ports []int) []scan.PortResult {
+			calls++
+			return nil
+		},
+		func(level, format string, args ...any) { logs++ })
+	if calls != 1+startupScanRetries {
+		t.Fatalf("should cap total scans at %d, calls=%d", 1+startupScanRetries, calls)
+	}
+	if logs != startupScanRetries || got != nil {
+		t.Fatalf("should log each bounded retry once, logs=%d got=%+v", logs, got)
+	}
+}

@@ -138,26 +138,35 @@ func shouldUpdateChallengeAfterTask(ch *model.CompetitionChallenge, taskID strin
 	return ch.TaskID == "" || ch.TaskID == taskID
 }
 
-// scanHostWithStartupRetry 对赛事容器刚启动时的空扫描结果做一次短延迟复扫。
+// scanHostWithStartupRetry 对赛事容器刚启动时的空扫描结果做短延迟复扫。
 // 只影响首轮结果为 0 个开放端口的主机，不改变正常扫描路径；等待可被任务
-// context 取消，避免关闭任务时额外拖延收尾。
+// context 取消，避免关闭任务时额外拖延收尾。实测容器从启动到监听可达
+// 10~20 秒（pace-17 首扫后 9 秒仍为 0），因此最多复扫 3 轮、每轮间隔 4 秒。
+const startupScanRetries = 3
+
 func scanHostWithStartupRetry(ctx context.Context, host string, ports []int, wait time.Duration, scanFn func([]int) []scan.PortResult, logf func(string, string, ...any)) []scan.PortResult {
 	results := scanFn(ports)
-	if len(results) > 0 || ctx.Err() != nil || wait <= 0 {
+	if len(results) > 0 || wait <= 0 {
 		return results
 	}
-	logf("warn", "首轮扫描 %s 未发现开放端口，疑似赛事容器刚启动，等待 %s 后复扫一次", host, wait.Round(time.Second))
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return results
-	case <-timer.C:
+	for attempt := 1; attempt <= startupScanRetries; attempt++ {
+		if ctx.Err() != nil {
+			return results
+		}
+		logf("warn", "扫描 %s 未发现开放端口，疑似赛事容器刚启动，等待 %s 后复扫（%d/%d）", host, wait.Round(time.Second), attempt, startupScanRetries)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return results
+		case <-timer.C:
+		}
+		results = scanFn(ports)
+		if len(results) > 0 {
+			return results
+		}
 	}
-	if ctx.Err() != nil {
-		return results
-	}
-	return scanFn(ports)
+	return results
 }
 
 func taskTimeoutForOptions(opts model.TaskOptions) time.Duration {
@@ -468,7 +477,7 @@ func (m *Manager) run(taskID string) {
 			// 赛事轮转会在任务启动前刚拉起容器，端口监听可能晚 1~3 秒就绪。
 			// 首轮扫到 0 开放会误导 AI 以为无攻击面，因此仅对赛事任务做一次
 			// 短暂等待后的复扫；普通任务保持原行为。
-			results = scanHostWithStartupRetry(baseCtx, host, ports, 3*time.Second, scanOnce, logf)
+			results = scanHostWithStartupRetry(baseCtx, host, ports, 4*time.Second, scanOnce, logf)
 		} else {
 			results = scanOnce(ports)
 		}
