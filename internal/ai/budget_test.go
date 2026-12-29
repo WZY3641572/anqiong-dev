@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +88,46 @@ func TestTaskBudgetCtlUnlimitedNoCap(t *testing.T) {
 	}
 	if _, err := ctl.grant(15, "继续"); err == nil {
 		t.Fatal("不限额度模式不应再要求申请追加")
+	}
+}
+
+func TestEffectiveAITimeBudgetAlignsToHardDeadline(t *testing.T) {
+	opts := model.TaskOptions{
+		TimeBudgetSeconds:    1860,
+		MaxTimeBudgetSeconds: 1980,
+		ScheduleSliceSeconds: 1980,
+	}
+	// 模拟 pace-25：AI 主循环启动前已因扫描/Planner 消耗约 125 秒，外层硬
+	// deadline 只剩 1855 秒；软预算必须再扣掉 120 秒收尾缓冲，而不是沿用 1860 秒。
+	ctx, cancel := context.WithTimeout(context.Background(), 1855*time.Second)
+	defer cancel()
+	got := effectiveAITimeBudget(ctx, opts)
+	want := 1735 * time.Second
+	diff := got - want
+	if diff < -2*time.Second || diff > 2*time.Second {
+		t.Fatalf("effective time budget = %s, want ~%s", got, want)
+	}
+
+	// 外层剩余时间充裕时，不应放大配置里的软预算。
+	longCtx, longCancel := context.WithTimeout(context.Background(), 2100*time.Second)
+	defer longCancel()
+	if got := effectiveAITimeBudget(longCtx, opts); got != 1860*time.Second {
+		t.Fatalf("effective time budget should stay at configured soft budget, got %s", got)
+	}
+
+	// 没有轮转标记或 context 没有 deadline 时保持原预算语义。
+	if got := effectiveAITimeBudget(context.Background(), opts); got != 1860*time.Second {
+		t.Fatalf("context without deadline should keep configured budget, got %s", got)
+	}
+	if got := effectiveAITimeBudget(ctx, model.TaskOptions{TimeBudgetSeconds: 600}); got != 600*time.Second {
+		t.Fatalf("non-slice task should keep configured budget, got %s", got)
+	}
+
+	// 启动耗时耗尽软预算时返回正向小值，让主循环首轮命中停止分支。
+	tinyCtx, tinyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer tinyCancel()
+	if got := effectiveAITimeBudget(tinyCtx, opts); got <= 0 {
+		t.Fatalf("expired soft budget must remain positive to trigger stop, got %s", got)
 	}
 }
 

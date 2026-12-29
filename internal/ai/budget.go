@@ -72,6 +72,37 @@ func newTaskBudgetCtl(task *model.Task) *taskBudgetCtl {
 	return b
 }
 
+// effectiveAITimeBudget 把公平轮转的软预算对齐到引擎外层 context 的硬 deadline。
+// v4.12.2 的收尾缓冲是从 AI 主循环开始计时，但端口扫描、Planner 等启动耗时也
+// 消耗外层任务超时；实测 pace-25 启动耗时 122 秒吃光了 120 秒缓冲，软预算比硬
+// deadline 晚 2 秒，仍被 context deadline exceeded 截断。这里以“外层剩余时间 -
+// 轮转收尾缓冲”为上限，让 AI 无论启动耗时多少都在硬 deadline 前进入优雅收尾。
+func effectiveAITimeBudget(ctx context.Context, opts model.TaskOptions) time.Duration {
+	budget := time.Duration(opts.TimeBudgetSeconds) * time.Second
+	if opts.ScheduleSliceSeconds <= 0 || opts.TimeBudgetSeconds <= 0 {
+		return budget
+	}
+	slice := time.Duration(opts.ScheduleSliceSeconds) * time.Second
+	reserve := slice - budget
+	if reserve <= 0 {
+		return budget
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return budget
+	}
+	remaining := time.Until(deadline) - reserve
+	if remaining <= 0 {
+		// 正向的小值确保主循环首轮即命中软预算停止分支；若返回 0，
+		// 主循环会把 0 当成“未设置时间预算”继续发起模型请求。
+		return time.Nanosecond
+	}
+	if remaining < budget {
+		return remaining
+	}
+	return budget
+}
+
 func (b *taskBudgetCtl) softTokenTarget() int {
 	if b == nil || b.softTokens <= 0 {
 		return 0

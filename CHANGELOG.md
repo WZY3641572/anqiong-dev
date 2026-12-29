@@ -1,5 +1,11 @@
 # 更新日志
 
+## 4.12.3（2026-12-29）
+
+- **软预算对齐引擎硬 deadline**：新增 `effectiveAITimeBudget`，公平轮转任务以「外层 context 剩余时间 − 收尾缓冲」为 AI 软预算上限。修复 v4.12.2 中端口扫描/Planner 启动耗时吃掉 120 秒缓冲的问题（pace-25 启动 122 秒后软预算比硬 deadline 晚 2 秒，仍被 `context deadline exceeded` 截断）；现在无论启动耗时多少都会在硬 deadline 前优雅收尾，不新增 Token/请求/轮次硬上限。
+- **赛事容器冷启动空扫描复扫**：赛事任务首轮端口扫描为 0 开放时，等待 3 秒并复扫一次，避免容器刚拉起、端口未就绪导致 AI 误判无攻击面（pace-16 实测首扫 0 开放、2 秒后端口可达）；复扫等待可随任务 context 取消。
+- **回归测试**：新增 `TestEffectiveAITimeBudgetAlignsToHardDeadline` 与 `internal/engine/portscan_retry_test.go`，覆盖启动耗时压缩缓冲、无 deadline/非轮转任务兼容及空扫描复扫/取消路径。
+
 ## 4.12.2（2026-12-29）
 
 - **公平轮转时段末尾预留收尾缓冲**：`applyUnlimitedScheduleSlice` 将 `TimeBudgetSeconds` 设为完整槽位减去最多 120 秒（3 分钟短槽位按 20% 预留、最低 30 秒），`MaxTimeBudgetSeconds` 与外层 engine 超时仍保留完整槽位。AI 主循环在软预算到点后优雅收束并生成报告，避免模型单次长推理撞上硬 deadline 被 `context deadline exceeded` 截断。仍不设 Token/请求/轮次硬上限。

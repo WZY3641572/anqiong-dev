@@ -464,7 +464,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	turns := 0
 	maxTurns, maxToolCalls := taskStepLimits(challenge != nil, task.Options.UnlimitedBudget)
 	tokenBudget := task.Options.TokenBudget
-	timeBudget := time.Duration(task.Options.TimeBudgetSeconds) * time.Second
+	timeBudget := effectiveAITimeBudget(ctx, task.Options)
 	requestBudget := task.Options.MaxModelRequests
 	// flexMode：动态预算/本周不限量模式，不允许“重复次数/无新证据”这类
 	// 死板逻辑直接收题；改为强制重规划、换攻击面，把是否结束交给时间线与

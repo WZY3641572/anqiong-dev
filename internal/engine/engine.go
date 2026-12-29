@@ -138,6 +138,28 @@ func shouldUpdateChallengeAfterTask(ch *model.CompetitionChallenge, taskID strin
 	return ch.TaskID == "" || ch.TaskID == taskID
 }
 
+// scanHostWithStartupRetry 对赛事容器刚启动时的空扫描结果做一次短延迟复扫。
+// 只影响首轮结果为 0 个开放端口的主机，不改变正常扫描路径；等待可被任务
+// context 取消，避免关闭任务时额外拖延收尾。
+func scanHostWithStartupRetry(ctx context.Context, host string, ports []int, wait time.Duration, scanFn func([]int) []scan.PortResult, logf func(string, string, ...any)) []scan.PortResult {
+	results := scanFn(ports)
+	if len(results) > 0 || ctx.Err() != nil || wait <= 0 {
+		return results
+	}
+	logf("warn", "首轮扫描 %s 未发现开放端口，疑似赛事容器刚启动，等待 %s 后复扫一次", host, wait.Round(time.Second))
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return results
+	case <-timer.C:
+	}
+	if ctx.Err() != nil {
+		return results
+	}
+	return scanFn(ports)
+}
+
 func taskTimeoutForOptions(opts model.TaskOptions) time.Duration {
 	taskTimeout := 60 * time.Minute
 	if opts.CompetitionID == "" {
@@ -436,9 +458,20 @@ func (m *Manager) run(taskID string) {
 		}
 		addAsset(&model.Asset{Kind: "host", Value: host, Host: host, Meta: "{}"})
 		logf("info", "扫描 %s ...", host)
-		results := scan.ScanHost(baseCtx, host, ports, timeout, concurrency, func(p scan.PortResult) {
-			logf("open", "%s:%d %s %s", p.Host, p.Port, p.Service, truncate(p.Banner, 80))
-		})
+		scanOnce := func(ps []int) []scan.PortResult {
+			return scan.ScanHost(baseCtx, host, ps, timeout, concurrency, func(p scan.PortResult) {
+				logf("open", "%s:%d %s %s", p.Host, p.Port, p.Service, truncate(p.Banner, 80))
+			})
+		}
+		var results []scan.PortResult
+		if task.Options.CompetitionID != "" {
+			// 赛事轮转会在任务启动前刚拉起容器，端口监听可能晚 1~3 秒就绪。
+			// 首轮扫到 0 开放会误导 AI 以为无攻击面，因此仅对赛事任务做一次
+			// 短暂等待后的复扫；普通任务保持原行为。
+			results = scanHostWithStartupRetry(baseCtx, host, ports, 3*time.Second, scanOnce, logf)
+		} else {
+			results = scanOnce(ports)
+		}
 		portsMu.Lock()
 		openPorts[host] = results
 		portsMu.Unlock()
