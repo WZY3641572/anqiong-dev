@@ -342,6 +342,72 @@ func TestCompetitionSubmitFlagTool(t *testing.T) {
 	}
 }
 
+func TestCompetitionRejectsPrematureFinish(t *testing.T) {
+	var mu sync.Mutex
+	workerCalls := 0
+	var workerMessages string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode: %v", err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if len(req.Tools) == 0 {
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"hypotheses\":[{\"priority\":1,\"goal\":\"拿 flag\",\"precondition\":\"访问靶标\",\"action\":\"读取首页\",\"stop_condition\":\"拿到 flag\",\"negative_control\":\"404\"}],\"gaps\":[]}"},"finish_reason":"stop"}],"usage":{"total_tokens":5}}`)
+			return
+		}
+		mu.Lock()
+		workerCalls++
+		for _, m := range req.Messages {
+			workerMessages += m.Content + "\n"
+		}
+		call := workerCalls
+		mu.Unlock()
+		if call == 1 {
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"finish","arguments":"{\"summary\":\"提前收尾\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":5}}`)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_2","type":"function","function":{"name":"submit_flag","arguments":"{\"flag\":\"flag{real}\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":5}}`)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := &model.Provider{Name: "mock", Kind: "openai", BaseURL: server.URL, Model: "mock", Enabled: true}
+	_ = st.CreateProvider(p, "key")
+	project := &model.Project{ID: "p3", Name: "赛事", Authorized: true, Targets: []string{"http://127.0.0.1"}, MandateStrength: "exploit", AuthorizationBasis: "赛事"}
+	comp := &model.Competition{Name: "TSec", Platform: "TSec", ProjectID: project.ID}
+	_ = st.CreateCompetition(comp, "")
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "x2", Title: "测试题", Target: "http://127.0.0.1", FlagCount: 1, Status: model.ChallengeSolving}
+	_ = st.UpsertChallenge(ch)
+	task := &model.Task{ID: "t3", Name: "赛事解题", Mode: "ai", Options: model.TaskOptions{CompetitionID: comp.ID, ChallengeID: ch.ID, UnlimitedBudget: true}}
+	fake := &fakeFlagSubmitter{}
+	r := &Runner{st: st, hub: events.NewHub(), flags: fake}
+	summary, err := r.Analyze(context.Background(), project, task, func(level, format string, args ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary != "flag 已提交并被赛事平台接受。" {
+		t.Fatalf("summary=%q (premature finish was not rejected)", summary)
+	}
+	if !fake.called || fake.flag != "flag{real}" {
+		t.Fatalf("submit_flag not called after rejected finish: %+v", fake)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if workerCalls != 2 {
+		t.Fatalf("workerCalls=%d, want 2 (first finish rejected, second submit accepted)", workerCalls)
+	}
+	if !strings.Contains(workerMessages, "finish 未被接受") || !strings.Contains(workerMessages, "继续解题") {
+		t.Fatalf("rejection directive missing from next request: %s", workerMessages)
+	}
+}
+
 func TestSanitizeVPNForModelRedactsInlineSecrets(t *testing.T) {
 	raw := "client\nremote 1.2.3.4 1194\n<key>\nPRIVATE-KEY\n</key>\n<auth-user-pass>\nuser\npass\n</auth-user-pass>\n<ca>\nPUBLIC-CA\n</ca>"
 	got := sanitizeVPNForModel(raw)

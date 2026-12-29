@@ -184,6 +184,36 @@ func decideTextOnlyContinuation(hasChallenge bool, challengeID, challengeStatus 
 	return false, consecutive
 }
 
+// shouldRejectEarlyFinish blocks the finish tool from ending an unlimited
+// competition task whose challenge still has unaccepted flags. Run 82693
+// pace-17 called finish at turn 53 with the soft rotation budget still ~4
+// minutes away; accepting it discarded live solver time before the autopilot
+// slice expired. Only the platform marking the challenge solved (or the
+// scheduler's time/budget cutoff) may end an unlimited challenge task.
+func shouldRejectEarlyFinish(hasChallenge bool, challengeID string, ch *model.CompetitionChallenge, noSubmit, unlimited bool) bool {
+	if !hasChallenge || challengeID == "" || noSubmit || !unlimited || ch == nil {
+		return false
+	}
+	if ch.Status == model.ChallengeSolved {
+		return false
+	}
+	if ch.FlagCount > 0 && ch.AcceptedFlags >= ch.FlagCount {
+		return false
+	}
+	return true
+}
+
+// earlyFinishContinuationPrompt tells the model why its finish call was
+// rejected and forces a concrete next action instead of another summary.
+func earlyFinishContinuationPrompt(accepted, total int) string {
+	progress := ""
+	if total > 0 {
+		progress = fmt.Sprintf("（当前已接受 %d/%d 个 flag）", accepted, total)
+	}
+	actions := availableActionToolsHint()
+	return "【finish 未被接受】本题尚未完成" + progress + "，当前为不限额赛事模式，不能用 finish 提前收尾。下一回合必须继续调用至少一个真实工具，禁止只输出计划、解释或总结：选择尚未验证的攻击面，优先用 " + actions + " 做最小验证；出现任何疑似 flag 立即 submit_flag，非标准格式也交给平台判定。只有平台判定全部 flag 已接受或赛事时间耗尽才结束。"
+}
+
 var (
 	volatileFingerprintRE    = regexp.MustCompile(`(?i)(csrf|nonce|session[_-]?id|request[_-]?id|timestamp|expires|_token)`)
 	responseStatusTimingRE   = regexp.MustCompile(`^(HTTP(?:/\d(?:\.\d)?)?\s+\d{3})（[^）\r\n]*）(.*)$`)
@@ -518,6 +548,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 	workerNo := 1
 	aiFails := 0
 	prematureStops := 0
+	finishRejections := 0
 	for maxTurns <= 0 || turns < maxTurns {
 		if ctx.Err() != nil {
 			return finalSummary, stats, ctx.Err()
@@ -802,6 +833,17 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 				} else {
 					result, done, summary = registry.Execute(ctx, name, args)
 					callDur = time.Since(callStart)
+				}
+				if done && name == "finish" {
+					if chNow, _ := r.st.GetChallenge(task.Options.ChallengeID); shouldRejectEarlyFinish(challenge != nil, task.Options.ChallengeID, chNow, submitDisabled(), task.Options.UnlimitedBudget) {
+						finishRejections++
+						accepted, total := chNow.AcceptedFlags, chNow.FlagCount
+						logf("warn", "模型在题目未完成时调用 finish，拒绝提前收尾并注入继续解题指令（第 %d 次）", finishRejections)
+						result = fmt.Sprintf("ERROR: 题目尚未完成（已接受 %d/%d 个 flag），finish 未被接受；请继续解题，不要提前收尾。", accepted, total)
+						done = false
+						summary = ""
+						turnNotes = append(turnNotes, earlyFinishContinuationPrompt(accepted, total))
+					}
 				}
 				callStatus = receiptStatus(result, done)
 				if attemptID > 0 {

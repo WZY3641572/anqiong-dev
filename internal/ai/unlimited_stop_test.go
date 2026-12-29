@@ -68,3 +68,45 @@ func TestTextOnlyContinuationPromptReflectsToolAvailability(t *testing.T) {
 		t.Fatalf("enabled exec_command should remain available in the hint: %q", enabled)
 	}
 }
+
+func TestShouldRejectEarlyFinish(t *testing.T) {
+	tests := []struct {
+		name      string
+		hasCh     bool
+		chID      string
+		ch        *model.CompetitionChallenge
+		noSubmit  bool
+		unlimited bool
+		want      bool
+	}{
+		{"unlimited unfinished finish rejected", true, "ch1", &model.CompetitionChallenge{Status: model.ChallengeSolving, FlagCount: 1, AcceptedFlags: 0}, false, true, true},
+		{"multi flag partial finish rejected", true, "ch1", &model.CompetitionChallenge{Status: model.ChallengeSolving, FlagCount: 3, AcceptedFlags: 2}, false, true, true},
+		{"solved challenge allowed", true, "ch1", &model.CompetitionChallenge{Status: model.ChallengeSolved, FlagCount: 1, AcceptedFlags: 1}, false, true, false},
+		{"accepted count reached allowed", true, "ch1", &model.CompetitionChallenge{Status: model.ChallengeSolving, FlagCount: 3, AcceptedFlags: 3}, false, true, false},
+		{"limited budget unchanged", true, "ch1", &model.CompetitionChallenge{Status: model.ChallengeSolving, FlagCount: 1, AcceptedFlags: 0}, false, false, false},
+		{"pure solving mode unchanged", true, "ch1", &model.CompetitionChallenge{Status: model.ChallengeSolving, FlagCount: 1, AcceptedFlags: 0}, true, true, false},
+		{"non challenge task unchanged", false, "", &model.CompetitionChallenge{Status: model.ChallengeSolving, FlagCount: 1}, false, true, false},
+		{"missing challenge unchanged", true, "ch1", nil, false, true, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldRejectEarlyFinish(tc.hasCh, tc.chID, tc.ch, tc.noSubmit, tc.unlimited); got != tc.want {
+				t.Fatalf("shouldRejectEarlyFinish = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEarlyFinishContinuationPromptDemandsAction(t *testing.T) {
+	t.Setenv("ANQIONG_EXEC_ENABLED", "")
+	got := earlyFinishContinuationPrompt(1, 3)
+	if !strings.Contains(got, "finish 未被接受") || !strings.Contains(got, "1/3") {
+		t.Fatalf("prompt must explain rejection and progress: %q", got)
+	}
+	if !strings.Contains(got, "submit_flag") || !strings.Contains(got, "http_raw/http_request") {
+		t.Fatalf("prompt must demand concrete target-facing action: %q", got)
+	}
+	if strings.Contains(got, "exec_command") {
+		t.Fatalf("disabled exec_command must not be suggested: %q", got)
+	}
+}
