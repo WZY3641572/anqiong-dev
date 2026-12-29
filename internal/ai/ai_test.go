@@ -82,6 +82,61 @@ func TestPlannerPrePlanning(t *testing.T) {
 	}
 }
 
+func TestPlannerPlanTimeoutFallsBackToWorker(t *testing.T) {
+	oldTimeout := plannerPlanTimeout
+	plannerPlanTimeout = 150 * time.Millisecond
+	defer func() { plannerPlanTimeout = oldTimeout }()
+
+	var mu sync.Mutex
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		if len(req.Tools) == 0 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Worker 最终结论"},"finish_reason":"stop"}],"usage":{"total_tokens":5}}`)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := &model.Provider{Name: "mock", Kind: "openai", BaseURL: server.URL, Model: "mock-model", Temperature: 0.2, Enabled: true}
+	if err := st.CreateProvider(p, "test-key"); err != nil {
+		t.Fatal(err)
+	}
+	project := &model.Project{ID: "p1", Name: "测试项目", Authorized: true, Targets: []string{"http://127.0.0.1"}, MandateStrength: "active", AuthorizationBasis: "LAB"}
+	task := &model.Task{ID: "t1", Name: "AI 验证", Mode: "ai"}
+	r := &Runner{st: st, hub: events.NewHub()}
+	summary, err := r.Analyze(context.Background(), project, task, func(level, format string, args ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary != "Worker 最终结论" {
+		t.Fatalf("summary = %q", summary)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != 2 {
+		t.Fatalf("expected timed-out planner + worker calls, got %d", requests)
+	}
+}
+
 func TestIntentGateBlocksActionTool(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(dir, dir+"/test.db")

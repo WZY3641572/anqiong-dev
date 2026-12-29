@@ -21,6 +21,11 @@ import (
 	"anqiong/internal/store"
 )
 
+// plannerPlanTimeout 限制可选的前置规划阶段时长。推理模型在 Planner 调用上
+// 连续耗尽 16k/32k/64k 预算时可能拖掉 4~6 分钟，挤占 10 分钟公平轮转窗口；
+// 超时直接退回单 Agent 流程，把时间留给真正的信息收集与验证。
+var plannerPlanTimeout = 3 * time.Minute
+
 type Runner struct {
 	cfg   *config.Config
 	st    *store.Store
@@ -451,7 +456,9 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 			"stage": "planner", "plan": truncate(plan, 2000), "cached": true,
 		}})
 	} else {
-		planResult, planErr := r.completeWithFallback(ctx, ChatOptions{Messages: plannerMessages, MaxTokens: 16384, Role: "planner"}, logf)
+		planCtx, cancelPlan := context.WithTimeout(ctx, plannerPlanTimeout)
+		planResult, planErr := r.completeWithFallback(planCtx, ChatOptions{Messages: plannerMessages, MaxTokens: 16384, Role: "planner"}, logf)
+		cancelPlan()
 		modelRequests++
 		if planErr != nil {
 			logf("warn", "Planner 前置规划失败，退回单 Agent 流程：%v", planErr)
