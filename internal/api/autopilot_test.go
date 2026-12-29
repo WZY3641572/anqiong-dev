@@ -58,6 +58,23 @@ func TestPrioritizeReusableChallenges(t *testing.T) {
 	}
 }
 
+func TestOrderAutopilotQueuePrioritizesNeverStartedOverAttempted(t *testing.T) {
+	in := []*model.CompetitionChallenge{
+		{Title: "pace-18", Difficulty: "hard", Points: 2100, FlagCount: 3, AcceptedFlags: 1, TaskID: "task-18"},
+		{Title: "pace-04", Difficulty: "hard", Points: 700, FlagCount: 1, TaskID: "task-04"},
+		{Title: "pace-21", Difficulty: "hard", Points: 2100, FlagCount: 3},
+		{Title: "pace-22", Difficulty: "hard", Points: 2100, FlagCount: 3},
+		{Title: "pace-24", Difficulty: "medium", Target: "10.0.161.150:80", Points: 1350, FlagCount: 3, AcceptedFlags: 2, TaskID: "task-24"},
+	}
+	got := orderAutopilotQueue(in, true)
+	want := []string{"pace-24", "pace-21", "pace-22", "pace-18", "pace-04"}
+	for i, title := range want {
+		if got[i].Title != title {
+			t.Fatalf("queue[%d]=%s want %s (full=%v)", i, got[i].Title, title, got)
+		}
+	}
+}
+
 func TestOrderAutopilotQueueFairBreadthFirst(t *testing.T) {
 	mk := func(title, difficulty, target string, points, flags, accepted int) *model.CompetitionChallenge {
 		return &model.CompetitionChallenge{Title: title, Difficulty: difficulty, Target: target, Points: points, FlagCount: flags, AcceptedFlags: accepted}

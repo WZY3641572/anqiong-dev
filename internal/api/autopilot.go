@@ -238,6 +238,13 @@ func orderAutopilotQueue(queue []*model.CompetitionChallenge, fairRotation bool)
 		if ar != br {
 			return ar
 		}
+		// 已有容器（Target）优先复用；其余题里从未启动过的题（TaskID 为空）
+		// 必须先于已尝试过的题拿到一次容器。否则重启后已有部分 flag 的题会因
+		// 优先级靠前反复续跑，长链新高分题可能整场 0 任务、0 token 直到终局。
+		au, bu := strings.TrimSpace(a.TaskID) == "", strings.TrimSpace(b.TaskID) == ""
+		if au != bu {
+			return au
+		}
 		ap, bp := a.AcceptedFlags > 0, b.AcceptedFlags > 0
 		if ap != bp {
 			return ap
