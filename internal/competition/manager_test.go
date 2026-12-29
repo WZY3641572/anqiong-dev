@@ -444,6 +444,7 @@ func TestSubmitFlagCachesPlatformDuplicate(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		step++
 		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": "duplicate", "message": "flag_index=0 already correctly submitted"})
 	}))
 	defer server.Close()
@@ -463,8 +464,11 @@ func TestSubmitFlagCachesPlatformDuplicate(t *testing.T) {
 	}
 	m := NewManager(st, dir)
 	sub1, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, "flag{same_value_123}")
-	if err != nil || sub1.Verdict != model.SubmissionRejected {
-		t.Fatalf("first submit should be rejected duplicate: %+v err=%v", sub1, err)
+	if err != nil || sub1.Verdict != model.SubmissionDuplicate {
+		t.Fatalf("first submit should be classified as duplicate: %+v err=%v", sub1, err)
+	}
+	if !strings.Contains(sub1.Message, "flag_index=0") {
+		t.Fatalf("duplicate response should preserve flag_index for model guidance: %q", sub1.Message)
 	}
 	before := step
 	sub2, err := m.SubmitFlag(context.Background(), comp.ID, ch.ID, "flag{same_value_123}")

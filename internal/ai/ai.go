@@ -33,6 +33,12 @@ type Runner struct {
 	// 角色节点长期记忆在 cfg 为空（单测）时退化为进程内缓存。
 	memMu sync.Mutex
 	mem   map[string]string
+
+	// 推理模型会周期性地把输出预算全部耗在隐藏 reasoning 上。记住同一
+	// 端点/角色已成功使用过的更高预算，后续调用直接从这里起步，避免每次
+	// 都先烧一轮小预算再翻倍重试。
+	reasoningMu    sync.Mutex
+	reasoningFloor map[string]int
 }
 
 // FlagSubmitter 由赛事域实现，避免 ai 包反向依赖 competition 包。
@@ -922,8 +928,8 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 					if r.flags != nil && task.Options.CompetitionID != "" && task.Options.ChallengeID != "" {
 						sub, err := r.flags.SubmitFlag(ctx, task.Options.CompetitionID, task.Options.ChallengeID, fl)
 						if err == nil && sub != nil && sub.Verdict == model.SubmissionDuplicate {
-							logf("warn", "harness 识别到已接受过的重复 flag，跳过重复提交")
-							turnNotes = append(turnNotes, "【重复 flag】该串是本挑战已经提交并获接受的旧 flag，平台已跳过重复提交。不要再次提交同一值；继续在同一容器寻找剩余 flag，直到 correct_flag_count == total_flag_count。")
+							logf("warn", "harness 识别到重复 flag，跳过重复提交或提示该 flag_index 已完成")
+							turnNotes = append(turnNotes, duplicateSubmissionTurnNote(sub.Message))
 							continue
 						}
 						if err == nil && sub != nil && sub.Verdict == model.SubmissionAccepted {
@@ -944,7 +950,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 						}
 						if err == nil && sub != nil {
 							logf("warn", "harness 自动提交未被接受（verdict=%s）", sub.Verdict)
-							turnNotes = append(turnNotes, "【harness 已自动提交候选 flag】"+fl+"，平台判定 "+sub.Verdict+"（"+truncate(sub.Message, 200)+"）。若该串只是误报可忽略；若确认是正确 flag 的变体，请按平台要求的完整格式再次调用 submit_flag。")
+							turnNotes = append(turnNotes, "【harness 已自动提交候选 flag】"+fl+"，平台判定 "+sub.Verdict+"（"+truncate(sub.Message, 200)+"）。不要重复提交同一候选或它的格式变体；请核对证据，若该候选是误报则继续寻找新的 flag，若确认题目已全部完成则调用 finish。")
 							continue
 						}
 						if err != nil {
@@ -1212,6 +1218,18 @@ func rotationHint(n int) string {
 // flagPattern 不做具体前缀硬编码：任何 2~32 位字母数字前缀 + {内容} 都可能是
 // CTF flag（flag{...}、FLAG{...}、DASCTF{...}、PACE{...}、ISCC{...} 等）。
 // 内容字符集排除引号/空白/括号/冒号/分号，避免把 JS 对象字面量误判成 flag。
+var duplicateFlagIndexPattern = regexp.MustCompile(`(?i)flag_index\s*=\s*(\d+)`)
+
+// duplicateSubmissionTurnNote 将平台的 duplicate 语义转成明确的行动指令：
+// TSecBench 对同一 flag_index 的其它字符串/轮换值也返回 duplicate，因此不能
+// 让模型误以为“换个格式再交一次”有用。
+func duplicateSubmissionTurnNote(message string) string {
+	if m := duplicateFlagIndexPattern.FindStringSubmatch(message); len(m) > 1 {
+		return "【重复 flag】平台返回 duplicate：flag_index=" + m[1] + " 已经正确提交过。不要再次提交同一值，也不要提交这个 flag_index 的任何格式变体或轮换值；继续在同一容器寻找其他 flag，直到 correct_flag_count == total_flag_count。"
+	}
+	return "【重复 flag】平台返回 duplicate：该 flag 已经正确提交过。不要再次提交同一值或它的格式变体；继续在同一容器寻找其他 flag，直到 correct_flag_count == total_flag_count。"
+}
+
 var flagPattern = regexp.MustCompile(`(?i)\b[A-Za-z][A-Za-z0-9_\-]{1,31}\{[A-Za-z0-9_\-+=@#$%^&*!?./]{4,200}\}`)
 
 // explicit flag 键值对（flag=xxx / answer: xxx）用于兼容不带花括号的题。

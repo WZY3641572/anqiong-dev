@@ -1055,6 +1055,9 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 			if prev == nil || prev.FlagHash == "" || prev.FlagHash != flagHash {
 				continue
 			}
+			if prev.Verdict == model.SubmissionDuplicate {
+				return &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, FlagPreview: previewFlag(flag), FlagHash: flagHash, Verdict: model.SubmissionDuplicate, Message: "平台此前已判定该值为重复提交（flag_index 已正确提交过）；已跳过重复请求，请寻找该题其它 flag。"}, nil
+			}
 			if prev.Verdict == model.SubmissionAccepted {
 				return &model.CompetitionSubmission{CompetitionID: competitionID, ChallengeID: challengeID, FlagPreview: previewFlag(flag), FlagHash: flagHash, Verdict: model.SubmissionDuplicate, Message: "该 flag 已在本挑战中提交并获接受，属于重复提交；已跳过平台请求，请继续寻找剩余 flag。"}, nil
 			}
@@ -1130,6 +1133,11 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 			_ = m.st.SetChallengeSolved(ch.ID, sub.FlagPreview)
 		}
 		m.invalidateListCache(comp.ID)
+	} else if isDuplicateSubmissionResponse(resp.StatusCode, respBody) {
+		// TSecBench 对已经正确提交过的 flag_index 的其它字符串/变体也返回
+		// HTTP 409 + code=duplicate。这是“该槽位已完成”的语义，不是错误候选，
+		// 必须单独标记，避免上层把 duplicate 当成 rejected 并诱导模型重试变体。
+		sub.Verdict = model.SubmissionDuplicate
 	} else {
 		sub.Verdict = model.SubmissionRejected
 	}
@@ -1137,6 +1145,17 @@ func (m *Manager) SubmitFlag(ctx context.Context, competitionID, challengeID, fl
 		return nil, err
 	}
 	return sub, nil
+}
+
+// isDuplicateSubmissionResponse 识别平台返回的“该 flag_index 已提交过”
+// 响应。当前适配器固定返回 409，并把 duplicate 放在 code / message 中；
+// 兼容不同大小写和旧版仅含 already correctly submitted 的错误文案。
+func isDuplicateSubmissionResponse(status int, body []byte) bool {
+	if status != http.StatusConflict {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	return strings.Contains(lower, `"duplicate"`) || strings.Contains(lower, "already correctly submitted")
 }
 
 func submitFlagCounts(body []byte) (int, int) {

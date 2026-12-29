@@ -226,6 +226,38 @@ func shouldRetrySameProvider(err error, streaming bool) bool {
 	return true
 }
 
+func reasoningBudgetKey(p *model.ProviderSecret, role string) string {
+	id, modelName := "", ""
+	if p != nil {
+		id = strings.TrimSpace(p.ID)
+		modelName = strings.TrimSpace(p.Model)
+		if id == "" {
+			id = strings.TrimSpace(p.BaseURL) + "|" + modelName
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(role)) + "|" + id + "|" + modelName
+}
+
+func (r *Runner) reasoningBudgetFloor(key string) int {
+	r.reasoningMu.Lock()
+	defer r.reasoningMu.Unlock()
+	return r.reasoningFloor[key]
+}
+
+func (r *Runner) rememberReasoningBudget(key string, budget int) {
+	if budget <= 0 {
+		return
+	}
+	r.reasoningMu.Lock()
+	defer r.reasoningMu.Unlock()
+	if r.reasoningFloor == nil {
+		r.reasoningFloor = map[string]int{}
+	}
+	if budget > r.reasoningFloor[key] {
+		r.reasoningFloor[key] = budget
+	}
+}
+
 // completeWithFallback 按启用顺序尝试模型端点。429/5xx/网络错误先在同一端点
 // 做短暂退避重试，仍失败才切到下一个；鉴权/参数错误也继续尝试，避免某个坏端点
 // 拖死整个任务。
@@ -238,24 +270,29 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 	var failures []string
 	allReasoningBudget := true
 	var lastErr error
-	retryReasoning := func(p *model.ProviderSecret, res *ChatResult, err error) (*ChatResult, error) {
+	retryReasoning := func(p *model.ProviderSecret, baseOpts ChatOptions, budgetKey string, res *ChatResult, err error) (*ChatResult, error) {
 		// 推理模型（如 glm-5.3-flash / deepseek-v4.1-flash）会先用隐藏 reasoning
 		// 消耗预算，小预算下 content 为空。自动用翻倍预算重试同一端点，最多两次
 		// （16384 → 32768 → 65536）。2026-12-28 run 81241 实测 32768 仍可能被
 		// 推理吃满，因此上限提高到 65536，并与网关实测支持的 max_tokens 对齐。
-		budget := opts.MaxTokens
+		budget := baseOpts.MaxTokens
 		for attempt := 0; errors.Is(err, ErrReasoningBudget) && attempt < 2; attempt++ {
 			next := retryBudget(budget)
 			if next <= budget {
 				break
 			}
 			budget = next
-			retryOpts := opts
+			retryOpts := baseOpts
 			retryOpts.MaxTokens = budget
 			if logf != nil {
 				logf("warn", "端点 %s 推理预算耗尽，用 %d tokens 重试（%d/2）", p.Name, retryOpts.MaxTokens, attempt+1)
 			}
 			res, err = r.complete(ctx, p, retryOpts)
+		}
+		if err == nil && budget > baseOpts.MaxTokens {
+			// 只在翻倍后的预算确实成功时抬高下限；后续同一端点/角色直接
+			// 从成功预算起步，避免每轮先白烧一次隐藏推理。
+			r.rememberReasoningBudget(budgetKey, budget)
 		}
 		return res, err
 	}
@@ -266,11 +303,16 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 		if i > 0 && logf != nil {
 			logf("warn", "模型切换到备用端点 %s（%s）", p.Name, p.Model)
 		}
-		res, err := r.complete(ctx, p, opts)
-		res, err = retryReasoning(p, res, err)
+		budgetKey := reasoningBudgetKey(p, opts.Role)
+		callOpts := opts
+		if floor := r.reasoningBudgetFloor(budgetKey); floor > callOpts.MaxTokens {
+			callOpts.MaxTokens = floor
+		}
+		res, err := r.complete(ctx, p, callOpts)
+		res, err = retryReasoning(p, callOpts, budgetKey, res, err)
 		delays := retryDelaysForError(err)
 		for attempt, delay := range delays {
-			if err == nil || !shouldRetrySameProvider(err, opts.Stream) {
+			if err == nil || !shouldRetrySameProvider(err, callOpts.Stream) {
 				break
 			}
 			if ctx.Err() != nil {
@@ -282,8 +324,8 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 			if waitErr := waitProviderRetry(ctx, delay); waitErr != nil {
 				return nil, waitErr
 			}
-			res, err = r.complete(ctx, p, opts)
-			res, err = retryReasoning(p, res, err)
+			res, err = r.complete(ctx, p, callOpts)
+			res, err = retryReasoning(p, callOpts, budgetKey, res, err)
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

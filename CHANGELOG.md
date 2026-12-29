@@ -1,5 +1,11 @@
 # 更新日志
 
+## 4.12.7（2026-12-29）
+
+- **修正平台 duplicate 语义，减少重复/变体提交**：TSecBench 对已正确提交过的 `flag_index` 的其它字符串/轮换值返回 HTTP 409 + `code=duplicate`，旧逻辑统一记成 `rejected`，上层提示还会诱导模型“若是正确 flag 变体请再次提交”。现在 `SubmitFlag` 将 409 duplicate 明确记为 `SubmissionDuplicate`，同一值再次提交时本地直接跳过；自动捕获提示解析 `flag_index=N`，明确要求不要提交该 index 的任何格式变体或轮换值，继续寻找其他 flag；普通错误候选也不再鼓励重复提交。
+- **推理预算成功下限跨调用记忆**：实盘 18720 对同一端点反复出现“小预算烧完 hidden reasoning → 翻倍重试成功”，下次调用仍从小预算重来。现在按端点+角色记住翻倍后实际成功的预算下限（上限 65536），后续请求直接以该预算起步，减少一轮空转及其隐藏推理 token；未触发预算耗尽的调用不受影响。
+- **回归测试**：更新 `TestSubmitFlagCachesPlatformDuplicate` 覆盖 409 duplicate 分类、保留 `flag_index` 与本地去重；新增 `TestReasoningBudgetFloorPersists` 与 `TestDuplicateSubmissionTurnNote`。
+
 ## 4.12.6（2026-12-29）
 
 - **修复多入口题漏登记首个 container_addr**：`StartChallenge` 将非主入口写入题面「【本题其他入口】」时误从 `addrs[1:]` 开始遍历；当 `pickPrimary` 选中的主入口不是数组首项时，首项入口会被永久漏掉（实盘 pace-28 的 `10.0.160.136:8080` 未进入任务目标与题面）。改为遍历全部入口并跳过主入口，确保所有容器地址都纳入题面、项目授权范围与任务目标。

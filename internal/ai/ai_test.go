@@ -211,6 +211,64 @@ func TestRetryBudgetFloor(t *testing.T) {
 	}
 }
 
+func TestReasoningBudgetFloorPersists(t *testing.T) {
+	var mu sync.Mutex
+	var budgets []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		mu.Lock()
+		budgets = append(budgets, req.MaxTokens)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if req.MaxTokens < 4096 {
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"completion_tokens":1600,"total_tokens":1700}}`)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"规划结果"},"finish_reason":"stop"}],"usage":{"completion_tokens":50,"total_tokens":100}}`)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := &model.Provider{Name: "reasoning", Kind: "openai", BaseURL: server.URL, Model: "reasoning-model", Temperature: 0.2, Enabled: true}
+	if err := st.CreateProvider(p, "test-key"); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st, hub: events.NewHub()}
+	opts := ChatOptions{Messages: []ChatMessage{{Role: "user", Content: "测试"}}, MaxTokens: 1600}
+	for i := 0; i < 2; i++ {
+		if _, err := r.completeWithFallback(context.Background(), opts, nil); err != nil {
+			t.Fatalf("call %d failed: %v", i+1, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(budgets) != 3 {
+		t.Fatalf("expected 3 model requests (1600, 4096, then floor 4096), got %v", budgets)
+	}
+	if budgets[0] != 1600 || budgets[1] != 4096 || budgets[2] != 4096 {
+		t.Fatalf("reasoning budget floor not persisted across calls: %v", budgets)
+	}
+}
+
+func TestDuplicateSubmissionTurnNote(t *testing.T) {
+	note := duplicateSubmissionTurnNote(`{"code":"duplicate","message":"flag_index=2 already correctly submitted"}`)
+	if !strings.Contains(note, "flag_index=2") || !strings.Contains(note, "不要提交这个 flag_index") {
+		t.Fatalf("duplicate note must forbid resubmitting the same flag index: %s", note)
+	}
+	if note := duplicateSubmissionTurnNote("already correctly submitted"); !strings.Contains(note, "不要再次提交同一值") {
+		t.Fatalf("fallback duplicate note missing guidance: %s", note)
+	}
+}
+
 type fakeFlagSubmitter struct {
 	called bool
 	flag   string
