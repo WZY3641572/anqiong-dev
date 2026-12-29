@@ -132,8 +132,11 @@ func TestFairPartialFollowupAndRequeueGate(t *testing.T) {
 func TestApplyUnlimitedScheduleSlice(t *testing.T) {
 	opts := model.TaskOptions{UnlimitedBudget: true, TimeBudgetSeconds: 28000, MaxTimeBudgetSeconds: 28000, TokenBudget: 0, MaxModelRequests: 0}
 	applyUnlimitedScheduleSlice(&opts, 30*time.Minute)
-	if opts.TimeBudgetSeconds != 1800 || opts.MaxTimeBudgetSeconds != 1800 || opts.ScheduleSliceSeconds != 1800 {
+	if opts.ScheduleSliceSeconds != 1800 || opts.MaxTimeBudgetSeconds != 1800 {
 		t.Fatalf("unlimited schedule slice not applied: %+v", opts)
+	}
+	if opts.TimeBudgetSeconds != 1680 {
+		t.Fatalf("TimeBudgetSeconds should reserve 120s for graceful wrap-up, got %d", opts.TimeBudgetSeconds)
 	}
 	if opts.TokenBudget != 0 || opts.MaxModelRequests != 0 {
 		t.Fatalf("schedule slice must not introduce token/request caps: %+v", opts)
@@ -145,8 +148,17 @@ func TestApplyUnlimitedScheduleSlice(t *testing.T) {
 	}
 	short := model.TaskOptions{UnlimitedBudget: true}
 	applyUnlimitedScheduleSlice(&short, 30*time.Second)
-	if short.ScheduleSliceSeconds != 180 {
+	if short.ScheduleSliceSeconds != 180 || short.MaxTimeBudgetSeconds != 180 {
 		t.Fatalf("schedule slice should have a 3m floor, got %+v", short)
+	}
+	if short.TimeBudgetSeconds != 144 {
+		t.Fatalf("3m slice should reserve 36s for wrap-up, got %d", short.TimeBudgetSeconds)
+	}
+	if got := scheduleSliceWrapReserve(30 * time.Minute); got != 120*time.Second {
+		t.Fatalf("30m slice reserve = %s, want 120s", got)
+	}
+	if got := scheduleSliceWrapReserve(3 * time.Minute); got != 36*time.Second {
+		t.Fatalf("3m slice reserve = %s, want 36s", got)
 	}
 }
 

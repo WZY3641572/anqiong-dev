@@ -1,5 +1,10 @@
 # 更新日志
 
+## 4.12.2（2026-12-29）
+
+- **公平轮转时段末尾预留收尾缓冲**：`applyUnlimitedScheduleSlice` 将 `TimeBudgetSeconds` 设为完整槽位减去最多 120 秒（3 分钟短槽位按 20% 预留、最低 30 秒），`MaxTimeBudgetSeconds` 与外层 engine 超时仍保留完整槽位。AI 主循环在软预算到点后优雅收束并生成报告，避免模型单次长推理撞上硬 deadline 被 `context deadline exceeded` 截断。仍不设 Token/请求/轮次硬上限。
+- **回归测试**：`TestApplyUnlimitedScheduleSlice` 覆盖 30 分钟槽位（1680/1800s）与 3 分钟地板槽位（144/180s）及预留计算。
+
 ## 4.12.1（2026-12-29）
 
 - **内置红队渗透插件 `dsh-redteam`**：迁入 `dsh-purge-optimized` 1.1.91-opt.3 的 23 个红队技能文档，覆盖主动扫描、Web 指纹、目录爆破、凭据攻击、未授权服务利用、Nuclei 扫描、代理/隧道、横向移动、WebShell 等主题；保留上游 `HunYiSage/dsh-purge` 与本分支 `lzzzz666888/dsh-purge-optimized` 的 Apache-2.0 署名与 LICENSE/NOTICE。

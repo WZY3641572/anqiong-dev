@@ -873,8 +873,24 @@ func (s *Server) createChallengeTaskWithSchedule(ctx context.Context, comp *mode
 	return task, nil
 }
 
+// scheduleSliceWrapReserve 给公平轮转时段末尾预留收尾缓冲：AI 主循环在
+// TimeBudgetSeconds 到点后优雅退出并生成报告，外层 engine context 仍允许到
+// 完整 ScheduleSliceSeconds，避免模型单次长推理把任务卡在硬 deadline 上。
+func scheduleSliceWrapReserve(slice time.Duration) time.Duration {
+	reserve := slice / 5
+	if reserve < 30*time.Second {
+		reserve = 30 * time.Second
+	}
+	if reserve > 120*time.Second {
+		reserve = 120 * time.Second
+	}
+	return reserve
+}
+
 // applyUnlimitedScheduleSlice 把轮转时长写入不限额度任务的选项。
 // 非不限额度/未配置轮转时原样返回，确保旧动态预算路径不受影响。
+// TimeBudgetSeconds 比完整槽位短一段收尾缓冲，MaxTimeBudgetSeconds 与外层
+// engine 超时保持完整槽位；不引入 Token/请求/轮次硬上限。
 func applyUnlimitedScheduleSlice(opts *model.TaskOptions, scheduleSlice time.Duration) {
 	if opts == nil || scheduleSlice <= 0 || !opts.UnlimitedBudget {
 		return
@@ -883,7 +899,13 @@ func applyUnlimitedScheduleSlice(opts *model.TaskOptions, scheduleSlice time.Dur
 	if secs < 180 {
 		secs = 180
 	}
-	opts.TimeBudgetSeconds = secs
+	full := time.Duration(secs) * time.Second
+	reserve := scheduleSliceWrapReserve(full)
+	soft := secs - int(reserve.Round(time.Second).Seconds())
+	if soft < 60 {
+		soft = 60
+	}
+	opts.TimeBudgetSeconds = soft
 	opts.MaxTimeBudgetSeconds = secs
 	opts.ScheduleSliceSeconds = secs
 }

@@ -619,7 +619,7 @@ func (r *Runner) analyze(ctx context.Context, project *model.Project, task *mode
 		}
 		if timeBudget > 0 && time.Since(startedAI) >= timeBudget {
 			if task.Options.ScheduleSliceSeconds > 0 {
-				budgetStop = fmt.Sprintf("本轮公平轮转时段 %s 已到，停止本轮以释放容器槽位；交接与已得 flag 保留，稍后自动续跑。", timeBudget)
+				budgetStop = fmt.Sprintf("本轮公平轮转时段即将结束（软预算 %s 已到，已预留收尾时间），停止本轮以释放容器槽位；交接与已得 flag 保留，稍后自动续跑。", timeBudget)
 			} else {
 				budgetStop = fmt.Sprintf("已达到时间预算 %s，停止继续推理。", timeBudget)
 			}
