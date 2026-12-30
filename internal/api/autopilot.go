@@ -265,30 +265,40 @@ func orderAutopilotQueue(queue []*model.CompetitionChallenge, fairRotation bool)
 }
 
 // promoteNeverStartedChallenges 在每次有任务结束、槽位重新补题时，把仍未启动过
-// 的题重新提升到已有容器题之后、所有已尝试题之前，避免首轮 409/503 退避后
-// 从未启动题被永久留在队尾直到终局（run 83439 pace-21/22 0 任务）。已有 Target
-// 的题必须继续排在最前，以免重启或补槽时浪费仍可复用的远端容器。
+// 的题提升到队首，优先于已有 Target 的续跑题和其他已尝试题。仅把从未启动题放在
+// “已有 Target 题之后”仍会饥饿：run 83439 中 3 个可复用题正好填满槽位，pace-21/22
+// 在 409/503 退避后直到终局仍是 0 任务。容器释放后立即让未覆盖题先拿到槽位，
+// 已尝试题保持原相对顺序，随后再复用 Target 容器。
 func promoteNeverStartedChallenges(queue []*model.CompetitionChallenge) []*model.CompetitionChallenge {
 	if len(queue) < 2 {
 		return queue
 	}
 	out := make([]*model.CompetitionChallenge, 0, len(queue))
 	for _, ch := range queue {
-		if strings.TrimSpace(ch.Target) != "" {
+		if strings.TrimSpace(ch.TaskID) == "" && strings.TrimSpace(ch.Target) == "" {
 			out = append(out, ch)
 		}
 	}
 	for _, ch := range queue {
-		if strings.TrimSpace(ch.Target) == "" && strings.TrimSpace(ch.TaskID) == "" {
+		if strings.TrimSpace(ch.TaskID) != "" && strings.TrimSpace(ch.Target) != "" {
 			out = append(out, ch)
 		}
 	}
 	for _, ch := range queue {
-		if strings.TrimSpace(ch.Target) == "" && strings.TrimSpace(ch.TaskID) != "" {
+		if strings.TrimSpace(ch.TaskID) != "" && strings.TrimSpace(ch.Target) == "" {
 			out = append(out, ch)
 		}
 	}
 	return out
+}
+
+func hasNeverStartedChallenge(queue []*model.CompetitionChallenge) bool {
+	for _, ch := range queue {
+		if strings.TrimSpace(ch.TaskID) == "" && strings.TrimSpace(ch.Target) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -302,6 +312,11 @@ const (
 	startResourceInitialBackoff = 20 * time.Second
 	startResourceSecondBackoff  = 30 * time.Second
 	startResourceMaxBackoff     = 45 * time.Second
+	// neverStartedPriorityMaxWait 是空槽优先等待从未启动题的上限。容器刚释放时
+	// 409/503 可能持续几十秒；在窗口内每次补槽都重新提升未启动题，避免一次
+	// 退避就把它轮转到队尾、让已尝试题占满槽位直到终局。超过窗口后允许其他题
+	// 先跑，防止单题平台异常永久冻结并发（仍会在下一次轮转重新获得优先权）。
+	neverStartedPriorityMaxWait = 3 * time.Minute
 	// startPendingPollBackoff 是确认 TSecBench pending 容器的短轮询间隔。
 	// 503 resource_unavailable 后容器往往已在远端排队；单次列表查询只读，
 	// 8 秒确认一次能尽快接管刚就绪的容器，同时避免重复 /start 与误 close。
@@ -522,6 +537,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	resourceUnavailableLevel := 0
 	slotConflicts := 0
 	var backpressureUntil time.Time
+	var unstartedPrioritySince time.Time
 	// 模型端点整体不可用时进入指数退避：保留题目容器与 solving 状态，等模型
 	// 恢复后再继续。禁止像 12-24 run 75423 那样反复重开 0 token 任务：CodeBuddy
 	// 配额耗尽叠加部分 flag 续跑 key 误用 task ID，35 分钟空转了 407 个任务。
@@ -548,6 +564,19 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			// burn start requests. The wait loop re-invokes fill every 5s, so
 			// backpressure resolves as soon as an active task closes its slot.
 			return
+		}
+		if fairRotation && len(active) < maxConcurrent && hasNeverStartedChallenge(queue) {
+			if unstartedPrioritySince.IsZero() {
+				unstartedPrioritySince = time.Now()
+			}
+			if time.Since(unstartedPrioritySince) < neverStartedPriorityMaxWait {
+				// 每次真正有槽位可补时都重新提升未启动题，而不是只在任务收尾
+				// 批处理结束后做一次。409/503 退避会把它临时放到队尾，若下次
+				// fill 不重新提升，已尝试题会在容器释放瞬间抢走全部槽位。
+				queue = promoteNeverStartedChallenges(queue)
+			}
+		} else if !hasNeverStartedChallenge(queue) {
+			unstartedPrioritySince = time.Time{}
 		}
 		// 503 只暂存失败题并继续尝试同轮后续候选，避免平台单题启动失败
 		// 冻结所有空槽；fill 返回时再按“未启动优先、超额轮转队尾”并回队列。
