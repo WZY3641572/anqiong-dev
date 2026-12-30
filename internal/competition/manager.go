@@ -729,6 +729,24 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 		ch.Status = model.ChallengeRunning
 		return ch, nil
 	}
+	// TSecBench 的 /start 网关超时（HTTP 503 resource_unavailable）时，远端
+	// 往往已经把容器排入启动队列并返回 container_status=pending。旧逻辑收到
+	// 503 立即 bestEffortClose 并继续抢下一题，会把仍在启动的容器关掉，同时
+	// 新 /start 又因第三槽被占而继续 503，形成反复 pending/close 的空转。
+	// 因此发起新启动前先对一次远端题目列表：已 available 就直接接管全部入口，
+	// 仍 pending 则只返回“正在启动”，由调度器短退避后继续确认，重复 /start
+	// 与误关容器都不再发生。
+	if status, addrs, containerID := m.remoteChallengeState(ctx, comp, ch.ExternalID); status != "" {
+		switch status {
+		case "pending", "starting", "start_pending":
+			return nil, fmt.Errorf("远端实例正在启动（container_status=%s），稍后重试", status)
+		case "available", "ready", "running":
+			if len(addrs) > 0 {
+				return m.adoptStartedChallenge(comp, ch, addrs, containerID)
+			}
+			return nil, fmt.Errorf("远端实例正在启动（container_status=%s，地址尚未就绪），稍后重试", status)
+		}
+	}
 	path := replacePath(startPath, ch.ExternalID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL(comp.APIBase, path), bytes.NewReader([]byte("{}")))
 	if err != nil {
@@ -755,6 +773,12 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 		// the queue item stays retryable instead of being poisoned as failed.
 		if resp.StatusCode == http.StatusConflict || strings.Contains(string(body), "max active") {
 			return nil, fmt.Errorf("远端实例名额暂满（HTTP 409），稍后重试: %s", truncate(string(body), 200))
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable && isResourceUnavailableBody(body) {
+			// 503 resource_unavailable 是“资源暂未就绪/启动请求超时”，容器可能
+			// 正在 pending 启动中；此时绝不能立刻 close，否则刚排上的第三槽会
+			// 被我们自己释放掉并持续空转。保留远端现场，交给下一次确认接管。
+			return nil, fmt.Errorf("远端服务暂时不可用（HTTP 503），稍后重试: %s", truncate(string(body), 200))
 		}
 		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 			// TSecBench 网关 504（stgw）实测会在容器已经排上之后返回超时：
@@ -783,6 +807,16 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 		// challenge's container or a dead service.
 		_ = m.st.SetChallengeTarget(ch.ID, "", containerID, model.ChallengeFailed, "赛事平台未返回 container_addr")
 		return nil, fmt.Errorf("赛事平台未返回 container_addr；已丢弃旧地址，请重新启动")
+	}
+	return m.adoptStartedChallenge(comp, ch, addrs, containerID)
+}
+
+// adoptStartedChallenge 把远端已经 available 的容器入口写入本地题目记录。
+// /start 返回容器地址与之后从远端列表确认到 available 容器共用同一条路径，
+// 保证多入口题在“503 超时后接管”时同样登记全部入口与授权范围。
+func (m *Manager) adoptStartedChallenge(comp *model.CompetitionSecret, ch *model.CompetitionChallenge, addrs []string, containerID string) (*model.CompetitionChallenge, error) {
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("远端容器没有可用入口地址")
 	}
 	target := pickPrimary(addrs)
 	if err := m.st.SetChallengeTarget(ch.ID, target, containerID, model.ChallengeRunning, ""); err != nil {
@@ -819,6 +853,49 @@ func (m *Manager) StartChallenge(ctx context.Context, challengeID string) (*mode
 	}
 	m.invalidateListCache(comp.ID)
 	return ch, nil
+}
+
+func isResourceUnavailableBody(body []byte) bool {
+	low := strings.ToLower(string(body))
+	return strings.Contains(low, "resource_unavailable") ||
+		strings.Contains(low, "resource not ready") ||
+		strings.Contains(low, "request timeout")
+}
+
+// remoteChallengeState 读取远端题目列表里指定题目的容器状态与入口，不写库。
+// 仅用于 StartChallenge 发起新启动前的对账：TSecBench 的 503 网关超时可能
+// 实际已经把容器排到 pending；若已 available 则直接接管，若仍 pending 则等待，
+// 不再发送重复 /start。列表请求失败时返回空状态，调用方按原流程启动。
+func (m *Manager) remoteChallengeState(ctx context.Context, comp *model.CompetitionSecret, externalID string) (string, []string, string) {
+	path := fallback(comp.ListPath, "/api/challenges")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(comp.APIBase, path), nil)
+	if err != nil {
+		return "", nil, ""
+	}
+	for k, v := range m.authHeaders(comp) {
+		req.Header.Set(k, v)
+	}
+	m.incRequest(comp.ID, "list")
+	resp, err := m.http.Do(req)
+	if err != nil {
+		return "", nil, ""
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", nil, ""
+	}
+	for _, item := range extractItems(body) {
+		ext := str(field(item, "unique_code", "external_id", "challenge_id", "id", "uuid", "slug"))
+		if ext != externalID {
+			continue
+		}
+		status := strings.ToLower(str(field(item, "container_status", "status")))
+		addrs := allAddresses(field(item, "container_addr", "address", "target", "url", "host", "endpoint"))
+		containerID := str(field(item, "container_id", "instance_id", "id"))
+		return status, addrs, containerID
+	}
+	return "", nil, ""
 }
 
 func (m *Manager) CloseChallenge(ctx context.Context, challengeID string) error {

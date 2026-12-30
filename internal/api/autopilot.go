@@ -275,6 +275,13 @@ const (
 	startResourceInitialBackoff = 20 * time.Second
 	startResourceSecondBackoff  = 30 * time.Second
 	startResourceMaxBackoff     = 45 * time.Second
+	// startPendingPollBackoff 是确认 TSecBench pending 容器的短轮询间隔。
+	// 503 resource_unavailable 后容器往往已在远端排队；单次列表查询只读，
+	// 8 秒确认一次能尽快接管刚就绪的容器，同时避免重复 /start 与误 close。
+	startPendingPollBackoff = 8 * time.Second
+	// startPendingPollLimit 限制同一道题连续确认次数，防止远端 pending 卡死
+	// 时长期挡住其他候选（约 2 分钟）；超过后放回队尾，等回到队首再确认。
+	startPendingPollLimit = 15
 )
 
 // isStartResourceUnavailable 识别 TSecBench 启动容器时的瞬时资源不足。
@@ -286,6 +293,16 @@ func isStartResourceUnavailable(errMsg string) bool {
 	return strings.Contains(low, "http 503") ||
 		strings.Contains(low, "resource_unavailable") ||
 		strings.Contains(low, "resource not ready")
+}
+
+// isStartPending 识别“容器已经在远端排队启动”的确认结果。它和普通 503 不同：
+// 远端槽位已被这题占用，调度器应短轮询等它 available 并接管，而不是继续向
+// 其他题发 /start（只会收到更多 503）或立刻 close。
+func isStartPending(errMsg string) bool {
+	low := strings.ToLower(errMsg)
+	return strings.Contains(low, "正在启动") ||
+		strings.Contains(low, "container_status=pending") ||
+		strings.Contains(low, "container_status=starting")
 }
 
 // startResourceBackoff 给平台 503 资源不足做有界退避：20s → 30s → 45s。
@@ -472,6 +489,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 	partialBest := map[string]int{}
 	startConflicts := map[string]int{}
 	resourcePriorityRetries := map[string]int{}
+	pendingPolls := map[string]int{}
 	attempted := 0
 	consecutiveStartFails := 0
 	resourceUnavailableLevel := 0
@@ -507,7 +525,6 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 		// 503 只暂存失败题并继续尝试同轮后续候选，避免平台单题启动失败
 		// 冻结所有空槽；fill 返回时再按“未启动优先、超额轮转队尾”并回队列。
 		var failed503 []*model.CompetitionChallenge
-		resourceBurst503 := 0
 		defer func() {
 			queue = requeueResourceUnavailableFailures(queue, failed503, resourcePriorityRetries)
 		}()
@@ -571,23 +588,37 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 					return
 				}
 				delete(startConflicts, ch.ID)
+				if isStartPending(errMsg) {
+					// 远端已确认该题容器处于 pending/starting：第三槽已被它占用，
+					// 继续对后面的题发 /start 只会换来更多 503，甚至让启动中的容器
+					// 被误 close。固定该题短轮询，等远端 available 后由 StartChallenge
+					// 直接接管地址；超过确认上限才轮转到队尾，避免单题卡死整条队列。
+					consecutiveStartFails = 0
+					pendingPolls[ch.ID]++
+					if pendingPolls[ch.ID] <= startPendingPollLimit {
+						queue = append([]*model.CompetitionChallenge{ch}, queue...)
+						backpressureUntil = time.Now().Add(startPendingPollBackoff)
+						s.setAutoError(state, fmt.Sprintf("「%s」远端容器正在启动（pending），%s 后确认并接管：%s", ch.Title, startPendingPollBackoff, errMsg))
+						return
+					}
+					delete(pendingPolls, ch.ID)
+					queue = append(queue, ch)
+					backpressureUntil = time.Now().Add(startResourceMaxBackoff)
+					s.setAutoError(state, fmt.Sprintf("「%s」远端容器启动确认超过 %d 次，先轮转到队尾稍后继续确认", ch.Title, startPendingPollLimit))
+					return
+				}
 				if isStartResourceUnavailable(errMsg) {
-					// 平台 503 resource_unavailable 是瞬时容量/实例不可用，不是题面
-					// 永久失败，更不能累计到“20 次停止派题”里把整场 autopilot
-					// 提前收尾。先暂存该题并继续尝试本轮后续候选；只有连续多道
-					// 503 或已无其他候选时才做 20→30→45 秒全局退避。
+					// 平台 503 resource_unavailable 时容器很可能已在远端排队 pending，
+					// 不是题面失败，更不是容量永久不足。只对当前题做一次确认式重试，
+					// 不再一轮连打 4 道题（每次还触发 bestEffortClose，8 请求/45 秒）
+					// 把平台故障放大成持续空转；20→30→45 秒退避，3 次后轮转到队尾。
 					resourceUnavailableLevel++
 					delay := startResourceBackoff(resourceUnavailableLevel)
 					consecutiveStartFails = 0
 					resourcePriorityRetries[ch.ID]++
 					failed503 = append(failed503, ch)
-					resourceBurst503++
-					if !shouldBackoffAfterResourceBurst(resourceBurst503, startResourceFailBurstLimit, len(queue)) {
-						s.setAutoError(state, fmt.Sprintf("远端实例暂时不可用（HTTP 503），已暂存「%s」并切换其他待跑题：%s", ch.Title, errMsg))
-						continue
-					}
 					backpressureUntil = time.Now().Add(delay)
-					s.setAutoError(state, fmt.Sprintf("远端实例暂时不可用（HTTP 503），%s 后重试（本轮连续 %d 道启动失败）：%s", delay, resourceBurst503, errMsg))
+					s.setAutoError(state, fmt.Sprintf("远端实例暂时不可用（HTTP 503），%s 后确认「%s」容器状态并重试（保留 pending 容器不误关）：%s", delay, ch.Title, errMsg))
 					return
 				}
 				resourceUnavailableLevel = 0
@@ -616,8 +647,8 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			delete(resourcePriorityRetries, ch.ID)
 			consecutiveStartFails = 0
 			resourceUnavailableLevel = 0
-			resourceBurst503 = 0
 			slotConflicts = 0
+			delete(pendingPolls, ch.ID)
 			active[task.ID] = &job{ch: ch, task: task, startedAt: time.Now(), slice: slice}
 			s.autoMu.Lock()
 			state.Current = ch.ID

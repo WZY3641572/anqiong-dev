@@ -304,6 +304,175 @@ func TestStartChallengeRegistersAllEntryPointsWhenPrimaryNotFirst(t *testing.T) 
 	}
 }
 
+func TestStartChallengeHandsOffPendingContainerWithoutRestartOrClose(t *testing.T) {
+	startCalls, closeCalls := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/challenges":
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"unique_code": "pace-03", "total_score": 450, "container_status": "pending", "container_addr": []any{}},
+			})
+		case r.URL.Path == "/openapi/v1/challenges/start":
+			startCalls++
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":"resource_unavailable"}`))
+		case r.URL.Path == "/openapi/v1/challenges/close":
+			closeCalls++
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "tsec", Platform: "tsecbench", APIBase: server.URL,
+		ListPath: "/api/challenges", StartPath: "/openapi/v1/challenges/start?unique_code={challenge_id}"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "pace-03", Title: "pace-03", Status: model.ChallengeImported}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	_, err = m.StartChallenge(context.Background(), ch.ID)
+	if err == nil || !strings.Contains(err.Error(), "正在启动") {
+		t.Fatalf("pending start err=%v, want 正在启动", err)
+	}
+	if startCalls != 0 || closeCalls != 0 {
+		t.Fatalf("pending container must not be restarted or closed: start=%d close=%d", startCalls, closeCalls)
+	}
+}
+
+func TestStartChallengeAdoptsAvailableContainerAfter503Timeout(t *testing.T) {
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("api"))
+	}))
+	defer secondary.Close()
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("<!doctype html><html><body>recovered app</body></html>"))
+	}))
+	defer primary.Close()
+	trim := func(raw string) string { return strings.TrimPrefix(raw, "http://") }
+	secondaryAddr, primaryAddr := trim(secondary.URL), trim(primary.URL)
+	startCalls, closeCalls := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/challenges":
+			_ = json.NewEncoder(w).Encode([]any{map[string]any{
+				"unique_code": "pace-27", "total_score": 1350, "container_status": "available",
+				"container_addr": []string{secondaryAddr, primaryAddr}, "container_id": "c-recovered",
+			}})
+		case r.URL.Path == "/openapi/v1/challenges/start":
+			startCalls++
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.URL.Path == "/openapi/v1/challenges/close":
+			closeCalls++
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	project := &model.Project{Name: "p", Authorized: true, Targets: []string{primaryAddr}}
+	if err := st.CreateProject(project); err != nil {
+		t.Fatal(err)
+	}
+	comp := &model.Competition{Name: "tsec", Platform: "tsecbench", ProjectID: project.ID, APIBase: server.URL,
+		ListPath: "/api/challenges", StartPath: "/openapi/v1/challenges/start?unique_code={challenge_id}"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "pace-27", Title: "pace-27", Description: "题面", Status: model.ChallengeImported}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	got, err := m.StartChallenge(context.Background(), ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Target != primaryAddr || got.ContainerID != "c-recovered" || got.Status != model.ChallengeRunning {
+		t.Fatalf("adopted=%+v", got)
+	}
+	if !strings.Contains(got.Description, "【本题其他入口】"+secondaryAddr) {
+		t.Fatalf("missing secondary entry in description %q", got.Description)
+	}
+	if startCalls != 0 || closeCalls != 0 {
+		t.Fatalf("available container must be adopted without start/close: start=%d close=%d", startCalls, closeCalls)
+	}
+	updated, err := st.GetProject(project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, target := range updated.Targets {
+		seen[target] = true
+	}
+	if !seen[primaryAddr] || !seen[secondaryAddr] {
+		t.Fatalf("project targets missing adopted entries: %v", updated.Targets)
+	}
+}
+
+func TestStartChallenge503ResourceUnavailableDoesNotCloseProvisioningContainer(t *testing.T) {
+	startCalls, closeCalls := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/challenges":
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"unique_code": "pace-28", "total_score": 450, "container_status": "stopped"},
+			})
+		case r.URL.Path == "/openapi/v1/challenges/start":
+			startCalls++
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":"resource_unavailable","message":"resource not ready or request timeout, please retry later"}`))
+		case r.URL.Path == "/openapi/v1/challenges/close":
+			closeCalls++
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "tsec", Platform: "tsecbench", APIBase: server.URL,
+		ListPath: "/api/challenges", StartPath: "/openapi/v1/challenges/start?unique_code={challenge_id}"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "pace-28", Title: "pace-28", Status: model.ChallengeImported}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	_, err = m.StartChallenge(context.Background(), ch.ID)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("503 start err=%v", err)
+	}
+	if startCalls != 1 || closeCalls != 0 {
+		t.Fatalf("503 resource_unavailable must not best-effort close pending container: start=%d close=%d", startCalls, closeCalls)
+	}
+}
+
 func TestDraftFromTextExtractsCommonEndpoints(t *testing.T) {
 	guide := "赛事平台 https://tsecbench.example\nPOST /api/challenges/{challenge_id}/start\nPOST /api/challenges/{challenge_id}/submit\ntoken: abcdefghijklmnopqrstuvwxyz"
 	d := DraftFromText(guide, "", "")

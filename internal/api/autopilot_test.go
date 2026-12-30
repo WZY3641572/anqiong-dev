@@ -227,6 +227,19 @@ func TestStartResourceUnavailableIsTransientAndBackedOff(t *testing.T) {
 	}
 }
 
+func TestStartPendingClassificationAndPollBackoff(t *testing.T) {
+	errMsg := `题目未启动且自动启动失败: 远端实例正在启动（container_status=pending），稍后重试`
+	if !isStartPending(errMsg) {
+		t.Fatal("pending container must be classified as start pending")
+	}
+	if isStartPending("远端服务暂时不可用（HTTP 503）") {
+		t.Fatal("generic 503 is not yet confirmed pending")
+	}
+	if startPendingPollBackoff != 8*time.Second || startPendingPollLimit != 15 {
+		t.Fatalf("pending poll policy changed: backoff=%s limit=%d", startPendingPollBackoff, startPendingPollLimit)
+	}
+}
+
 func TestFairRotationSlice(t *testing.T) {
 	// 8 小时、3 槽、30 题：总槽时 1440 分钟 / 30 * 60% = 28.8 分钟，预留续跑时间。
 	if got := fairRotationSlice(8*time.Hour, 3, 30, 0); got < 20*time.Minute || got > 35*time.Minute {
