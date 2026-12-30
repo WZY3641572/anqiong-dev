@@ -264,6 +264,33 @@ func orderAutopilotQueue(queue []*model.CompetitionChallenge, fairRotation bool)
 	return out
 }
 
+// promoteNeverStartedChallenges 在每次有任务结束、槽位重新补题时，把仍未启动过
+// 的题重新提升到已有容器题之后、所有已尝试题之前，避免首轮 409/503 退避后
+// 从未启动题被永久留在队尾直到终局（run 83439 pace-21/22 0 任务）。已有 Target
+// 的题必须继续排在最前，以免重启或补槽时浪费仍可复用的远端容器。
+func promoteNeverStartedChallenges(queue []*model.CompetitionChallenge) []*model.CompetitionChallenge {
+	if len(queue) < 2 {
+		return queue
+	}
+	out := make([]*model.CompetitionChallenge, 0, len(queue))
+	for _, ch := range queue {
+		if strings.TrimSpace(ch.Target) != "" {
+			out = append(out, ch)
+		}
+	}
+	for _, ch := range queue {
+		if strings.TrimSpace(ch.Target) == "" && strings.TrimSpace(ch.TaskID) == "" {
+			out = append(out, ch)
+		}
+	}
+	for _, ch := range queue {
+		if strings.TrimSpace(ch.Target) == "" && strings.TrimSpace(ch.TaskID) != "" {
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
 const (
 	startConflictPriorityRetries = 3
 	startResourcePriorityRetries = 3
@@ -837,6 +864,11 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			state.CurrentTask = ""
 			state.UpdatedAt = time.Now().UTC()
 			s.autoMu.Unlock()
+		}
+		if fairRotation {
+			// 每次有任务收尾、准备补槽时重新提升从未启动过的题，避免 409/503
+			// 退避或长链部分得分题续跑把它们永久压在队尾直到终局。
+			queue = promoteNeverStartedChallenges(queue)
 		}
 	}
 }

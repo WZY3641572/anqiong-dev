@@ -103,6 +103,33 @@ func TestOrderAutopilotQueueFairBreadthFirst(t *testing.T) {
 	}
 }
 
+func TestPromoteNeverStartedChallengesAfterRotation(t *testing.T) {
+	mk := func(title, taskID, target string) *model.CompetitionChallenge {
+		return &model.CompetitionChallenge{ID: title, Title: title, TaskID: taskID, Target: target}
+	}
+	in := []*model.CompetitionChallenge{
+		mk("pace-18", "task-18", ""),
+		mk("pace-22", "", ""),
+		mk("pace-24", "task-24", "10.0.160.139:80"),
+		mk("pace-04", "task-04", ""),
+		mk("pace-21", "", ""),
+		mk("pace-20", "task-20", "10.0.160.138:80"),
+	}
+	got := promoteNeverStartedChallenges(in)
+	want := []string{"pace-24", "pace-20", "pace-22", "pace-21", "pace-18", "pace-04"}
+	if len(got) != len(want) {
+		t.Fatalf("promoted queue length=%d want %d", len(got), len(want))
+	}
+	for i, title := range want {
+		if got[i].Title != title {
+			t.Fatalf("promoted queue[%d]=%s want %s (full=%v)", i, got[i].Title, title, got)
+		}
+	}
+	if len(promoteNeverStartedChallenges(nil)) != 0 {
+		t.Fatal("nil queue must stay nil")
+	}
+}
+
 func TestRequeueAfterStartConflictPrioritizesUnstartedChallenge(t *testing.T) {
 	mk := func(title string) *model.CompetitionChallenge {
 		return &model.CompetitionChallenge{ID: title, Title: title}
