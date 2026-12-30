@@ -246,6 +246,9 @@ func TestShouldRetrySameProvider(t *testing.T) {
 		{"quota chinese", &APIError{Status: 403, Message: "配额不足"}, false},
 		{"canceled", context.Canceled, false},
 		{"bad gateway", &APIError{Status: 502, Message: "transport error"}, true},
+		{"gateway candidates rate limited", &APIError{Status: 502, Message: `aggregate: 候选当前都在限流中（raccoon / workbuddy），最近解禁 09:01，解禁后重新发送即可`}, true},
+		{"unsupported reasoning effort", &APIError{Status: 502, Message: `aggregate: raccoon 上游失败：provider "raccoon" model "sn-deepseek-v4-1-flash" does not support reasoning effort "on" code=UNSUPPORTED_REASONING_EFFORT`}, false},
+		{"model not found", &APIError{Status: 404, Message: "model_not_found"}, false},
 		{"reasoning budget exhausted", fmt.Errorf("%w: 已消耗 65536 tokens", ErrReasoningBudget), false},
 	}
 	for _, tc := range cases {
@@ -401,6 +404,65 @@ func TestCompleteWithFallbackRetriesGatewayPoolRestriction(t *testing.T) {
 	}
 	if res.Message.Content != "pool retry ok" || calls.Load() != 2 {
 		t.Fatalf("content=%q calls=%d", res.Message.Content, calls.Load())
+	}
+}
+
+func TestCompleteWithFallbackRetriesPoolAfterMixedTransientAndParameterFailure(t *testing.T) {
+	oldDelays, oldPoolDelays, oldWait := providerRetryDelays, providerPoolRetryDelays, waitProviderRetry
+	providerRetryDelays = nil
+	providerPoolRetryDelays = []time.Duration{0}
+	waitProviderRetry = func(context.Context, time.Duration) error { return nil }
+	defer func() {
+		providerRetryDelays, providerPoolRetryDelays, waitProviderRetry = oldDelays, oldPoolDelays, oldWait
+	}()
+
+	var primaryCalls, backupCalls atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if primaryCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			io.WriteString(w, `{"error":{"message":"aggregate: 候选当前都在限流中（raccoon / workbuddy），最近解禁 09:01","type":"server_error","code":"MISSING_CREDENTIAL"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"pool recovered"},"finish_reason":"stop"}],"usage":{"total_tokens":3}}`)
+	}))
+	defer primary.Close()
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backupCalls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+		io.WriteString(w, `{"error":{"message":"aggregate: provider raccoon does not support reasoning effort \"on\" code=UNSUPPORTED_REASONING_EFFORT","code":"UNSUPPORTED_REASONING_EFFORT"}}`)
+	}))
+	defer backup.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pPrimary := testProvider("openai", primary.URL)
+	pPrimary.Name = "rate-limited-primary"
+	pPrimary.Enabled = true
+	if err := st.CreateProvider(&pPrimary.Provider, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	pBackup := testProvider("openai", backup.URL)
+	pBackup.Name = "unsupported-reasoning-backup"
+	pBackup.Enabled = true
+	if err := st.CreateProvider(&pBackup.Provider, "k2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting("ai.role.executor", pPrimary.Name); err != nil {
+		t.Fatal(err)
+	}
+	res, err := (&Runner{st: st}).completeWithFallback(context.Background(), ChatOptions{
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32, Role: "executor",
+	}, nil)
+	if err != nil {
+		t.Fatalf("pool retry should recover without model_unavailable: %v", err)
+	}
+	if res.Message.Content != "pool recovered" || primaryCalls.Load() != 2 || backupCalls.Load() != 1 {
+		t.Fatalf("content=%q primaryCalls=%d backupCalls=%d", res.Message.Content, primaryCalls.Load(), backupCalls.Load())
 	}
 }
 

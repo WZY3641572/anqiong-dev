@@ -153,6 +153,14 @@ var providerRetryDelays = []time.Duration{6 * time.Second, 15 * time.Second, 30 
 // 超过窗口再交给 autopilot 队列退避；429/5xx 仍使用较短的 providerRetryDelays。
 var providerOutageRetryDelays = []time.Duration{6 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second, 150 * time.Second}
 
+// providerPoolRetryDelays 在所有端点都因瞬时故障失败后，对整个端点池做有界
+// 冷却重试。2026-12-30 run 83212 实测 18720 返回“候选当前都在限流中”502，
+// 同时 18700 因上游 raccoon 不支持 reasoning effort 返回 502；两端点各自
+// 51 秒重试窗口耗尽后，pace-24 已积累 39 轮、118 万 tokens 的任务被标记
+// model_unavailable 并重启。冷却 30/60 秒后重试整个端点池，通常可跨过网关
+// 限流/候选切换峰值，避免丢弃长程上下文；期间任务 ctx 到期仍会立即退出。
+var providerPoolRetryDelays = []time.Duration{30 * time.Second, 60 * time.Second}
+
 // isTransportOutage 判断错误是否属于连接被拒绝、连接被断开或空响应等传输层
 // 中断（典型场景是本地模型网关/Docker Desktop 重启），这类故障恢复通常慢于
 // 限流峰值，值得使用更长的原地重试窗口。
@@ -200,6 +208,25 @@ var waitProviderRetry = func(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// isProviderParameterError 识别端点/模型能力不匹配的确定性错误。此类错误
+// 原地重放只会得到同样的 4xx/5xx，应立即切换到其它端点而不是等 51 秒。
+func isProviderParameterError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, sig := range []string{
+		"unsupported_reasoning_effort", "does not support reasoning effort",
+		"unsupported reasoning effort", "model_not_found", "unknown model",
+		"invalid model", "context_length_exceeded",
+	} {
+		if strings.Contains(msg, sig) {
+			return true
+		}
+	}
+	return false
+}
+
 // shouldRetrySameProvider 区分“过一会儿可能恢复”的瞬时错误和“再试也没用”的
 // 配额/鉴权错误。流式输出可能已经向调用方吐出半截文本，重试会重复，故跳过。
 func shouldRetrySameProvider(err error, streaming bool) bool {
@@ -212,12 +239,15 @@ func shouldRetrySameProvider(err error, streaming bool) bool {
 	if errors.Is(err, ErrReasoningBudget) {
 		return false
 	}
+	if isProviderParameterError(err) {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
 	// 先认明确的瞬时繁忙/网络信号：WorkBuddy 的 429 文案里带有
 	// “并非账号额度问题”，不能因为出现过“额度”二字就误判成配额耗尽。
 	// 网关偶尔用 HTTP 502 + code=QUOTA_EXCEEDED 表示“所有账号均受限，请稍后再试”：
 	// 这是网关账户池临时受限，不是当前端点配额永久耗尽，应允许本地退避重试。
-	for _, transient := range []string{"model busy", "请求量饱和", "模型繁忙", "rate_limit", "too many requests", "transport error", "econnreset", "connection reset", "timeout", "temporarily unavailable", "所有账号均受限", "账号均受限", "all accounts are restricted", "all accounts restricted", "请稍后再试", "稍后重试"} {
+	for _, transient := range []string{"model busy", "请求量饱和", "模型繁忙", "rate_limit", "too many requests", "transport error", "econnreset", "connection reset", "timeout", "temporarily unavailable", "所有账号均受限", "账号均受限", "all accounts are restricted", "all accounts restricted", "请稍后再试", "稍后重试", "候选当前都在限流", "最近解禁", "限流中"} {
 		if strings.Contains(msg, transient) {
 			return true
 		}
@@ -271,9 +301,6 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 		return nil, fmt.Errorf("%w [%s]: 未配置可用模型，请在「设置 → 模型」添加 OpenAI 兼容端点", ErrModelUnavailable, ModelUnavailableMarker)
 	}
 	providers = r.filterRoleProviders(providers, opts.Role)
-	var failures []string
-	allReasoningBudget := true
-	var lastErr error
 	retryReasoning := func(p *model.ProviderSecret, baseOpts ChatOptions, budgetKey string, res *ChatResult, err error) (*ChatResult, error) {
 		// 推理模型（如 glm-5.3-flash / deepseek-v4.1-flash）会先用隐藏 reasoning
 		// 消耗预算，小预算下 content 为空。自动用翻倍预算重试同一端点，最多两次
@@ -300,64 +327,86 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 		}
 		return res, err
 	}
-	for i, p := range providers {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if i > 0 && logf != nil {
-			logf("warn", "模型切换到备用端点 %s（%s）", p.Name, p.Model)
-		}
-		budgetKey := reasoningBudgetKey(p, opts.Role)
-		callOpts := opts
-		if floor := r.reasoningBudgetFloor(budgetKey); floor > callOpts.MaxTokens {
-			callOpts.MaxTokens = floor
-		}
-		res, err := r.complete(ctx, p, callOpts)
-		res, err = retryReasoning(p, callOpts, budgetKey, res, err)
-		delays := retryDelaysForError(err)
-		for attempt, delay := range delays {
-			if err == nil || !shouldRetrySameProvider(err, callOpts.Stream) {
-				break
+	var lastErr error
+	for poolAttempt := 0; ; poolAttempt++ {
+		var failures []string
+		allReasoningBudget := true
+		poolRetryable := false
+		for i, p := range providers {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if i > 0 && logf != nil {
+				logf("warn", "模型切换到备用端点 %s（%s）", p.Name, p.Model)
+			}
+			budgetKey := reasoningBudgetKey(p, opts.Role)
+			callOpts := opts
+			if floor := r.reasoningBudgetFloor(budgetKey); floor > callOpts.MaxTokens {
+				callOpts.MaxTokens = floor
+			}
+			res, err := r.complete(ctx, p, callOpts)
+			res, err = retryReasoning(p, callOpts, budgetKey, res, err)
+			delays := retryDelaysForError(err)
+			for attempt, delay := range delays {
+				if err == nil || !shouldRetrySameProvider(err, callOpts.Stream) {
+					break
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if logf != nil {
+					logf("warn", "端点 %s 瞬时不可用，%s 后本地重试（%d/%d）：%v", p.Name, delay, attempt+1, len(delays), err)
+				}
+				if waitErr := waitProviderRetry(ctx, delay); waitErr != nil {
+					return nil, waitErr
+				}
+				res, err = r.complete(ctx, p, callOpts)
+				res, err = retryReasoning(p, callOpts, budgetKey, res, err)
 			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			if err == nil {
+				if i > 0 && logf != nil {
+					logf("ai", "备用端点 %s 调用成功", p.Name)
+				}
+				return res, nil
+			}
+			lastErr = err
+			if !errors.Is(err, ErrReasoningBudget) {
+				allReasoningBudget = false
+			}
+			failures = append(failures, fmt.Sprintf("%s: %v", p.Name, err))
+			// 仅 HTTP 5xx/429 等非传输层瞬时错误进入端点池冷却重试；纯传输层
+			// 中断已由 providerOutageRetryDelays 的 261 秒原地窗口覆盖，避免叠加
+			// 等待过久。参数/模型能力错误不算瞬时，但仍允许其它端点先试一遍。
+			if shouldRetrySameProvider(err, false) && !isTransportOutage(err) {
+				poolRetryable = true
+			}
+			if !retryableModelError(err) {
+				if logf != nil {
+					logf("warn", "端点 %s 返回不可重试错误，继续尝试其他端点：%v", p.Name, err)
+				}
+			}
+		}
+		// 所有端点都只是把输出预算烧在隐藏推理上，并不代表网关不可用。不要把
+		// ErrReasoningBudget 包装成 ErrModelUnavailable，否则上层会保留容器并
+		// 让 autopilot 重启整题；直接返回，让解题循环注入简短纠偏后重试该轮。
+		if allReasoningBudget && lastErr != nil {
+			return nil, lastErr
+		}
+		if poolRetryable && poolAttempt < len(providerPoolRetryDelays) {
+			delay := providerPoolRetryDelays[poolAttempt]
 			if logf != nil {
-				logf("warn", "端点 %s 瞬时不可用，%s 后本地重试（%d/%d）：%v", p.Name, delay, attempt+1, len(delays), err)
+				logf("warn", "所有模型端点均瞬时不可用，%s 后整体重试端点池（%d/%d）", delay, poolAttempt+1, len(providerPoolRetryDelays))
 			}
 			if waitErr := waitProviderRetry(ctx, delay); waitErr != nil {
 				return nil, waitErr
 			}
-			res, err = r.complete(ctx, p, callOpts)
-			res, err = retryReasoning(p, callOpts, budgetKey, res, err)
+			continue
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if err == nil {
-			if i > 0 && logf != nil {
-				logf("ai", "备用端点 %s 调用成功", p.Name)
-			}
-			return res, nil
-		}
-		lastErr = err
-		if !errors.Is(err, ErrReasoningBudget) {
-			allReasoningBudget = false
-		}
-		failures = append(failures, fmt.Sprintf("%s: %v", p.Name, err))
-		if !retryableModelError(err) {
-			if logf != nil {
-				logf("warn", "端点 %s 返回不可重试错误，继续尝试其他端点：%v", p.Name, err)
-			}
-		}
+		return nil, fmt.Errorf("%w [%s]：所有模型端点均失败：%s", ErrModelUnavailable, ModelUnavailableMarker, strings.Join(failures, " | "))
 	}
-	// 所有端点都只是把输出预算烧在隐藏推理上，并不代表网关不可用。不要把
-	// ErrReasoningBudget 包装成 ErrModelUnavailable，否则上层会保留容器并
-	// 让 autopilot 重启整题；直接返回，让解题循环注入简短纠偏后重试该轮。
-	if allReasoningBudget && lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, fmt.Errorf("%w [%s]：所有模型端点均失败：%s", ErrModelUnavailable, ModelUnavailableMarker, strings.Join(failures, " | "))
 }
 
 func (r *Runner) filterRoleProviders(providers []*model.ProviderSecret, role string) []*model.ProviderSecret {
