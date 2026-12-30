@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -594,5 +595,36 @@ func TestGemini(t *testing.T) {
 	}
 	if result.Message.Content != "ok" || len(result.Message.ToolCalls) != 1 || result.Message.ToolCalls[0].Function.Name != "get_assets" {
 		t.Fatalf("unexpected result %+v", result.Message)
+	}
+}
+
+func TestProviderHTTPClientReusesConnection(t *testing.T) {
+	var newConns atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"total_tokens":1}}`)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	provider := testProvider("openai", server.URL)
+	for i := 0; i < 4; i++ {
+		res, err := (&Runner{}).openAI(context.Background(), provider, ChatOptions{
+			Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 16,
+		})
+		if err != nil {
+			t.Fatalf("call %d failed: %v", i, err)
+		}
+		if res.Message.Content != "ok" {
+			t.Fatalf("call %d unexpected content: %q", i, res.Message.Content)
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected 1 reused TCP connection across 4 calls, got %d", got)
 	}
 }

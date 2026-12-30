@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 Anqiong/1.0 (authorized-assessment)"
@@ -435,7 +436,10 @@ func ResponseSummary(resp *Response) string {
 	return b.String()
 }
 
-var secretPattern = regexp.MustCompile(`(?i)(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)\s*[:=]\s*['"]?([^\s'";,]{3,})`)
+var (
+	secretPattern = regexp.MustCompile(`(?i)(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)\s*[:=]\s*['"]?([^\s'";,]{3,})`)
+	assignPattern = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$`)
+)
 
 func redactSecret(s string) string {
 	return secretPattern.ReplaceAllString(s, "${1}=<redacted>")
@@ -444,9 +448,8 @@ func redactSecret(s string) string {
 func redactEnvConfig(s string) string {
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
-	assign := regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$`)
 	for _, line := range lines {
-		if m := assign.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+		if m := assignPattern.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
 			value := m[2]
 			if value == "" {
 				out = append(out, m[1]+"=")
@@ -461,10 +464,17 @@ func redactEnvConfig(s string) string {
 }
 
 func truncate(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "...[truncated]"
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...[truncated]"
 }
 
 func HeaderBlock(h http.Header) string {

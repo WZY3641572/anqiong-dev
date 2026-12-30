@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1317,6 +1318,7 @@ func duplicateSubmissionTurnNote(message string) string {
 }
 
 var flagPattern = regexp.MustCompile(`(?i)\b[A-Za-z][A-Za-z0-9_\-]{1,31}\{[A-Za-z0-9_\-+=@#$%^&*!?./]{4,200}\}`)
+var flagCountPattern = regexp.MustCompile(`本题共有\s*(\d+)\s*个\s*flag`)
 
 // explicit flag 键值对（flag=xxx / answer: xxx）用于兼容不带花括号的题。
 // 只收显式 flag/answer 键，避免把普通 token/session 当成 flag。
@@ -1844,9 +1846,8 @@ func competitionSituation(comp *model.Competition, ch *model.CompetitionChalleng
 		b.WriteString("flag 格式：以题面与响应为准，不限于 flag{...}；任意前缀 PREFIX{...}、FLAG{...}、answer=xxx 或纯 token 都可能是 flag，疑似答案先 submit_flag 由平台判定。\n")
 	}
 	flagTotal := ch.FlagCount
-	if m := regexp.MustCompile(`本题共有\s*(\d+)\s*个\s*flag`).FindStringSubmatch(ch.Description); len(m) == 2 {
-		var n int
-		if _, err := fmt.Sscanf(m[1], "%d", &n); err == nil && n > flagTotal {
+	if m := flagCountPattern.FindStringSubmatch(ch.Description); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > flagTotal {
 			flagTotal = n
 		}
 	}

@@ -1153,23 +1153,15 @@ func (s *Store) Counts(projectID, taskID string) (model.TaskCounts, error) {
 	}
 	where := strings.Join(clauses, " AND ")
 	_ = s.queryRow("SELECT COUNT(*) FROM assets WHERE "+where, args...).Scan(&c.Assets)
-	_ = s.queryRow("SELECT COUNT(*) FROM findings WHERE "+where, args...).Scan(&c.Findings)
-	for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
-		var n int
-		_ = s.queryRow("SELECT COUNT(*) FROM findings WHERE "+where+" AND severity=?", append(args, sev)...).Scan(&n)
-		switch sev {
-		case "critical":
-			c.Critical = n
-		case "high":
-			c.High = n
-		case "medium":
-			c.Medium = n
-		case "low":
-			c.Low = n
-		case "info":
-			c.Info = n
-		}
-	}
+	// 一次聚合查询替代原先 6 次 findings COUNT（1 次总数 + 5 个 severity），
+	// 减少 5 次 SQLite 往返与重复扫描；结果字段语义保持不变。
+	_ = s.queryRow(`SELECT COUNT(*),
+		COALESCE(SUM(CASE WHEN severity='critical' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN severity='high' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN severity='medium' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN severity='low' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN severity='info' THEN 1 ELSE 0 END),0)
+		FROM findings WHERE `+where, args...).Scan(&c.Findings, &c.Critical, &c.High, &c.Medium, &c.Low, &c.Info)
 	return c, nil
 }
 

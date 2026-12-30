@@ -43,18 +43,62 @@ type FingerprintHit struct {
 	Confidence int    `json:"confidence"`
 }
 
+type fpMatcherKind uint8
+
+const (
+	fpKindUnknown fpMatcherKind = iota
+	fpKindHeader
+	fpKindCookie
+	fpKindBody
+	fpKindTitle
+	fpKindFavicon
+	fpKindStatus
+)
+
 type compiledMatcher struct {
-	spec FingerprintMatcher
-	re   *regexp.Regexp
+	spec      FingerprintMatcher
+	re        *regexp.Regexp
+	kind      fpMatcherKind
+	key       string
+	prefilter *fpPrefilter
 }
 type compiledFingerprint struct {
 	rule     FingerprintRule
 	matchers []compiledMatcher
 }
 
+func compileFingerprintMatcher(m FingerprintMatcher) compiledMatcher {
+	cm := compiledMatcher{spec: m}
+	t := strings.ToLower(strings.TrimSpace(m.Type))
+	switch t {
+	case "header", "headers", "server":
+		cm.kind = fpKindHeader
+		cm.key = m.Key
+		if t == "server" && cm.key == "" {
+			cm.key = "Server"
+		}
+	case "cookie", "cookies":
+		cm.kind = fpKindCookie
+		cm.key = m.Key
+		if cm.key == "" {
+			cm.key = "Set-Cookie"
+		}
+	case "body", "html":
+		cm.kind = fpKindBody
+	case "title":
+		cm.kind = fpKindTitle
+	case "favicon":
+		cm.kind = fpKindFavicon
+	case "status":
+		cm.kind = fpKindStatus
+	}
+	return cm
+}
+
 var (
-	fingerprintOnce  sync.Once
-	fingerprintRules []compiledFingerprint
+	fingerprintOnce   sync.Once
+	fingerprintRules  []compiledFingerprint
+	bodyPreFilterAuto *prefilterAutomaton
 )
 
 func loadFingerprints() {
@@ -70,7 +114,7 @@ func loadFingerprints() {
 			cr := compiledFingerprint{rule: r}
 			ok := true
 			for _, m := range r.Match {
-				cm := compiledMatcher{spec: m}
+				cm := compileFingerprintMatcher(m)
 				if m.Pattern != "" {
 					re, err := regexp.Compile(m.Pattern)
 					if err != nil {
@@ -78,6 +122,7 @@ func loadFingerprints() {
 						break
 					}
 					cm.re = re
+					cm.prefilter = buildPrefilter(m.Pattern)
 				}
 				cr.matchers = append(cr.matchers, cm)
 			}
@@ -85,51 +130,109 @@ func loadFingerprints() {
 				fingerprintRules = append(fingerprintRules, cr)
 			}
 		}
+		bodyPreFilterAuto = attachBodyPrefilters(fingerprintRules)
 	})
 }
 
-func headerValue(h http.Header, key string) string {
-	if key == "" {
-		var parts []string
-		for k, vs := range h {
-			parts = append(parts, k+": "+strings.Join(vs, " "))
-		}
-		return strings.Join(parts, " ")
+func allHeaderValue(h http.Header) string {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
 	}
-	return strings.Join(h.Values(key), " ")
+	sort.Slice(keys, func(i, j int) bool {
+		li, lj := strings.ToLower(keys[i]), strings.ToLower(keys[j])
+		if li == lj {
+			return keys[i] < keys[j]
+		}
+		return li < lj
+	})
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(k)
+		b.WriteString(": ")
+		b.WriteString(strings.Join(h[k], " "))
+	}
+	return b.String()
 }
 
-func matcherTarget(m FingerprintMatcher, headers http.Header, body, title, favicon string, status int) string {
-	switch strings.ToLower(m.Type) {
-	case "header", "headers", "server":
-		key := m.Key
-		if strings.EqualFold(m.Type, "server") && key == "" {
-			key = "Server"
+type fingerprintContext struct {
+	headers        http.Header
+	body           string
+	title          string
+	favicon        string
+	statusText     string
+	allHeaders     string
+	allHeadersDone bool
+	needleHits     []bool
+	needleHitsDone bool
+}
+
+func newFingerprintContext(headers http.Header, body, title, favicon string, status int) *fingerprintContext {
+	return &fingerprintContext{
+		headers: headers, body: body, title: title, favicon: favicon, statusText: strconv.Itoa(status),
+	}
+}
+
+// bodyNeedleHits scans the response body once for every required literal
+// across all body matchers (ASCII case folding happens inside scan without an
+// allocation). Any real regexp match implies one of its required literals is in
+// this hit set, so matchers without a hit can be rejected without running their
+// regexp over the whole body.
+func (c *fingerprintContext) bodyNeedleHits() []bool {
+	if !c.needleHitsDone {
+		if bodyPreFilterAuto != nil && bodyPreFilterAuto.count > 0 {
+			c.needleHits = make([]bool, bodyPreFilterAuto.count)
+			bodyPreFilterAuto.scan(c.body, c.needleHits)
 		}
-		return headerValue(headers, key)
-	case "cookie", "cookies":
-		key := m.Key
-		if key == "" {
-			key = "Set-Cookie"
+		c.needleHitsDone = true
+	}
+	return c.needleHits
+}
+
+func (c *fingerprintContext) target(m compiledMatcher) string {
+	switch m.kind {
+	case fpKindHeader, fpKindCookie:
+		if m.key == "" {
+			if !c.allHeadersDone {
+				c.allHeaders = allHeaderValue(c.headers)
+				c.allHeadersDone = true
+			}
+			return c.allHeaders
 		}
-		return headerValue(headers, key)
-	case "body", "html":
-		return body
-	case "title":
-		return title
-	case "favicon":
-		return favicon
-	case "status":
-		return strconv.Itoa(status)
+		return strings.Join(c.headers.Values(m.key), " ")
+	case fpKindBody:
+		return c.body
+	case fpKindTitle:
+		return c.title
+	case fpKindFavicon:
+		return c.favicon
+	case fpKindStatus:
+		return c.statusText
 	default:
 		return ""
 	}
 }
 
-func matchFingerprintMatcher(m compiledMatcher, headers http.Header, body, title, favicon string, status int) (bool, string) {
-	target := matcherTarget(m.spec, headers, body, title, favicon, status)
+func matchFingerprintMatcher(m compiledMatcher, c *fingerprintContext) (bool, string) {
+	target := c.target(m)
 	if target == "" {
 		return false, ""
+	}
+	if m.kind == fpKindBody && m.prefilter != nil && len(m.prefilter.ids) > 0 {
+		hits := c.bodyNeedleHits()
+		ok := false
+		for _, id := range m.prefilter.ids {
+			if int(id) < len(hits) && hits[id] {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false, ""
+		}
 	}
 	if m.re == nil {
 		return true, ""
@@ -150,6 +253,7 @@ func matchFingerprintMatcher(m compiledMatcher, headers http.Header, body, title
 // full detail for evidence metadata.
 func DetectFingerprints(headers http.Header, body, title, favicon string, status int) []FingerprintHit {
 	loadFingerprints()
+	ctx := newFingerprintContext(headers, body, title, favicon, status)
 	byName := map[string]FingerprintHit{}
 	for _, rule := range fingerprintRules {
 		matched := 0
@@ -159,7 +263,7 @@ func DetectFingerprints(headers http.Header, body, title, favicon string, status
 		}
 		version := ""
 		for _, m := range rule.matchers {
-			ok, v := matchFingerprintMatcher(m, headers, body, title, favicon, status)
+			ok, v := matchFingerprintMatcher(m, ctx)
 			if !ok {
 				if rule.rule.All {
 					matched = -1

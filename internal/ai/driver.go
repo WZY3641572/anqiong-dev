@@ -588,7 +588,7 @@ func (r *Runner) openAI(ctx context.Context, p *model.ProviderSecret, opts ChatO
 	if p.APIKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+p.APIKey)
 	}
-	resp, err := (&http.Client{Timeout: providerHTTPTimeout}).Do(httpReq)
+	resp, err := providerHTTPClient().Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -768,7 +768,7 @@ func (r *Runner) anthropic(ctx context.Context, p *model.ProviderSecret, opts Ch
 	httpReq.Header.Set("x-api-key", p.APIKey)
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
 	httpReq.Header.Set("User-Agent", "Anqiong/2.1")
-	resp, err := (&http.Client{Timeout: providerHTTPTimeout}).Do(httpReq)
+	resp, err := providerHTTPClient().Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -958,7 +958,7 @@ func (r *Runner) gemini(ctx context.Context, p *model.ProviderSecret, opts ChatO
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("x-goog-api-key", p.APIKey)
 	httpReq.Header.Set("User-Agent", "Anqiong/2.1")
-	resp, err := (&http.Client{Timeout: providerHTTPTimeout}).Do(httpReq)
+	resp, err := providerHTTPClient().Do(httpReq)
 	if err != nil {
 		return nil, err
 	}

@@ -1,5 +1,13 @@
 # 更新日志
 
+## 4.16.0（2026-12-30）
+
+- **指纹识别热路径提速百倍**：`internal/scan/fingerprint.go` 改为预分类 matcher、编译期从正则语法树推导必要字面量；新增 `internal/scan/prefilter.go`，把所有正文规则的必要字面量合并为一棵 Aho-Corasick 自动机，对响应正文只扫描一次（扫描时就地折叠 ASCII 大小写，不复制正文），未命中必要字面量的规则直接跳过正则。当前实现与旧全量正则扫描在同一份 HTML 样本上的基准约为 **16–17 µs/op 对 1.83–1.97 ms/op（约 110–124 倍）**；无必要的 header 拼接排序与正文小写副本，所有指纹语义保持不变。
+- **模型调用连接池复用**：新增 `internal/ai/http_client.go`，OpenAI/Anthropic/Gemini 共用调优后的 `http.Transport`（`MaxIdleConns=100`、`MaxIdleConnsPerHost=20`、`IdleConnTimeout=90s`、`ForceAttemptHTTP2`），替换每次请求新建 `http.Client` 导致的高轮次重复 TCP/TLS 握手；保留单次请求超时语义，并新增连接复用测试。
+- **热路径去重复编译与 UTF-8 健壮性**：`redactEnvConfig` 的赋值正则、`competitionSituation` 的 flag 数量正则、标题空白正则均改为包级预编译（`redactEnvConfig` 微基准约 25 倍）；`normalizeTitle` 与 `truncate` 改为按 rune 边界截断，修复多字节中文被截成非法 UTF-8 的潜在问题；`truncate` 显式处理 `n<=0`。
+- **SQL 聚合减少往返**：`Store.Counts` 将原先 6 次 findings 查询（总数 + 5 个 severity）合并为 1 条 `SUM(CASE ...)` 聚合查询，与 assets 查询共 2 次 SQLite 往返，字段语义不变。
+- **回归测试与基准**：新增 `internal/scan/perf_regression_test.go`，覆盖 UTF-8 截断、去敏、全部指纹预过滤样本通过性、自动机必要字面量完整性、ASCII 大小写折叠、`DetectTech` 确定性与多项优化前后对照基准。
+
 ## 4.12.9（2026-12-29）
 
 - **修复无 target 题在 409 背压下永久饥渴**：实盘 run 82084 中 pace-22 自导入起 `target` 为空且 `updated_at` 从未变化，最终 0 个任务、0 token、0/3 flag。根因是被排到队列尾部的未启动题每次轮到时都需要 `/start`，若撞上另一个容器刚关闭、远端名额尚未释放的瞬时 409，就被重新放到队尾；等它下次再轮到又撞上同样的关闭窗口，直到赛事结束。现在对原本无 target 的题，409 时先留在队首并在短退避（2 秒）后优先重试最多 3 次，仍失败才退回队尾，既避免被反复挤到最后，也不长期阻塞其他题。
