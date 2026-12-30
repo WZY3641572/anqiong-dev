@@ -44,6 +44,10 @@ type Runner struct {
 	// 都先烧一轮小预算再翻倍重试。
 	reasoningMu    sync.Mutex
 	reasoningFloor map[string]int
+
+	// 端点单次客户端超时后在短时间内降为低优先级，后续模型调用先走健康端点。
+	providerHealthMu sync.Mutex
+	providerCooldown map[string]time.Time
 }
 
 // FlagSubmitter 由赛事域实现，避免 ai 包反向依赖 competition 包。

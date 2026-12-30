@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -231,6 +232,82 @@ func TestRoleBoundEndpointTimeoutFallsBackToOtherEnabled(t *testing.T) {
 	}
 	if res.Message.Content != "fallback after timeout" || slowCalls.Load() != 1 || fallbackCalls.Load() != 1 {
 		t.Fatalf("content=%q slowCalls=%d fallbackCalls=%d", res.Message.Content, slowCalls.Load(), fallbackCalls.Load())
+	}
+}
+
+func TestTimesOutProviderDeprioritizedForSubsequentCalls(t *testing.T) {
+	oldTimeout, oldDelays, oldWait, oldCooldown := providerHTTPTimeout, providerRetryDelays, waitProviderRetry, providerTimeoutCooldown
+	providerHTTPTimeout = 60 * time.Millisecond
+	providerRetryDelays = []time.Duration{0}
+	waitProviderRetry = func(context.Context, time.Duration) error { return nil }
+	providerTimeoutCooldown = time.Hour
+	defer func() {
+		providerHTTPTimeout, providerRetryDelays, waitProviderRetry, providerTimeoutCooldown = oldTimeout, oldDelays, oldWait, oldCooldown
+	}()
+
+	var slowCalls, fastCalls atomic.Int32
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowCalls.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer slow.Close()
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fastCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"fast endpoint"},"finish_reason":"stop"}],"usage":{"total_tokens":3}}`)
+	}))
+	defer fast.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pSlow := testProvider("openai", slow.URL)
+	pSlow.Name = "stalled-primary"
+	pSlow.Enabled = true
+	if err := st.CreateProvider(&pSlow.Provider, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	pFast := testProvider("openai", fast.URL)
+	pFast.Name = "healthy-fallback"
+	pFast.Enabled = true
+	if err := st.CreateProvider(&pFast.Provider, "k2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting("ai.role.executor", pSlow.Name); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{st: st}
+	opts := ChatOptions{Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: 32, Role: "executor"}
+	for call := 1; call <= 2; call++ {
+		res, err := r.completeWithFallback(context.Background(), opts, nil)
+		if err != nil {
+			t.Fatalf("call %d: %v", call, err)
+		}
+		if res.Message.Content != "fast endpoint" {
+			t.Fatalf("call %d content=%q", call, res.Message.Content)
+		}
+	}
+	if slowCalls.Load() != 1 || fastCalls.Load() != 2 {
+		t.Fatalf("slowCalls=%d fastCalls=%d, timed-out endpoint should be deprioritized after first timeout", slowCalls.Load(), fastCalls.Load())
+	}
+}
+
+func TestProviderClientTimeoutIgnoresExpiredParentContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if isProviderClientTimeout(context.DeadlineExceeded, ctx) {
+		t.Fatal("parent context expiration must not cool down a provider")
+	}
+	activeCtx := context.Background()
+	timeoutErr := &url.Error{Op: "Post", URL: "http://127.0.0.1:18720/v1/chat/completions", Err: context.DeadlineExceeded}
+	if !isProviderClientTimeout(timeoutErr, activeCtx) {
+		t.Fatal("client-side request timeout should cool down the provider while parent context is active")
 	}
 }
 

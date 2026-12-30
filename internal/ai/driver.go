@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -139,6 +140,13 @@ func retryBudget(current int) int {
 // providerHTTPTimeout 是单次模型 HTTP 调用的总超时。抽成变量便于单测验证
 // “主端点挂起超时后立即切换其它已启用端点”的故障转移路径。
 var providerHTTPTimeout = 300 * time.Second
+
+// providerTimeoutCooldown 是单个端点发生客户端单次调用超时后的优先降级窗口。
+// 2026-12-30 run 83439 实测 18720 聚合路由会因上游豆包/raccoon 限流长时间等待，
+// 单次请求挂到 300s 客户端超时后虽能切到 18700，但下一个任务请求仍会先撞同一个
+// 挂起端点；在冷却期内把该端点排到健康端点之后，仍保留其兜底可用性，避免反复
+// 消耗 5 分钟槽位。父上下文到期（软预算等）不是端点故障，不会触发冷却。
+var providerTimeoutCooldown = 20 * time.Minute
 
 // providerRetryDelays 控制同一端点在模型繁忙/瞬时故障时的本地重试退避。
 // WorkBuddy 网关自身会对 429 重试两次（约 10s），但实测上游繁忙窗口偶尔持续
@@ -301,6 +309,7 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 		return nil, fmt.Errorf("%w [%s]: 未配置可用模型，请在「设置 → 模型」添加 OpenAI 兼容端点", ErrModelUnavailable, ModelUnavailableMarker)
 	}
 	providers = r.filterRoleProviders(providers, opts.Role)
+	providers = r.rankProvidersByTimeoutCooldown(providers)
 	retryReasoning := func(p *model.ProviderSecret, baseOpts ChatOptions, budgetKey string, res *ChatResult, err error) (*ChatResult, error) {
 		// 推理模型（如 glm-5.3-flash / deepseek-v4.1-flash）会先用隐藏 reasoning
 		// 消耗预算，小预算下 content 为空。自动用翻倍预算重试同一端点，最多两次
@@ -366,6 +375,12 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			if err != nil && isProviderClientTimeout(err, ctx) {
+				r.rememberProviderTimeout(p)
+				if logf != nil {
+					logf("warn", "端点 %s 单次调用超时，%s 内优先使用其他端点：%v", p.Name, providerTimeoutCooldown, err)
+				}
+			}
 			if err == nil {
 				if i > 0 && logf != nil {
 					logf("ai", "备用端点 %s 调用成功", p.Name)
@@ -407,6 +422,82 @@ func (r *Runner) completeWithFallback(ctx context.Context, opts ChatOptions, log
 		}
 		return nil, fmt.Errorf("%w [%s]：所有模型端点均失败：%s", ErrModelUnavailable, ModelUnavailableMarker, strings.Join(failures, " | "))
 	}
+}
+
+func providerCooldownKey(p *model.ProviderSecret) string {
+	if p == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(p.ID); id != "" {
+		return strings.ToLower(id)
+	}
+	return strings.ToLower(strings.TrimSpace(p.BaseURL) + "|" + strings.TrimSpace(p.Model))
+}
+
+// isProviderClientTimeout 只识别单次 HTTP 客户端自身超时；如果父 ctx 已经到期
+// （任务取消、软预算/硬超时），错误属于任务生命周期而非端点故障，不能冷却端点。
+func isProviderClientTimeout(err error, ctx context.Context) bool {
+	if err == nil || ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "client.timeout exceeded")
+}
+
+func (r *Runner) rememberProviderTimeout(p *model.ProviderSecret) {
+	key := providerCooldownKey(p)
+	if key == "" {
+		return
+	}
+	r.providerHealthMu.Lock()
+	defer r.providerHealthMu.Unlock()
+	if r.providerCooldown == nil {
+		r.providerCooldown = map[string]time.Time{}
+	}
+	r.providerCooldown[key] = time.Now().Add(providerTimeoutCooldown)
+}
+
+func (r *Runner) providerCoolingDown(p *model.ProviderSecret, now time.Time) bool {
+	key := providerCooldownKey(p)
+	if key == "" {
+		return false
+	}
+	r.providerHealthMu.Lock()
+	defer r.providerHealthMu.Unlock()
+	until, ok := r.providerCooldown[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(r.providerCooldown, key)
+		return false
+	}
+	return true
+}
+
+// rankProvidersByTimeoutCooldown 将冷却中的端点稳定地排到健康端点之后；如果所有
+// 端点都在冷却，则保持原顺序照常尝试，绝不让冷却机制造成无端点可用。
+func (r *Runner) rankProvidersByTimeoutCooldown(providers []*model.ProviderSecret) []*model.ProviderSecret {
+	if len(providers) < 2 {
+		return providers
+	}
+	now := time.Now()
+	healthy := make([]*model.ProviderSecret, 0, len(providers))
+	cooling := make([]*model.ProviderSecret, 0, len(providers))
+	for _, p := range providers {
+		if r.providerCoolingDown(p, now) {
+			cooling = append(cooling, p)
+		} else {
+			healthy = append(healthy, p)
+		}
+	}
+	if len(cooling) == 0 || len(healthy) == 0 {
+		return providers
+	}
+	return append(healthy, cooling...)
 }
 
 func (r *Runner) filterRoleProviders(providers []*model.ProviderSecret, role string) []*model.ProviderSecret {
