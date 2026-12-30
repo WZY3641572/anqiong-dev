@@ -157,6 +157,52 @@ func TestRequeueAfterResourceUnavailablePreservesUnstartedPriority(t *testing.T)
 	}
 }
 
+func TestRequeueResourceUnavailableFailuresKeepsUnstartedPriority(t *testing.T) {
+	mk := func(id, taskID, target string) *model.CompetitionChallenge {
+		return &model.CompetitionChallenge{ID: id, Title: id, TaskID: taskID, Target: target}
+	}
+	target := mk("pace-24", "task-24", "10.0.160.139:80")
+	attempted := mk("pace-18", "task-18", "")
+	u21 := mk("pace-21", "", "")
+	u22 := mk("pace-22", "", "")
+	attempts := map[string]int{"pace-21": 1, "pace-22": 2}
+	queue := []*model.CompetitionChallenge{target, attempted}
+
+	got := requeueResourceUnavailableFailures(queue, []*model.CompetitionChallenge{u21, u22}, attempts)
+	want := []string{"pace-24", "pace-21", "pace-22", "pace-18"}
+	for i, title := range want {
+		if got[i].Title != title {
+			t.Fatalf("batch 503 requeue[%d]=%s want %s (full=%v)", i, got[i].Title, title, got)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("batch 503 requeue length=%d want %d", len(got), len(want))
+	}
+
+	// 超过优先重试额度的题退回队尾，并清零计数，下一轮重新获得有限优先机会。
+	over := mk("pace-26", "", "")
+	attempts[over.ID] = startResourcePriorityRetries + 1
+	got = requeueResourceUnavailableFailures([]*model.CompetitionChallenge{target, attempted}, []*model.CompetitionChallenge{over}, attempts)
+	if got[0].Title != "pace-24" || got[1].Title != "pace-18" || got[2].Title != "pace-26" {
+		t.Fatalf("exhausted 503 retry should rotate to tail: %v", got)
+	}
+	if _, ok := attempts[over.ID]; ok {
+		t.Fatalf("exhausted retry counter should reset after rotating to tail: %v", attempts)
+	}
+}
+
+func TestShouldBackoffAfterResourceBurst(t *testing.T) {
+	if shouldBackoffAfterResourceBurst(1, startResourceFailBurstLimit, 3) {
+		t.Fatal("one 503 with remaining candidates must not freeze the whole fill")
+	}
+	if !shouldBackoffAfterResourceBurst(startResourceFailBurstLimit, startResourceFailBurstLimit, 3) {
+		t.Fatal("hitting burst limit must trigger backoff")
+	}
+	if !shouldBackoffAfterResourceBurst(1, startResourceFailBurstLimit, 0) {
+		t.Fatal("no remaining candidate must trigger backoff")
+	}
+}
+
 func TestStartResourceUnavailableIsTransientAndBackedOff(t *testing.T) {
 	errMsg := `题目未启动且自动启动失败: 远端服务暂时不可用（HTTP 503），稍后重试: {"code":"resource_unavailable","message":"resource not ready or request timeout, please retry later"}`
 	if !isStartResourceUnavailable(errMsg) {

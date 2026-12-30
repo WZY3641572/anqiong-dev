@@ -267,9 +267,14 @@ func orderAutopilotQueue(queue []*model.CompetitionChallenge, fairRotation bool)
 const (
 	startConflictPriorityRetries = 3
 	startResourcePriorityRetries = 3
-	startResourceInitialBackoff  = 20 * time.Second
-	startResourceSecondBackoff   = 30 * time.Second
-	startResourceMaxBackoff      = 45 * time.Second
+	// startResourceFailBurstLimit 限定单次补槽中连续 503 后转入全局退避的阈值。
+	// 平台偶尔只对某一道题的容器启动返回 503，若第一次 503 就冻结整个 fill，
+	// 会把其他已就绪题目和空槽一起拖住数分钟。先跳过失败题尝试后续题；只有
+	// 连续多道题都 503（更像平台整体容量不足）才对该轮补槽做有界退避。
+	startResourceFailBurstLimit = 4
+	startResourceInitialBackoff = 20 * time.Second
+	startResourceSecondBackoff  = 30 * time.Second
+	startResourceMaxBackoff     = 45 * time.Second
 )
 
 // isStartResourceUnavailable 识别 TSecBench 启动容器时的瞬时资源不足。
@@ -332,6 +337,30 @@ func requeueAfterResourceUnavailable(queue []*model.CompetitionChallenge, ch *mo
 	out = append(out, ch)
 	out = append(out, queue[insertAt:]...)
 	return out
+}
+
+// requeueResourceUnavailableFailures 把同一轮补槽中因 503 暂存的题重新并入队列。
+// 未超过优先重试额度的从未启动题仍排在已尝试题之前；超过额度后退回队尾，避免
+// 单题长期阻塞其他题。attempts 中对应计数在退回队尾后清零，后续轮次重新获得
+// 一次有限优先机会。
+func requeueResourceUnavailableFailures(queue, failed []*model.CompetitionChallenge, attempts map[string]int) []*model.CompetitionChallenge {
+	for _, ch := range failed {
+		if ch == nil {
+			continue
+		}
+		n := attempts[ch.ID]
+		queue = requeueAfterResourceUnavailable(queue, ch, n)
+		if n > startResourcePriorityRetries {
+			delete(attempts, ch.ID)
+		}
+	}
+	return queue
+}
+
+// shouldBackoffAfterResourceBurst 决定本轮补槽是否停止继续尝试并进入全局退避。
+// 连续 503 达到阈值，或队列已没有其他候选可换时退避，防止整体故障下刷 /start。
+func shouldBackoffAfterResourceBurst(burst, limit, remaining int) bool {
+	return burst >= limit || remaining == 0
 }
 
 // fairRotationSlice 计算一个容器时段的长度：把剩余总槽位时间按待跑题数均分，
@@ -475,6 +504,13 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			// backpressure resolves as soon as an active task closes its slot.
 			return
 		}
+		// 503 只暂存失败题并继续尝试同轮后续候选，避免平台单题启动失败
+		// 冻结所有空槽；fill 返回时再按“未启动优先、超额轮转队尾”并回队列。
+		var failed503 []*model.CompetitionChallenge
+		resourceBurst503 := 0
+		defer func() {
+			queue = requeueResourceUnavailableFailures(queue, failed503, resourcePriorityRetries)
+		}()
 		for len(active) < maxConcurrent && len(queue) > 0 {
 			if maxChallenges > 0 && attempted >= maxChallenges {
 				return
@@ -482,6 +518,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			if left := remainingNow(); remaining > 0 && left < 4*time.Minute {
 				// Starting a challenge with less than four minutes left only
 				// burns a container slot and a start/close pair.
+				failed503 = nil
 				queue = nil
 				return
 			}
@@ -535,20 +572,22 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				}
 				delete(startConflicts, ch.ID)
 				if isStartResourceUnavailable(errMsg) {
-					// 平台 503 resource_unavailable 是容量/实例暂不可用，不是题面
+					// 平台 503 resource_unavailable 是瞬时容量/实例不可用，不是题面
 					// 永久失败，更不能累计到“20 次停止派题”里把整场 autopilot
-					// 提前收尾；换下一题并做 20→30→45 秒有界退避，等容器释放或
-					// 平台容量恢复后继续跑。
+					// 提前收尾。先暂存该题并继续尝试本轮后续候选；只有连续多道
+					// 503 或已无其他候选时才做 20→30→45 秒全局退避。
 					resourceUnavailableLevel++
 					delay := startResourceBackoff(resourceUnavailableLevel)
 					consecutiveStartFails = 0
 					resourcePriorityRetries[ch.ID]++
-					queue = requeueAfterResourceUnavailable(queue, ch, resourcePriorityRetries[ch.ID])
-					if resourcePriorityRetries[ch.ID] > startResourcePriorityRetries {
-						delete(resourcePriorityRetries, ch.ID)
+					failed503 = append(failed503, ch)
+					resourceBurst503++
+					if !shouldBackoffAfterResourceBurst(resourceBurst503, startResourceFailBurstLimit, len(queue)) {
+						s.setAutoError(state, fmt.Sprintf("远端实例暂时不可用（HTTP 503），已暂存「%s」并切换其他待跑题：%s", ch.Title, errMsg))
+						continue
 					}
 					backpressureUntil = time.Now().Add(delay)
-					s.setAutoError(state, fmt.Sprintf("远端实例暂时不可用（HTTP 503），%s 后重试「%s」：%s", delay, ch.Title, errMsg))
+					s.setAutoError(state, fmt.Sprintf("远端实例暂时不可用（HTTP 503），%s 后重试（本轮连续 %d 道启动失败）：%s", delay, resourceBurst503, errMsg))
 					return
 				}
 				resourceUnavailableLevel = 0
@@ -559,6 +598,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				// 并短暂退避，让调度器继续尝试下一题；只有连续大量失败才
 				// 判定赛事服务整体不可用。
 				if consecutiveStartFails >= 20 {
+					failed503 = nil
 					s.setAutoError(state, "连续 20 次启动失败，判定赛事服务不可用，停止派题: "+errMsg)
 					queue = nil
 					return
@@ -566,6 +606,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 				queue = append(queue, ch)
 				backpressureUntil = time.Now().Add(20 * time.Second)
 				if stopOnFail {
+					failed503 = nil
 					queue = nil
 					return
 				}
@@ -575,6 +616,7 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			delete(resourcePriorityRetries, ch.ID)
 			consecutiveStartFails = 0
 			resourceUnavailableLevel = 0
+			resourceBurst503 = 0
 			slotConflicts = 0
 			active[task.ID] = &job{ch: ch, task: task, startedAt: time.Now(), slice: slice}
 			s.autoMu.Lock()
@@ -585,6 +627,11 @@ func (s *Server) runAutopilot(ctx context.Context, comp *model.Competition, stat
 			state.LastError = ""
 			state.UpdatedAt = time.Now().UTC()
 			s.autoMu.Unlock()
+		}
+		if len(failed503) > 0 && len(active) < maxConcurrent {
+			delay := startResourceBackoff(resourceUnavailableLevel)
+			backpressureUntil = time.Now().Add(delay)
+			s.setAutoError(state, fmt.Sprintf("远端实例暂时不可用（HTTP 503），%s 后重试本轮暂存的 %d 道题", delay, len(failed503)))
 		}
 	}
 	for {
