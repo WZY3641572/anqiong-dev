@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -142,14 +143,39 @@ func validateTaskTargets(project *model.Project, targets []string) error {
 		return err
 	}
 	for _, t := range targets {
+		t = strings.TrimSpace(t)
 		if strings.Contains(t, "://") {
-			if err := scope.CheckURL(t); err != nil {
+			// HTTP targets keep the strict http/https CheckURL gate. Remote
+			// access targets such as stress test SSH challenges use other
+			// schemes (ssh://user@host:port); validate their host and port
+			// against the same authorized project scope instead of rejecting
+			// every non-HTTP scheme and leaving the challenge unschedulable.
+			u, err := url.Parse(t)
+			if err != nil || u.Hostname() == "" {
+				return fmt.Errorf("无效目标: %s", t)
+			}
+			if strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https") {
+				if err := scope.CheckURL(t); err != nil {
+					return err
+				}
+				continue
+			}
+			host := u.Hostname()
+			if p := u.Port(); p != "" {
+				port, err := strconv.Atoi(p)
+				if err != nil {
+					return fmt.Errorf("无效端口: %s", t)
+				}
+				if err := scope.CheckHostPort(host, port); err != nil {
+					return err
+				}
+			} else if err := scope.CheckHost(host); err != nil {
 				return err
 			}
-		} else {
-			if err := scope.CheckHost(t); err != nil {
-				return err
-			}
+			continue
+		}
+		if err := scope.CheckHost(t); err != nil {
+			return err
 		}
 	}
 	return nil

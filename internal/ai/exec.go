@@ -67,7 +67,7 @@ func validateCommandScope(command string, scope *scan.Scope) error {
 func execAllowList() []string {
 	raw := strings.TrimSpace(os.Getenv("ANQIONG_EXEC_ALLOW"))
 	if raw == "" {
-		raw = "sh,bash,curl,wget,python3,python,nmap,nc,ncat,ping,cat,ls,find,grep,sed,awk,base64,xxd,file,strings,objdump,readelf,openssl,jq,ffuf,sqlmap,nuclei,go,git,unzip,tar,echo"
+		raw = "sh,bash,curl,wget,python3,python,nmap,nc,ncat,ping,cat,ls,find,grep,sed,awk,base64,xxd,file,strings,objdump,readelf,openssl,jq,ffuf,sqlmap,nuclei,go,git,unzip,tar,echo,ssh,scp,sshpass"
 	}
 	parts := strings.Split(raw, ",")
 	out := make([]string, 0, len(parts))

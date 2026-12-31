@@ -1,5 +1,11 @@
 # 更新日志
 
+## 4.16.5（2026-12-31）
+
+- **修复 SSH 等非 HTTP 入口被任务目标校验误拒**：`validateTaskTargets` 对所有带 scheme 的 target 都调用只允许 http/https 的 `Scope.CheckURL`，导致 xt练习题 `智珩构建执行中心` 的 `ssh://ctf@10.30.15.1:38573` 在启动前就被判“题目目标不在项目授权范围”，autopilot 重试同一题并空转。现在 http/https 仍走 `CheckURL`，其他 scheme 解析 host/port 后用同一项目的 `CheckHost`/`CheckHostPort` 校验授权范围与端口约束，保持安全边界且可调度 SSH 题。
+- **默认执行白名单补充远程访问工具**：`ANQIONG_EXEC_ALLOW` 默认值加入 `ssh/scp/sshpass`，让 SSH 场景题可由 `exec_command` 直接交互（仍受项目 scope 的 host/port 预检约束）。
+- **回归测试**：新增 `TestValidateTaskTargetsAcceptsScopedSSHURL`，验证授权范围内的 SSH 入口通过、越界端口和越界主机会被拒绝。
+
 ## 4.16.4（2026-12-31）
 
 - **修复 Windows `exec_command` 引号被转义导致 `python -c "..."` 全部语法错误**：旧实现用 `exec.CommandContext(ctx, "cmd", "/C", command)`，Go 的 MSVC 风格参数转义会把内嵌双引号变成 `\"`，而 cmd.exe 不识别反斜杠转义；模型执行 `python3 -c "import os;..."` 时 Python 实际收到以字面双引号开头的参数，持续报 `SyntaxError: unterminated string literal`（xt练习题 运行中 30 分钟内出现 46 次命令报错，大量 token/轮次被浪费）。新增平台相关的 `newShellCommand`：Windows 通过 `SysProcAttr.CmdLine` 直接传递 `cmd.exe /d /s /c "<原命令>"`，保留模型给出的引号与管道语法；非 Windows 仍走 `/bin/sh -c`。
