@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -238,12 +236,7 @@ func (r *Runner) registerExecTools(reg *Registry, scope *scan.Scope, task *model
 		}
 		runCtx, cancel := context.WithTimeout(ctx, time.Duration(in.Timeout)*time.Second)
 		defer cancel()
-		var cmd *exec.Cmd
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(runCtx, "cmd", "/C", in.Command)
-		} else {
-			cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", in.Command)
-		}
+		cmd := newShellCommand(runCtx, in.Command)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"ANQIONG_TASK_ID="+task.ID,

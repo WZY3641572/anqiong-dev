@@ -1,5 +1,10 @@
 # 更新日志
 
+## 4.16.4（2026-12-31）
+
+- **修复 Windows `exec_command` 引号被转义导致 `python -c "..."` 全部语法错误**：旧实现用 `exec.CommandContext(ctx, "cmd", "/C", command)`，Go 的 MSVC 风格参数转义会把内嵌双引号变成 `\"`，而 cmd.exe 不识别反斜杠转义；模型执行 `python3 -c "import os;..."` 时 Python 实际收到以字面双引号开头的参数，持续报 `SyntaxError: unterminated string literal`（xt练习题 运行中 30 分钟内出现 46 次命令报错，大量 token/轮次被浪费）。新增平台相关的 `newShellCommand`：Windows 通过 `SysProcAttr.CmdLine` 直接传递 `cmd.exe /d /s /c "<原命令>"`，保留模型给出的引号与管道语法；非 Windows 仍走 `/bin/sh -c`。
+- **回归测试**：新增 `TestExecWindowsPreservesQuotedArguments`，在 Windows 上验证 `exec_command` 执行 `python -c "print(...)"` 返回正常结果而非 SyntaxError。
+
 ## 4.16.3（2026-12-31）
 
 - **修复预置 Target 的未启动题被公平轮转队列丢弃/停摆**：v4.16.2 的 `promoteNeverStartedChallenges` 只保留 `TaskID=="" && Target==""` 的题，导致赛事导入时已带固定入口（内部平台场景地址、本地附件地址）但从未派过任务的题被从队列中静默删除；自动解题补槽时空槽无法再启动新题（xt练习题 19 题实测在首轮结束后 active=2 卡住）。现在以 `TaskID` 是否为空判断从未启动，并在重排时完整保留三类题（从未启动 → 已尝试且有 Target → 已尝试且无 Target），`hasNeverStartedChallenge` 同步修正。
