@@ -898,6 +898,36 @@ func (m *Manager) remoteChallengeState(ctx context.Context, comp *model.Competit
 	return "", nil, ""
 }
 
+// resolveClosePath 返回该赛事真正可用的远端关闭路径。ParseGuide 在任意指南
+// 文本上都会给出 TSecBench 的默认 close 路径，因此必须结合赛事平台/指南中的
+// 显式 close 契约判断；否则本地静态赛事（Local，无远端容器关闭接口）每次任务
+// 收尾都会误 POST TSecBench close 路径得到 404，并阻断失败题重新入队。
+func resolveClosePath(comp *model.CompetitionSecret, externalID string) string {
+	if comp == nil {
+		return ""
+	}
+	platform := strings.ToLower(strings.TrimSpace(comp.Platform))
+	apiBase := strings.ToLower(comp.APIBase)
+	guide := comp.GuideText
+	guideLow := strings.ToLower(guide)
+	isTSec := strings.Contains(platform, "tsec") ||
+		strings.Contains(apiBase, "tsecbench") ||
+		strings.Contains(guideLow, "tsecbench") ||
+		strings.Contains(guide, "BENCHMARK_TOKEN")
+	explicitClose := strings.Contains(guideLow, "/challenges/close")
+	spec := ParseGuide(guide)
+	if explicitClose && spec.ClosePath != "" {
+		return replacePath(spec.ClosePath, externalID)
+	}
+	if !isTSec {
+		return ""
+	}
+	if spec.ClosePath != "" {
+		return replacePath(spec.ClosePath, externalID)
+	}
+	return "/openapi/v1/challenges/close?unique_code=" + url.QueryEscape(externalID)
+}
+
 func (m *Manager) CloseChallenge(ctx context.Context, challengeID string) error {
 	ch, err := m.st.GetChallenge(challengeID)
 	if err != nil {
@@ -907,21 +937,20 @@ func (m *Manager) CloseChallenge(ctx context.Context, challengeID string) error 
 	if err != nil {
 		return err
 	}
-	closePath := ""
-	if spec := ParseGuide(comp.GuideText); spec.ClosePath != "" {
-		closePath = replacePath(spec.ClosePath, ch.ExternalID)
-	}
-	if closePath == "" && (strings.Contains(strings.ToLower(comp.Platform), "tsec") || strings.Contains(strings.ToLower(comp.APIBase), "tsecbench")) {
-		closePath = "/openapi/v1/challenges/close?unique_code=" + url.QueryEscape(ch.ExternalID)
-	}
+	closePath := resolveClosePath(comp, ch.ExternalID)
 	if closePath == "" {
-		// 没有 close 契约的赛事至少释放本地容器地址，避免旧地址被下次任务复用。
+		// 没有 close 契约时：动态容器赛释放本地地址，避免旧地址被下次任务复用；
+		// 预置静态目标的赛事（start_path 为空）保留入口，下一轮可直接续跑。
 		status := model.ChallengeImported
 		if ch.Status == model.ChallengeSolved {
 			status = model.ChallengeSolved
 		}
+		target := ""
+		if strings.TrimSpace(comp.StartPath) == "" {
+			target = ch.Target
+		}
 		m.invalidateListCache(comp.ID)
-		return m.st.SetChallengeTarget(ch.ID, "", "", status, "")
+		return m.st.SetChallengeTarget(ch.ID, target, "", status, "")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL(comp.APIBase, closePath), bytes.NewReader([]byte("{}")))
 	if err != nil {
@@ -956,13 +985,7 @@ func (m *Manager) bestEffortClose(comp *model.CompetitionSecret, externalID stri
 	if comp == nil || strings.TrimSpace(externalID) == "" {
 		return
 	}
-	closePath := ""
-	if spec := ParseGuide(comp.GuideText); spec.ClosePath != "" {
-		closePath = replacePath(spec.ClosePath, externalID)
-	}
-	if closePath == "" && (strings.Contains(strings.ToLower(comp.Platform), "tsec") || strings.Contains(strings.ToLower(comp.APIBase), "tsecbench")) {
-		closePath = "/openapi/v1/challenges/close?unique_code=" + url.QueryEscape(externalID)
-	}
+	closePath := resolveClosePath(comp, externalID)
 	if closePath == "" {
 		return
 	}

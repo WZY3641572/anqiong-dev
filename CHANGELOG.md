@@ -1,5 +1,11 @@
 # 更新日志
 
+## 4.16.3（2026-12-31）
+
+- **修复预置 Target 的未启动题被公平轮转队列丢弃/停摆**：v4.16.2 的 `promoteNeverStartedChallenges` 只保留 `TaskID=="" && Target==""` 的题，导致赛事导入时已带固定入口（内部平台场景地址、本地附件地址）但从未派过任务的题被从队列中静默删除；自动解题补槽时空槽无法再启动新题（xt练习题 19 题实测在首轮结束后 active=2 卡住）。现在以 `TaskID` 是否为空判断从未启动，并在重排时完整保留三类题（从未启动 → 已尝试且有 Target → 已尝试且无 Target），`hasNeverStartedChallenge` 同步修正。
+- **修复非 TSecBench 静态赛事收尾误调用远端 close 并清空入口**：`ParseGuide` 会为任意指南文本默认填充 TSecBench 的 close 路径，导致 Local 静态赛事每轮结束时向本地附件/判题服务 POST close 得到 404，且失败题不会重新入队；修复后仅在 TSec 平台或指南显式给出 `/challenges/close` 契约时才调用远端 close，Local 静态赛事收尾不发送远端请求并保留预置 Target，动态容器赛事仍按原逻辑清空旧地址。
+- **回归测试**：扩展 `TestPromoteNeverStartedChallengesAfterRotation` 覆盖预置 Target 的未启动题；新增 `TestCloseLocalChallengeKeepsStaticTargetWithoutRemotePost` 与 `TestCloseTSecChallengeStillCallsRemoteClose`。
+
 ## 4.16.2（2026-12-30）
 
 - **修复从未启动题在补槽退避期间仍被已尝试题抢占槽位**：v4.16.1 只在任务收尾批处理结束后提升一次未启动题，并且把带 `Target` 的已尝试题排在未启动题之前；run 83439 实测 10:41Z 释放 3 个槽位后，pace-21/22 在 409/503 退避后被轮转到队尾，3 个已尝试题随即占满槽位直到终局，两题仍是 0 任务。现在 `promoteNeverStartedChallenges` 将从未启动题置于队首，其次才是带 `Target` 的已尝试题和其余已尝试题。

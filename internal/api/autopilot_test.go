@@ -111,14 +111,16 @@ func TestPromoteNeverStartedChallengesAfterRotation(t *testing.T) {
 		mk("pace-18", "task-18", ""),
 		mk("pace-22", "", ""),
 		mk("pace-24", "task-24", "10.0.160.139:80"),
+		mk("xt-imported", "", "http://10.0.15.1:45233"),
 		mk("pace-04", "task-04", ""),
 		mk("pace-21", "", ""),
 		mk("pace-20", "task-20", "10.0.160.138:80"),
 	}
 	got := promoteNeverStartedChallenges(in)
 	// 从未启动题必须排在可复用 Target 题之前：否则 3 个 Target 题正好填满
-	// 全部槽位，未覆盖题在一次 409/503 退避后仍会整场 0 任务。
-	want := []string{"pace-22", "pace-21", "pace-24", "pace-20", "pace-18", "pace-04"}
+	// 全部槽位，未覆盖题在一次 409/503 退避后仍会整场 0 任务。预置 Target
+	// 但尚未派过任务的题（TaskID 为空）也必须保留在未启动优先级中。
+	want := []string{"pace-22", "xt-imported", "pace-21", "pace-24", "pace-20", "pace-18", "pace-04"}
 	if len(got) != len(want) {
 		t.Fatalf("promoted queue length=%d want %d", len(got), len(want))
 	}
@@ -127,14 +129,14 @@ func TestPromoteNeverStartedChallengesAfterRotation(t *testing.T) {
 			t.Fatalf("promoted queue[%d]=%s want %s (full=%v)", i, got[i].Title, title, got)
 		}
 	}
-	if !hasNeverStartedChallenge(got) || hasNeverStartedChallenge(got[2:]) {
-		t.Fatal("never-started detection must only match challenges without task or target")
+	if !hasNeverStartedChallenge(got) || hasNeverStartedChallenge(got[3:]) {
+		t.Fatal("never-started detection must match every challenge without a task")
 	}
 	if len(promoteNeverStartedChallenges(nil)) != 0 {
 		t.Fatal("nil queue must stay nil")
 	}
 	// 一次 409/503 退避把未启动题放到队尾后，补槽前再次提升必须让它回到最前。
-	requeued := requeueAfterStartConflict([]*model.CompetitionChallenge{in[2], in[3], in[5]}, in[4], false, startConflictPriorityRetries+1)
+	requeued := requeueAfterStartConflict([]*model.CompetitionChallenge{in[2], in[4], in[6]}, in[5], false, startConflictPriorityRetries+1)
 	if got2 := promoteNeverStartedChallenges(requeued); got2[0].Title != "pace-21" {
 		t.Fatalf("re-promotion after start backoff must restore never-started head, got %v", got2)
 	}

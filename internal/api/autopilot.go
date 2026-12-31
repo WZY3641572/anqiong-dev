@@ -274,8 +274,11 @@ func promoteNeverStartedChallenges(queue []*model.CompetitionChallenge) []*model
 		return queue
 	}
 	out := make([]*model.CompetitionChallenge, 0, len(queue))
+	// 从未启动只看 TaskID：赛事开赛时预先写入 Target（如内部平台已启动的
+	// 场景/固定附件入口）的题同样尚未派过任务，必须保留并优先调度，不能因为
+	// Target 非空被漏掉或在重排时整题丢失。
 	for _, ch := range queue {
-		if strings.TrimSpace(ch.TaskID) == "" && strings.TrimSpace(ch.Target) == "" {
+		if strings.TrimSpace(ch.TaskID) == "" {
 			out = append(out, ch)
 		}
 	}
@@ -294,7 +297,7 @@ func promoteNeverStartedChallenges(queue []*model.CompetitionChallenge) []*model
 
 func hasNeverStartedChallenge(queue []*model.CompetitionChallenge) bool {
 	for _, ch := range queue {
-		if strings.TrimSpace(ch.TaskID) == "" && strings.TrimSpace(ch.Target) == "" {
+		if strings.TrimSpace(ch.TaskID) == "" {
 			return true
 		}
 	}

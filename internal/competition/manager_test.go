@@ -645,3 +645,75 @@ func TestSubmitFlagCachesPlatformDuplicate(t *testing.T) {
 		t.Fatalf("second submit should be skipped locally: sub=%+v err=%v step=%d→%d", sub2, err, before, step)
 	}
 }
+
+func TestCloseLocalChallengeKeepsStaticTargetWithoutRemotePost(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		http.Error(w, `{"success":false,"message":"not found"}`, http.StatusNotFound)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "xt", Platform: "Local", APIBase: server.URL, GuideText: "本地静态题目与哈希判题，无远端容器接口"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "xt-05", Title: "static", Target: "http://10.0.15.1:40293", Status: model.ChallengeRunning}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	if err := m.CloseChallenge(context.Background(), ch.ID); err != nil {
+		t.Fatalf("close local static challenge: %v", err)
+	}
+	if requests != 0 {
+		t.Fatalf("local static close must not POST remote close, got %d requests", requests)
+	}
+	got, err := st.GetChallenge(ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Target != ch.Target || got.Status != model.ChallengeImported {
+		t.Fatalf("static target should be preserved for next round: %+v", got)
+	}
+}
+
+func TestCloseTSecChallengeStillCallsRemoteClose(t *testing.T) {
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.RequestURI()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	st, err := store.Open(dir, dir+"/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	comp := &model.Competition{Name: "tsec", Platform: "TSecBench", APIBase: server.URL, StartPath: "/openapi/v1/challenges/start?unique_code={{challenge_id}}"}
+	if err := st.CreateCompetition(comp, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	ch := &model.CompetitionChallenge{CompetitionID: comp.ID, ExternalID: "pace-01", Title: "tsec", Target: "10.0.0.1:80", Status: model.ChallengeRunning}
+	if err := st.UpsertChallenge(ch); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, dir)
+	if err := m.CloseChallenge(context.Background(), ch.ID); err != nil {
+		t.Fatalf("close tsec challenge: %v", err)
+	}
+	if !strings.Contains(gotPath, "/openapi/v1/challenges/close") || !strings.Contains(gotPath, "unique_code=pace-01") {
+		t.Fatalf("unexpected close path: %q", gotPath)
+	}
+	got, _ := st.GetChallenge(ch.ID)
+	if got.Target != "" || got.Status != model.ChallengeImported {
+		t.Fatalf("tsec close should clear ephemeral target: %+v", got)
+	}
+}
